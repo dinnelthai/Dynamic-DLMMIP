@@ -1,87 +1,94 @@
-# autoresearch-dlmm
+# Dynamic-DLMMIP
 
-Meteora DLMM adaptive liquidity research on Solana, inspired by [Karpathy's autoresearch](https://github.com/karpathy/autoresearch) and adapted from [miolini/autoresearch-macos](https://github.com/miolini/autoresearch-macos).
+**Solana Meteora DLMM 动态自适应做市（Adaptive LP）量化研究、128-bit 精确整数账本模拟与 GPU 跨池回测系统。**
 
-## Core business contract / 核心业务契约
+---
 
-This contract governs new development, refactoring and acceptance. Prefer a complete, working research path over broader market coverage or more infrastructure.
+## 项目简介
 
-- **Research goal:** improve the net return and risk-adjusted performance of one Dynamic LP strategy using real Meteora market observations and virtual SOL/MEME capital. Study market admission, capital allocation, bin range, liquidity shape, and dynamic position management.
-- **Meteora first:** prioritize Meteora SDK + Solana RPC for account/bin/share/fee facts and Meteora Data API for selected-pool metadata, same-pair auxiliary reference discovery, market history and volume. Prefer other eligible Meteora pools for independent reference prices. DEX Screener, Jupiter, Raydium and other providers are optional supplements when the primary sources cannot satisfy a demonstrated research need. Do not build a general cross-DEX data platform or duplicate existing Meteora capabilities.
-- **User-selected research pool:** the operator alone chooses the target Pool, capital and parameters. No token selection, pool ranking, automatic switching or broad scans. Begin with the most suitable, mature, liquid and consistently active pools. Prefer sufficient usable bins, meaningful fee activity and volatility, reliable reference prices and complete model inputs. Start with one suitable pool to establish the full workflow, then expand to a small basket (initial suggested target: 3–5) only after the first experiment works. Do not target all MEME tokens, newly launched thin pools or other edge markets; do not weaken model requirements merely to increase coverage.
-- **B01 data feasibility first:** verify real source availability, freshness, model-field coverage, valid reference depth, request cost and model-input readiness before changing adapters or buying data. Size quote probes to the research capital/inventory and relevant depth when needed. Missing observations must remain missing; the target pool price must not masquerade as an independent reference.
-- **One primary path:** select pool and virtual budget → collect real market data → identify regime → use existing math to decide admission/allocation/range/shape → open, hold, reduce, reposition, remove and re-enter as supported → calculate observed virtual NAV, fees, costs and HODL alpha → produce a research report for manual analysis. Desired actions are acceptance requirements, not a claim that every action is already implemented.
-- **Single Adaptive strategy (stage 2):** one virtual position lifecycle per operator-selected Pool. Spot, Curve, Bid-Ask, Hybrid, Asymmetric and Hybrid Grid are internal candidate shapes of the same strategy, not separate experimental portfolios. No parallel fixed-strategy control groups unless explicitly requested later. Initial-assets HODL valuation remains an accounting identity and opportunity-cost metric, not an additional strategy. Preserve historical reports; do not migrate active old-model runs.
-- **Math-to-implementation completeness:** every in-scope model feature, parameter, decision, allocation, action and accounting effect must have a traceable implementation and test. Prioritize the canonical mathematical model and parameter adjustment, not new strategy variants or infrastructure. Distinguish code/test coverage from protocol accuracy and actual real-market acceptance. Achieve full declared-scope implementation coverage before optimizing parameters; do not claim 100% while action paths are missing.
-- **Fair research:** compare successive Adaptive experiments only when needed; disclose initial assets, observation windows, risk/capital-budget constraints, actual deployment, missing samples, blocked paths and estimation assumptions. Keep market, decision and operation logs traceable to raw captures. Reports explain strategy strengths and weaknesses; they are not a separate product.
-- **Control code growth:** reuse the canonical engine, existing collectors, Paper accounting and history/report path. Fix demonstrated business gaps first; consolidate repeated code and avoid speculative extensions, extra layers, databases or new streaming architecture without measured need. Keep accounting correctness and honest evidence boundaries without letting unrelated diagnostics block the core research path.
-- **Scope freeze:** no automatic optimization loop, real-money execution, wallet-management expansion or general market coverage work in this phase. Generate reports first, manually inspect findings, then adjust parameters in a new experiment. Native CI is not real-market acceptance; advance based on actual experimental evidence.
+`Dynamic-DLMMIP` 面向 Solana 链上 **Meteora DLMM / DLMM V2** 流动性池，提供从**真实链上快照采集 → 市场状态识别 → 动态区间/形态规划 → 128-bit Q64 精确整数份额账本（Paper Trading） → A100/L4 GPU 大规模参数寻优与 O01–O07 算法消融诊断**的一体化闭环研究框架。
 
-- **Business gates and mathematical integrity:** distinguish core data/accounting invariants from optional enrichment and engineering diagnostics. Automatic Paper accepts current target-pool observations without mandatory independent references, Holder completeness or history completeness; missing inputs remain unavailable and reduce confidence. Never bypass capital conservation, correct price/bin mapping, fee accounting or user risk budgets. Short smoke-test windows (5 minutes to 30 days) run the same strategy and accounting as long experiments; short reports do not establish long-term performance. Record deferred checks in [Paper business gate policy](docs/paper-business-gates.md). Preserve old experiments under their original model; do not mix model versions silently.
+核心设计原则：
+- **协议级账本精度**：严格对齐 Meteora SDK 的 Q64.64 定点价格与 128-bit 份额/手续费累加器（`feeXPerToken` / `feeYPerToken`），支持 SOL（9 位精度）与 USDC/USDT（6 位精度）双计价体系，杜绝浮点虚增收益与灰尘越界。
+- **双端 1:1 数学对齐**：JavaScript 实时引擎（`research/engine/`）与 Python 离线/GPU 回测引擎（`a100_research/`）保持逐逻辑、逐单测 1:1 等价。
+- **严苛样本外门禁**：内置时间序列 `Train / Validation / Frozen Test` 隔离切分（带 Purge 缓冲窗口）、事后静态/动态 Oracle 经济上界测算及 O01–O07 结构瓶颈定位，防止单日短窗口过拟合。
+- **安全边界**：本地研究终端与回测管线仅操作虚拟资金账本（Paper Mode），不签名、不广播真实链上交易，绝不将私钥或 RPC 凭证写入仓库与报告。
 
-- **Current integration acceptance (highest priority, 2026-11-27):** the active Codex task is to run the existing single Adaptive Paper loop on user-selected Meteora pools (DLMM / requested DLMM V2, verify actual protocol identity). Accept the core path when real target-pool inputs reach the math engine, a feasible plan maps into a virtual LP position, and subsequent snapshots continuously update fees, NAV and adaptive decisions. Do not wait for the experiment endpoint or force an exit. A legitimate NO_LP decision is not a failure, but does not by itself prove opening. Diagnose actual candidate rejection and use existing offline fixtures for unobserved actions. Fix only demonstrated blockers in this path. Full-suite cleanup, exhaustive parameter sweeps, experiment lifecycle, version migration, report expansion, recovery infrastructure and unsupported market coverage are deferred unless directly blocking the core loop. Never fabricate inputs, force deployment or weaken mathematical/accounting invariants. Follow [the focused Codex handoff](docs/codex-dynamic-main-flow.md); it supersedes older broad integration checklists for this phase.
+---
 
-## 一键启动
+## 核心业务契约
 
-在仓库根目录执行 `./start.sh`（或 `bash start.sh`）。默认使用现有 basket 配置和 8788/8790 端口，自动识别并正常停止本仓库占用端口的旧服务，再依次启动采集服务及 Web 服务，检查 HTTP 健康接口（不误杀其他程序；旧服务无法正常退出时提示日志），日志保存在 `data/run-logs/` 下本次启动目录。保持终端打开；Ctrl+C 同时停止两个服务。HTTP 就绪不代表行情已经就绪。可通过 `NODE_BIN`、`LIVE_CONFIG`、`TERMINAL_CONFIG` 指定现有本地运行环境与配置；不自动安装依赖、不修改配置、不自动发起实验。
+1. **研究目标**：基于真实 Meteora 池快照与链上成交事件，持续提升单一 **Adaptive 动态 LP 策略**扣除无常损失（IL）与操作成本后的风险调整净超额收益（`Net Alpha` vs `HODL` 及静态 `Spot / Curve / Bid-Ask` 对照基准）。
+2. **数据源优先级**：优先采用 Meteora SDK + Solana RPC 获取真实的池账户、Bin 储备、流动性份额与链上费率状态；缺失观测保持 `null` 并降低置信度，绝不伪造价格或成交量。
+3. **单一自适应生命周期**：Spot、Curve、Bid-Ask、Hybrid、Asymmetric 与 Hybrid Grid 均作为同一 Adaptive 策略内部的候选流动性形态参与效用竞争，结合市场状态（`HEALTHY_RANGE`、`UPTREND`、`DOWNTREND`、`DEAD_RANGE`、`STRESS`）、30s 因果逆向选择（Markout）与退出深度约束，动态执行 `OPEN`、`HOLD`、`REDUCE`、`REPOSITION`、`REMOVE_AND_HOLD` 或 `NO_LP`。
+4. **账本与风控铁律**：任何开仓或换仓候选必须通过单 Bin 外部流动性参与上限（默认 `<= 10%`）、自适应买盘退出深度校验、最小现金储备（`minSolReserve`）、最坏库存比例与压力跌幅损失约束。
 
-## 联调日志导出
+---
 
-在 Terminal 的 Performance / 自动快照模拟区域点击 **导出联调日志**，无需停止实验。也可访问 `/api/terminal/diagnostics?pool=POOL_ADDRESS`。JSON 包含当前池采集状态、Paper 实验参数、仓位及账本、最近 128 条已提交业务记录（市场、候选拒绝原因、动作和收益）和 Terminal 进程最近 500 条结构化事件。历史尾部未做全链审计；读取失败单独标记，导出不依赖完整报告。采集器独立进程的完整 stdout 不在该文件内，必要时另外保留终端输出。重启会清空内存事件，已提交业务记录保留。分享前检查文件，勿附带 RPC 密钥、环境变量或私钥。
+## 目录结构与模块职责
 
-## 核心数学算法与优化路线
-
-[Dynamic LP 算法原理与数学优化路线](docs/dynamic-lp-algorithm-and-roadmap.md)：当前快照输入、市场识别、库存预算、Bin 权重、情景预测、效用函数、Paper 账本及 O01–O08 后续数学研究。先完成 C01–C03 核心业务联调并持续积累真实数据，再开展数学优化；路线不是当前开发前置任务。
-
-## Primary workflow
-
-Real market observations → market features → JS mathematical strategy engine → one Adaptive virtual position → Paper accounting → research report → manual parameter research.
-
-The terminal uses virtual SOL/MEME capital; it does not sign or submit transactions. Observed-bin fee accounting is a proxy, not protocol-exact income. Automatic Adaptive uses collected market features or matched reviewed evidence. A missing input does not fabricate an observation.
-
-Follow the [current integration runbook](docs/integration-handoff.md) for the installed Node 22 runtime, pinned SDK, collector configuration, terminal and local verification. The terminal normally runs at http://127.0.0.1:8790.
-
-For standalone normalized-event research (no SDK or RPC required):
-
-```sh
-node research/test.mjs
-node research/cli.mjs demo range
-```
-
-Existing optimizer and `paper-next` commands are retained for future research but deferred from the primary workflow. Automatic conversion of archived live snapshots into normalized optimizer samples is not implemented. Read [research/README.md](research/README.md) for the event schema and limitations.
-
-## Code ownership
-
-| Area | Responsibility |
+| 目录 / 模块 | 职责说明 |
 |---|---|
-| `research/engine/`, `research/engine.mjs` | Canonical strategy, risk, normalized-event simulation and optimizer |
-| `research/integer.mjs` | Exact integer reconciliation |
-| `research/live/` | Raw captures, market/feature normalization, observed-share Paper, local terminal |
-| `a100_research/` | Exact Python parity port, real-snapshot warehouse, Colab A100 GPU screening and OOS verification |
-| `docs/` | Current runbooks, mathematical specifications and acceptance evidence |
-| `legacy_v0/` | Archived v0 OHLCV candle exploration and LP benchmark prototype |
-| `scripts/` | Config initialization (`init-live-configs.sh`) and one-command live health check (`status-live.sh`) |
+| `research/engine/`、`research/engine.mjs` | 核心数学策略引擎：市场状态分类、风险预算、情景预测、效用评估与动作决策 |
+| `research/integer.mjs` | Q64.64 与 128-bit 精确整数核对内核 |
+| `research/live/` | 实时链上快照归一化、Paper 精确份额账本生命周期管理与本地可视化 Web 终端 |
+| `a100_research/` | Python 1:1 对齐引擎、Google Drive Parquet 数据仓、GPU 512 组参数筛选、多核并行精确复核与全 CA 汇总报告 |
+| `docs/` | 核心数学推导规范、业务准入门禁与联调运行手册（详见 [算法原理与优化路线](docs/dynamic-lp-algorithm-and-roadmap.md)） |
+| `scripts/` | 本地配置初始化（`init-live-configs.sh`）与实时服务健康检查（`status-live.sh`） |
+| `legacy_v0/` | 早期归档的 OHLCV K 线近似探索原型（与主线精确 Bin 账本完全隔离） |
 
-## Legacy Python research
+---
 
-The Python pipeline is intentionally separate: OHLCV candles cannot reconstruct actual per-bin swap fills, fee growth or liquidity shares. Its approximate PnL and rolling-window metrics must not be fed into the JS optimizer or promoted to live results. Python keeps the original market-data collection, LP Agent benchmark acquisition, heuristic simulator, strategy, learning history and optional agent-edit loop.
+## 快速开始
+
+### 1. 本地实时 Paper 研究终端一键启动
+
+在仓库根目录执行：
 
 ```sh
-uv sync
-cp .env.example .env
-uv run python legacy_v0/prepare.py --horizon swing
-uv run python legacy_v0/backtest.py --horizon swing --eval-mode rolling --split both
+./start.sh
 ```
 
-Use the same pool and horizon across legacy research commands. The optional legacy automatic loop is deferred. The old agent loop repeatedly uses validation for development and cannot establish unbiased out-of-sample performance. See [legacy_v0/program.md](legacy_v0/program.md) and the [full historical Python guide](https://github.com/dinnelthai/autoresearch-dlmm/blob/d35b9301a38d0fee9bb3cf545c367149dac6a069/README.md) for every flag, horizon preset, benchmark description and original project structure. Neither Python nor its dependencies are required for the primary JS Paper workflow.
+- 默认使用现有配置及 `8788 / 8790` 端口，自动平滑停止本仓库旧进程后依次启动采集服务与 Web 终端（默认访问地址：`http://127.0.0.1:8790`），日志输出至 `data/run-logs/`。
+- 在终端页面可随时点击 **导出联调日志**（或请求 `/api/terminal/diagnostics?pool=POOL_ADDRESS`）获取脱敏后的池状态、账本快照与最近候选拒绝原因。
 
-## Validation
+### 2. 离线引擎与双端对齐单测（无需 RPC）
 
-- [Local acceptance runbook](docs/t17-acceptance-runbook.md)
-- [Real-source startup evidence](docs/business-first-live-2026-11-27.md)
-- [Historical fixed-bin experiment](docs/one-case-live-2026-11-27.md)
-- [SDK source build](docs/sdk-source-build.md)
+```sh
+# 运行 JavaScript 策略引擎与 Paper 账本测试套件
+node research/test.mjs
+node --test research/engine-*.test.mjs research/live/*.test.mjs
 
-Native CI tests do not establish actual chain execution, calibrated returns, or full live Adaptive acceptance.
+# 运行 Python 1:1 对齐测试与端到端回测流水线测试
+.venv/bin/python3 -m unittest discover -s a100_research/tests -t . -p 'test_*.py' -v
+```
 
-License: MIT.
+### 3. Google Drive / Colab GPU 全池批量回测（`a100_research`）
+
+支持直接读取 `meteora-data-collector` 冻结归档至 Google Drive 的 Zstd Parquet 数据集，使用 GPU 秒级初筛 + 多核零拷贝并行 128-bit 账本复核：
+
+```sh
+# 扫描 Google Drive 中的数据集
+python3 -m a100_research.cli inspect --drive-root "/path/to/MeteoraResearch"
+
+# 一键并行评测全部达标 CA 并生成跨池排行榜 portfolio_summary.md
+python3 -m a100_research.cli run \
+  --study-root "/path/to/MeteoraResearch/datasets/<study-id>" \
+  --output-dir "/path/to/MeteoraResearch/a100_reports" \
+  --cache-dir "/tmp/dlmm_cache" \
+  --device auto \
+  --all-pools \
+  --min-snapshots 200 \
+  --max-configs 512 \
+  --top-k 8 \
+  --purge-seconds 180 \
+  --workers 0
+```
+
+在 Google Colab 中可直接打开 `a100_research/colab_a100_runner.ipynb`（私有库未配置 Token 时会自动无缝回退读取 Google Drive 同步的代码镜像）。
+
+---
+
+## 许可证
+
+MIT License.
