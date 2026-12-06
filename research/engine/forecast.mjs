@@ -6,7 +6,9 @@ function forecast(s,c){
   const isPaper=m.paperTargetMode===true;
   const flowWindow=Number.isFinite(m.flowWindowSeconds)&&m.flowWindowSeconds>0?m.flowWindowSeconds:null;
   const stepSeconds=c.forecastHorizonSeconds/c.forecastSteps;
-  const horizonScale=isPaper&&flowWindow?Math.pow(2*flowWindow/Math.max(2*flowWindow,c.forecastHorizonSeconds),0.30):1;
+  const realizationScale=isPaper?(c.binStepBps<=30?0.80:0.62):1;
+  const decayExp=c.binStepBps<=30?0.08:0.30;
+  const horizonScale=isPaper&&flowWindow?Math.pow(2*flowWindow/Math.max(2*flowWindow,c.forecastHorizonSeconds),decayExp)*realizationScale:1;
   const stepVolume=flowWindow&&Number.isFinite(m.flowSol)?finite(m.flowSol,"forecast observed flow")*stepSeconds/flowWindow*horizonScale:0;
   assert(Number.isFinite(stepVolume),"FORECAST_VOLUME_NONFINITE");
   const g=classify(s,c),r=g.features,amp=clip(Math.round((r.volatility||.02)/Math.log(step)),2,8);
@@ -50,23 +52,23 @@ function forecast(s,c){
       if(!(stepVolume>0))continue;
       if(!Number.isFinite(ext)||ext<=0){missingLiquiditySteps++;missingIds.add(id);continue;}
       const fillBins=[...crossedEligible,{bin:id,ext}];
-      const side=currOff>=prevOff?"LP_SELL":"LP_BUY";
+      const baseSide=currOff>=prevOff?"LP_SELL":"LP_BUY";
       let weightedBins;
-      if(isPaper&&fillBins.length===1&&c.binStepBps>=50){
-        const rawBand=[{bin:id,ext,w:0.50}];
+      if(isPaper&&fillBins.length===1){
+        const rawBand=[{bin:id,ext,w:0.50,side:baseSide}];
         const lExt=targetLiquidity(id-1),rExt=targetLiquidity(id+1);
-        if(Number.isFinite(lExt)&&lExt>0)rawBand.push({bin:id-1,ext:lExt,w:0.25});
-        if(Number.isFinite(rExt)&&rExt>0)rawBand.push({bin:id+1,ext:rExt,w:0.25});
+        if(Number.isFinite(lExt)&&lExt>0)rawBand.push({bin:id-1,ext:lExt,w:0.25,side:(id-1)<mid?"LP_BUY":baseSide});
+        if(Number.isFinite(rExt)&&rExt>0)rawBand.push({bin:id+1,ext:rExt,w:0.25,side:(id+1)>mid?"LP_SELL":baseSide});
         const wTot=rawBand.reduce((acc,x)=>acc+x.w,0);
-        weightedBins=rawBand.map(x=>({bin:x.bin,ext:x.ext,vol:stepVolume*(x.w/wTot)}));
+        weightedBins=rawBand.map(x=>({bin:x.bin,ext:x.ext,vol:stepVolume*(x.w/wTot),side:x.side}));
       }else{
         const vEach=stepVolume/fillBins.length;
-        weightedBins=fillBins.map(x=>({bin:x.bin,ext:x.ext,vol:vEach}));
+        weightedBins=fillBins.map(x=>({bin:x.bin,ext:x.ext,vol:vEach,side:baseSide}));
       }
       for(let bIdx=0;bIdx<weightedBins.length;bIdx++){
-        const fb=weightedBins[bIdx],bPx=price(c,fb.bin),qty=fb.vol/bPx,fee=qty*c.feeBps/10000*(1-c.protocolShare);
+        const fb=weightedBins[bIdx],side=fb.side,bPx=price(c,fb.bin),qty=fb.vol/bPx,fee=qty*c.feeBps/10000*(1-c.protocolShare);
         const ev={type:"SWAP",id:"f"+j+"s"+i+"_"+bIdx,t,bin:fb.bin,side,baseQty:qty,externalLiquiditySol:fb.ext,mmFeeX:side==="LP_BUY"?fee:0,mmFeeY:side==="LP_SELL"?fee*bPx:0};
-        if(isPaper&&fb.vol>0.5*fb.ext)ev.intraStepChurn=true;
+        if(isPaper&&(fb.vol>0.5*fb.ext||stepSeconds>=180))ev.intraStepChurn=true;
         events.push(ev);
       }
       modeledVolumeSol+=stepVolume;

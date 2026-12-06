@@ -1,5 +1,5 @@
 // Candidate generation and decision logic with DEAD_RANGE hold preservation and unified uncertainty margin.
-import {EPS} from './numeric.mjs';
+import {EPS,clip,DEFAULTS} from './numeric.mjs';
 import {balances} from './accounting.mjs';
 import {fresh,classify,marketAdmission,referenceUncertainty} from './market.mjs';
 import {risk} from './risk.mjs';
@@ -33,6 +33,7 @@ function selectByUtility(rows,base,c,{scoreKey='utility',requireBaseline=true}={
 function decide(s,c,mode="adaptive"){
   if(!fresh(s,c))return {action:{type:s.bins.length?"REMOVE_AND_HOLD":"NO_LP"},reason:"UNKNOWN_REFERENCE",candidates:[],regime:"UNKNOWN"};
   const g=classify(s,c),p=s.market.ref.price,r=risk(s,c,p);
+  const prevRegime=s.lastRegime??null;
   s.lastRegime=g.regime;
   if(g.regime==="UNKNOWN"&&!r.violations.length&&!g.flags.includes("HOLDER_CONCENTRATION"))return {action:{type:s.bins.length?"HOLD":"NO_LP"},reason:"WARMUP_OR_INSUFFICIENT_FEATURES",regime:g.regime,risk:r,candidates:[]};
   // DEAD_RANGE blocks new opening (NO_LP) but holds an existing healthy position instead of burning exit costs.
@@ -42,14 +43,30 @@ function decide(s,c,mode="adaptive"){
   if(!marketAdmission(g)){
     return {action:{type:s.bins.length?"REMOVE_AND_HOLD":"NO_LP"},reason:"MARKET_GATE",regime:g.regime,risk:r,candidates:[]};
   }
-  const effectiveCfg={...c,uncertaintySol:referenceUncertainty(s,c)};
-  const sc=forecast(s,c),results=candidatePlans(s,c,mode).map(a=>evaluate(s,c,a,sc)),base=results[0];
+  const isPaper=s.market?.paperTargetMode===true;
+  const stepScale=isPaper&&c.binStepBps<=50?clip(c.binStepBps/100,0.12,1.0):1.0;
+  const healthyOpen=isPaper&&!s.bins.length&&g.regime==="HEALTHY_RANGE"&&!g.flags.includes("TOXIC_BID")&&!g.flags.includes("TOXIC_ASK");
+  const effHor=isPaper&&c.binStepBps<=50&&c.forecastHorizonSeconds===DEFAULTS.forecastHorizonSeconds?Math.round(480*Math.min(15.0,Math.pow(100/Math.max(10,c.binStepBps),1.65))):c.forecastHorizonSeconds;
+  const evalCfg=isPaper&&c.binStepBps<=50?{...c,forecastHorizonSeconds:effHor,lambda:healthyOpen?c.lambda*stepScale:c.lambda}:c;
+  const rawUnc=referenceUncertainty(s,c);
+  const openHurdleScale=healthyOpen?Math.max(0.25,stepScale):Math.max(0.60,stepScale);
+  const effCooldown=isPaper&&c.binStepBps<=30&&c.cooldownSeconds===DEFAULTS.cooldownSeconds?Math.max(c.cooldownSeconds,300):c.cooldownSeconds;
+  const effectiveCfg={...evalCfg,minImprovementSol:c.minImprovementSol*openHurdleScale,uncertaintySol:rawUnc*openHurdleScale};
+  const sc=forecast(s,evalCfg),results=candidatePlans(s,evalCfg,mode).map(a=>evaluate(s,evalCfg,a,sc)),base=results[0];
   for(const row of results)if(row.action.type==='REPOSITION'&&row.feasible){row.holdComparison=compareWithHold(row,base,effectiveCfg);if(!row.holdComparison.eligible){row.feasible=false;row.reason='REPOSITION_NET_ADVANTAGE_NOT_ESTABLISHED';}}
   const feasible=results.filter(a=>a.feasible).sort((a,b)=>b.utility-a.utility);
   if(!s.bins.length&&!base?.feasible)return {action:{type:'NO_LP'},reason:'BASELINE_UNAVAILABLE_NO_DEPLOYMENT',regime:g.regime,risk:r,candidates:results};
   if(!feasible.length)return {action:{type:s.bins.length?"REMOVE_AND_HOLD":"NO_LP"},reason:"RISK_BLOCKED",regime:g.regime,risk:r,candidates:results};
   let best=selectByUtility(results,base,effectiveCfg,{requireBaseline:!s.bins.length});
-  if(best.action.type==="REPOSITION"&&(s.market.t-s.lastActionTime<c.cooldownSeconds||s.rebalances>=c.maxRebalances||s.turnover+s.rebalanceTurnover>=c.maxTurnoverSol)){if(base.feasible)best=base;else best=feasible.find(v=>v.action.type!=="REPOSITION")||{action:{type:"REMOVE_AND_HOLD"},feasible:false,reason:"REBALANCE_BUDGET"};}
+  if(best.action.type==="REPOSITION"&&(s.market.t-s.lastActionTime<effCooldown||s.rebalances>=c.maxRebalances||s.turnover+s.rebalanceTurnover>=c.maxTurnoverSol)){if(base.feasible)best=base;else best=feasible.find(v=>v.action.type!=="REPOSITION")||{action:{type:"REMOVE_AND_HOLD"},feasible:false,reason:"REBALANCE_BUDGET"};}
+  const confirmedDowntrend=(g.regime==="DOWNTREND"&&prevRegime==="DOWNTREND")||g.flags.includes("TOXIC_BID");
+  if(isPaper&&s.bins.length&&best.action.type==="HOLD"&&confirmedDowntrend){
+    const bidExpY=s.bins.reduce((acc,b)=>acc+b.y,0),totLiqY=s.bins.reduce((acc,b)=>acc+b.liquidity,0);
+    if(totLiqY>EPS&&bidExpY/totLiqY>0.15){
+      const remCand=feasible.find(v=>v.action.type==="REMOVE_AND_HOLD");
+      if(remCand)return {action:remCand.action,reason:"DOWNTREND_BID_PROTECTION",regime:g.regime,risk:r,selected:remCand,candidates:results,forecastLabel:"SYNTHETIC_WEIGHTED_SCENARIOS_NOT_CALIBRATED"};
+    }
+  }
   return {action:best.action,reason:best===base?"BASELINE_WINS_OR_MARGIN":"MAX_FEASIBLE_UTILITY",regime:g.regime,risk:r,selected:best,candidates:results,forecastLabel:"SYNTHETIC_WEIGHTED_SCENARIOS_NOT_CALIBRATED"};
 }
 export {candidatePlans,decide,selectByUtility};

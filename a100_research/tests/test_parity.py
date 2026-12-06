@@ -536,6 +536,125 @@ console.log(JSON.stringify({
         # Longer horizon must yield strictly higher predicted fees instead of flatlining at 1x bin turnover
         self.assertGreater(fees[1], fees[0] * 2.0)
 
+    def test_p0_bleed_downtrend_exit_and_p1_narrow_step_entry_parity(self) -> None:
+        js_out = _run_node(
+            """
+import {Engine as E} from './research/engine.mjs';
+
+// 1. Narrow-step (binStep=20) steady range pool: opens cleanly with extended 2400s horizon & scaled hurdle
+const c20 = E.config({binStepBps: 20, anchorPrice: 1.0, feeBps: 20, protocolShare: 0.05});
+const s20 = E.newState({entry: 'holding', pool: 'STEADY_20', meme: 5, sol: 5, initialPrice: 1.0}, c20);
+const p20 = [1.0, 1.0005, 0.9998, 1.0003, 1.0];
+for (let i = 0; i < p20.length; i++) {
+  const t = 1000 + i * 15;
+  E.event(s20, c20, {
+    type: 'MARKET', id: 's' + i, t, pool: 'STEADY_20', references: [], paperTargetMode: true,
+    targetReference: {pool: 'STEADY_20', price: p20[i], depth: 120, basis: 'TARGET_BIN_SNAPSHOT', observedAt: t, availableAt: t},
+    exitDepth: 120, flowSol: 80, flowWindowSeconds: 240, buyImbalance: 0.0
+  });
+}
+const bins20 = [];
+for (let b = -12; b <= 12; b++) bins20.push({id: b, externalLiquiditySol: 150});
+E.event(s20, c20, {type: 'POOL_STATE', id: 'ps20', t: 1060, bins: bins20});
+const d20 = E.decide(s20, c20, 'adaptive');
+
+// 2. Downtrend exposed-Bid rescue when open
+const c100 = E.config({binStepBps: 100, anchorPrice: 1.0, feeBps: 100, cooldownSeconds: 600});
+const sDt = E.newState({entry: 'holding', pool: 'DT_POOL', meme: 5, sol: 5, initialPrice: 1.0}, c100);
+sDt.bins = [{id: -1, x: 0, y: 2.5, liquidity: 2.5}, {id: 1, x: 2.0, y: 0, liquidity: 2.02}];
+sDt.wallet = {x: 3.0, y: 2.5};
+sDt.status = 'OPEN';
+sDt.lastActionTime = 1000;
+sDt.lastRegime = 'DOWNTREND';
+const pDt = [1.0, 0.992, 0.984, 0.976, 0.968];
+for (let i = 0; i < pDt.length; i++) {
+  const t = 1015 + i * 15;
+  E.event(sDt, c100, {
+    type: 'MARKET', id: 'd' + i, t, pool: 'DT_POOL', references: [], paperTargetMode: true,
+    targetReference: {pool: 'DT_POOL', price: pDt[i], depth: 80, basis: 'TARGET_BIN_SNAPSHOT', observedAt: t, availableAt: t},
+    exitDepth: 80, flowSol: 8, flowWindowSeconds: 240, buyImbalance: -0.3
+  });
+}
+const binsDt = [];
+for (let b = -12; b <= 12; b++) binsDt.push({id: b, externalLiquiditySol: 80});
+E.event(sDt, c100, {type: 'POOL_STATE', id: 'psDt', t: 1075, bins: binsDt});
+const dDt = E.decide(sDt, c100, 'adaptive');
+
+// 3. 30-minute rolling peak slow-bleed stress (-9% over 20 minutes without single-step shock)
+const sBl = E.newState({entry: 'holding', pool: 'BLEED_POOL', meme: 5, sol: 5, initialPrice: 1.0}, c100);
+for (let i = 0; i <= 20; i++) {
+  const t = 2000 + i * 60;
+  const px = Math.exp(-0.0046 * i); // ~ -8.8% over 20 min, tiny -0.46% per minute
+  E.event(sBl, c100, {
+    type: 'MARKET', id: 'b' + i, t, pool: 'BLEED_POOL', references: [], paperTargetMode: true,
+    targetReference: {pool: 'BLEED_POOL', price: px, depth: 80, basis: 'TARGET_BIN_SNAPSHOT', observedAt: t, availableAt: t},
+    exitDepth: 80, flowSol: 8, flowWindowSeconds: 240, buyImbalance: -0.1
+  });
+}
+const gBl = E.classify(sBl, c100);
+
+console.log(JSON.stringify({
+  d20: {type: d20.action.type, utility: d20.selected.utility},
+  dDt: {type: dDt.action.type, reason: dDt.reason},
+  gBl: {regime: gBl.regime, flags: gBl.flags}
+}));
+"""
+        )
+
+        from a100_research.engine import event as py_event
+
+        c20 = config({"binStepBps": 20, "anchorPrice": 1.0, "feeBps": 20, "protocolShare": 0.05})
+        s20 = new_state({"entry": "holding", "pool": "STEADY_20", "meme": 5.0, "sol": 5.0, "initialPrice": 1.0}, c20)
+        for i, px in enumerate([1.0, 1.0005, 0.9998, 1.0003, 1.0]):
+            t = 1000 + i * 15
+            py_event(s20, c20, {
+                "type": "MARKET", "id": f"s{i}", "t": t, "pool": "STEADY_20", "references": [], "paperTargetMode": True,
+                "targetReference": {"pool": "STEADY_20", "price": px, "depth": 120.0, "basis": "TARGET_BIN_SNAPSHOT", "observedAt": t, "availableAt": t},
+                "exitDepth": 120.0, "flowSol": 80.0, "flowWindowSeconds": 240, "buyImbalance": 0.0,
+            })
+        s20["poolBins"] = {b: 150.0 for b in range(-12, 13)}
+        d20 = decide(s20, c20, "adaptive")
+        self.assertEqual(d20["action"]["type"], "OPEN")
+        self.assertEqual(d20["action"]["type"], js_out["d20"]["type"])
+        self.assertAlmostEqual(d20["selected"]["utility"], js_out["d20"]["utility"], places=9)
+
+        c100 = config({"binStepBps": 100, "anchorPrice": 1.0, "feeBps": 100, "cooldownSeconds": 600})
+        s_dt = new_state({"entry": "holding", "pool": "DT_POOL", "meme": 5.0, "sol": 5.0, "initialPrice": 1.0}, c100)
+        s_dt["bins"] = [{"id": -1, "x": 0.0, "y": 2.5, "liquidity": 2.5}, {"id": 1, "x": 2.0, "y": 0.0, "liquidity": 2.02}]
+        s_dt["wallet"] = {"x": 3.0, "y": 2.5}
+        s_dt["status"] = "OPEN"
+        s_dt["lastActionTime"] = 1000
+        s_dt["lastRegime"] = "DOWNTREND"
+        for i, px in enumerate([1.0, 0.992, 0.984, 0.976, 0.968]):
+            t = 1015 + i * 15
+            py_event(s_dt, c100, {
+                "type": "MARKET", "id": f"d{i}", "t": t, "pool": "DT_POOL", "references": [], "paperTargetMode": True,
+                "targetReference": {"pool": "DT_POOL", "price": px, "depth": 80.0, "basis": "TARGET_BIN_SNAPSHOT", "observedAt": t, "availableAt": t},
+                "exitDepth": 80.0, "flowSol": 8.0, "flowWindowSeconds": 240, "buyImbalance": -0.3,
+            })
+        s_dt["poolBins"] = {b: 80.0 for b in range(-12, 13)}
+        d_dt = decide(s_dt, c100, "adaptive")
+        self.assertEqual(d_dt["action"]["type"], "REMOVE_AND_HOLD")
+        self.assertIn(d_dt["reason"], ("DOWNTREND_BID_PROTECTION", "MAX_FEASIBLE_UTILITY"))
+        self.assertEqual(d_dt["action"]["type"], js_out["dDt"]["type"])
+        self.assertEqual(d_dt["reason"], js_out["dDt"]["reason"])
+
+        import math
+        s_bl = new_state({"entry": "holding", "pool": "BLEED_POOL", "meme": 5.0, "sol": 5.0, "initialPrice": 1.0}, c100)
+        for i in range(21):
+            t = 2000 + i * 60
+            px = math.exp(-0.0046 * i)
+            py_event(s_bl, c100, {
+                "type": "MARKET", "id": f"b{i}", "t": t, "pool": "BLEED_POOL", "references": [], "paperTargetMode": True,
+                "targetReference": {"pool": "BLEED_POOL", "price": px, "depth": 80.0, "basis": "TARGET_BIN_SNAPSHOT", "observedAt": t, "availableAt": t},
+                "exitDepth": 80.0, "flowSol": 8.0, "flowWindowSeconds": 240, "buyImbalance": -0.1,
+            })
+        g_bl = classify(s_bl, c100)
+        self.assertEqual(g_bl["regime"], "STRESS")
+        self.assertIn("SLOW_BLEED_STRESS", g_bl["flags"])
+        self.assertEqual(g_bl["regime"], js_out["gBl"]["regime"])
+        self.assertEqual(g_bl["flags"], js_out["gBl"]["flags"])
+
 
 if __name__ == "__main__":
     unittest.main()

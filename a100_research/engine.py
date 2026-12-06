@@ -574,6 +574,24 @@ def classify(s: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
             if acc < -1.5 * c["stressLogReturnThreshold"]:
                 cum_stress = True
                 break
+    bleed_stress = False
+    if paper and len(s.get("history", ())) >= 4:
+        full_h = s["history"]
+        t_now_h = full_h[-1].get("t")
+        p_now_h = (full_h[-1].get("ref") or {}).get("price")
+        if _is_finite_num(t_now_h) and _is_finite_num(p_now_h) and p_now_h > 0:
+            peak_p = float(p_now_h)
+            for idx_h in range(len(full_h) - 2, -1, -1):
+                th = full_h[idx_h].get("t")
+                if _is_finite_num(th) and (t_now_h - th) > 1800:
+                    break
+                ph = (full_h[idx_h].get("ref") or {}).get("price")
+                if _is_finite_num(ph) and ph > peak_p:
+                    peak_p = float(ph)
+            bleed_th = max(0.065, min(0.14, max(2.6 * c["trendLogReturnThreshold"], 8.0 * (c["binStepBps"] / 10000.0))))
+            if peak_p > p_now_h and math.log(p_now_h / peak_p) < -bleed_th:
+                bleed_stress = True
+                flags.append("SLOW_BLEED_STRESS")
 
     mat = markout_summary(s)
     proxy = m.get("proxyMarkout") or s.get("proxyMarkout")
@@ -596,6 +614,7 @@ def classify(s: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
         or "EXIT_DEPTH_LOW" in flags
         or step_stress
         or cum_stress
+        or bleed_stress
     ):
         regime = "STRESS"
     elif not paper and (
@@ -1371,7 +1390,9 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
     is_paper = m.get("paperTargetMode") is True
     flow_window = m.get("flowWindowSeconds") if _is_finite_num(m.get("flowWindowSeconds")) and m["flowWindowSeconds"] > 0 else None
     step_seconds = c["forecastHorizonSeconds"] / c["forecastSteps"]
-    horizon_scale = (2.0 * flow_window / max(2.0 * flow_window, c["forecastHorizonSeconds"])) ** 0.30 if (is_paper and flow_window) else 1.0
+    realization_scale = (0.80 if c["binStepBps"] <= 30 else 0.62) if is_paper else 1.0
+    decay_exp = 0.08 if c["binStepBps"] <= 30 else 0.30
+    horizon_scale = ((2.0 * flow_window / max(2.0 * flow_window, c["forecastHorizonSeconds"])) ** decay_exp) * realization_scale if (is_paper and flow_window) else 1.0
     step_volume = (
         _finite(m["flowSol"], "forecast observed flow") * step_seconds / flow_window * horizon_scale
         if (flow_window and _is_finite_num(m.get("flowSol")))
@@ -1484,22 +1505,22 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
                 missing_ids.add(bid)
                 continue
             fill_bins = crossed_eligible + [(bid, float(ext))]
-            side = "LP_SELL" if cur_offset >= prev_offset else "LP_BUY"
-            if is_paper and len(fill_bins) == 1 and c["binStepBps"] >= 50:
-                raw_band: list[tuple[int, float, float]] = [(bid, float(ext), 0.50)]
+            base_side = "LP_SELL" if cur_offset >= prev_offset else "LP_BUY"
+            if is_paper and len(fill_bins) == 1:
+                raw_band: list[tuple[int, float, float, str]] = [(bid, float(ext), 0.50, base_side)]
                 l_ext = _target_liq(bid - 1)
                 r_ext = _target_liq(bid + 1)
                 if _is_finite_num(l_ext) and l_ext > 0:
-                    raw_band.append((bid - 1, float(l_ext), 0.25))
+                    raw_band.append((bid - 1, float(l_ext), 0.25, "LP_BUY" if (bid - 1) < mid else base_side))
                 if _is_finite_num(r_ext) and r_ext > 0:
-                    raw_band.append((bid + 1, float(r_ext), 0.25))
+                    raw_band.append((bid + 1, float(r_ext), 0.25, "LP_SELL" if (bid + 1) > mid else base_side))
                 w_tot = sum(x[2] for x in raw_band)
-                weighted_bins = [(x[0], x[1], step_volume * (x[2] / w_tot)) for x in raw_band]
+                weighted_bins = [(x[0], x[1], step_volume * (x[2] / w_tot), x[3]) for x in raw_band]
             else:
                 v_each = step_volume / len(fill_bins)
-                weighted_bins = [(fb_id, fb_ext, v_each) for fb_id, fb_ext in fill_bins]
+                weighted_bins = [(fb_id, fb_ext, v_each, base_side) for fb_id, fb_ext in fill_bins]
 
-            for b_idx, (fb_id, fb_ext, bin_vol) in enumerate(weighted_bins):
+            for b_idx, (fb_id, fb_ext, bin_vol, side) in enumerate(weighted_bins):
                 b_px = price(c, fb_id)
                 qty = bin_vol / b_px
                 fee = qty * c["feeBps"] / 10000.0 * (1.0 - c["protocolShare"])
@@ -1514,7 +1535,7 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
                     "mmFeeX": fee if side == "LP_BUY" else 0.0,
                     "mmFeeY": (fee * b_px) if side == "LP_SELL" else 0.0,
                 }
-                if is_paper and bin_vol > 0.5 * fb_ext:
+                if is_paper and (bin_vol > 0.5 * fb_ext or step_seconds >= 180.0):
                     ev_swap["intraStepChurn"] = True
                 events_list.append(ev_swap)
             modeled_vol += step_volume
@@ -1970,6 +1991,7 @@ def decide(
     g = classify(s, c)
     p = s["market"]["ref"]["price"]
     r = risk(s, c, p)
+    prev_regime = s.get("lastRegime")
     s["lastRegime"] = g["regime"]
     if g["regime"] == "UNKNOWN" and not r["violations"] and "HOLDER_CONCENTRATION" not in g["flags"]:
         return {"action": {"type": "HOLD" if s["bins"] else "NO_LP"}, "reason": "WARMUP_OR_INSUFFICIENT_FEATURES", "regime": g["regime"], "risk": r, "candidates": []}
@@ -1977,12 +1999,36 @@ def decide(
         return {"action": {"type": "HOLD" if s["bins"] else "NO_LP"}, "reason": "DEAD_RANGE_HOLD_OR_WAIT", "regime": g["regime"], "risk": r, "candidates": []}
     if not market_admission(g):
         return {"action": {"type": "REMOVE_AND_HOLD" if s["bins"] else "NO_LP"}, "reason": "MARKET_GATE", "regime": g["regime"], "risk": r, "candidates": []}
-    sc = (forecast_fn or forecast)(s, c)
-    plans = candidate_plans(s, c, mode, allow_acquire_sol=allow_acquire_sol, precomputed_regime=g)
+    is_paper = s["market"].get("paperTargetMode") is True
+    step_scale = _clip(c["binStepBps"] / 100.0, 0.12, 1.0) if (is_paper and c["binStepBps"] <= 50) else 1.0
+    healthy_open = (
+        is_paper
+        and not s["bins"]
+        and g["regime"] == "HEALTHY_RANGE"
+        and "TOXIC_BID" not in g["flags"]
+        and "TOXIC_ASK" not in g["flags"]
+    )
+    eff_hor = (
+        int(_js_round(480.0 * min(15.0, (100.0 / max(10.0, float(c["binStepBps"]))) ** 1.65)))
+        if (is_paper and c["binStepBps"] <= 50 and c["forecastHorizonSeconds"] == DEFAULTS["forecastHorizonSeconds"])
+        else c["forecastHorizonSeconds"]
+    )
+    eval_c = (
+        {**c, "forecastHorizonSeconds": eff_hor, "lambda": (c["lambda"] * step_scale) if healthy_open else c["lambda"]}
+        if (is_paper and c["binStepBps"] <= 50)
+        else c
+    )
+    sc = (forecast_fn or forecast)(s, eval_c)
+    plans = candidate_plans(s, eval_c, mode, allow_acquire_sol=allow_acquire_sol, precomputed_regime=g)
+    eff_cooldown = (
+        max(c["cooldownSeconds"], 300)
+        if (is_paper and c["binStepBps"] <= 30 and c["cooldownSeconds"] == DEFAULTS["cooldownSeconds"])
+        else c["cooldownSeconds"]
+    )
     reposition_blocked = bool(
         s["bins"]
         and (
-            s["market"]["t"] - s["lastActionTime"] < c["cooldownSeconds"]
+            s["market"]["t"] - s["lastActionTime"] < eff_cooldown
             or s["rebalances"] >= c["maxRebalances"]
             or s["turnover"] + s["rebalanceTurnover"] >= c["maxTurnoverSol"]
         )
@@ -1991,17 +2037,24 @@ def decide(
         plans = [a for a in plans if a["type"] != "REPOSITION"]
     pre_fn = (lambda bins: allocation_filter({"allocation": bins})) if allocation_filter is not None else None
     precomputed_refs = {
-        id(e): reference(e, c)
+        id(e): reference(e, eval_c)
         for scen in sc
         for e in scen.get("events", ())
+        for _ in (0,)
         if e.get("type") == "MARKET"
     }
     results = [
-        evaluate(s, c, a, sc, pre_filter=pre_fn, precomputed_regime=g, precomputed_refs=precomputed_refs)
+        evaluate(s, eval_c, a, sc, pre_filter=pre_fn, precomputed_regime=g, precomputed_refs=precomputed_refs)
         for a in plans
     ]
     base = results[0]
-    eff_c = {**c, "uncertaintySol": reference_uncertainty(s, c)}
+    raw_unc = reference_uncertainty(s, c)
+    open_hurdle_scale = max(0.25, step_scale) if healthy_open else max(0.60, step_scale)
+    eff_c = {
+        **eval_c,
+        "minImprovementSol": c["minImprovementSol"] * open_hurdle_scale,
+        "uncertaintySol": raw_unc * open_hurdle_scale,
+    }
     for row in results:
         if row["action"]["type"] == "REPOSITION" and row.get("feasible"):
             hc = compare_with_hold(row, base, eff_c)
@@ -2016,7 +2069,7 @@ def decide(
         return {"action": {"type": "REMOVE_AND_HOLD" if s["bins"] else "NO_LP"}, "reason": "RISK_BLOCKED", "regime": g["regime"], "risk": r, "candidates": results}
     best = select_by_utility(results, base, eff_c, require_baseline=not s["bins"])
     if best["action"]["type"] == "REPOSITION" and (
-        s["market"]["t"] - s["lastActionTime"] < c["cooldownSeconds"]
+        s["market"]["t"] - s["lastActionTime"] < eff_cooldown
         or s["rebalances"] >= c["maxRebalances"]
         or s["turnover"] + s["rebalanceTurnover"] >= c["maxTurnoverSol"]
     ):
@@ -2024,6 +2077,21 @@ def decide(
             best = base
         else:
             best = next((v for v in feasible if v["action"]["type"] != "REPOSITION"), {"action": {"type": "REMOVE_AND_HOLD"}, "feasible": False, "reason": "REBALANCE_BUDGET"})
+    confirmed_downtrend = (g["regime"] == "DOWNTREND" and prev_regime == "DOWNTREND") or ("TOXIC_BID" in g["flags"])
+    if is_paper and s["bins"] and best["action"]["type"] == "HOLD" and confirmed_downtrend:
+        bid_exp_y = sum(b["y"] for b in s["bins"])
+        tot_liq_y = sum(b["liquidity"] for b in s["bins"])
+        if tot_liq_y > EPS and (bid_exp_y / tot_liq_y) > 0.15:
+            rem_cand = next((v for v in feasible if v["action"]["type"] == "REMOVE_AND_HOLD"), None)
+            if rem_cand is not None:
+                return {
+                    "action": rem_cand["action"],
+                    "reason": "DOWNTREND_BID_PROTECTION",
+                    "regime": g["regime"],
+                    "risk": r,
+                    "selected": rem_cand,
+                    "candidates": results,
+                }
     return {
         "action": best["action"],
         "reason": "BASELINE_WINS_OR_MARGIN" if best is base else "MAX_FEASIBLE_UTILITY",
@@ -2031,6 +2099,7 @@ def decide(
         "risk": r,
         "selected": best,
         "candidates": results,
+        "effectiveHorizonSeconds": eval_c["forecastHorizonSeconds"],
     }
 
 
@@ -2266,7 +2335,11 @@ def replay_segment_exact(
         # Strictly causal rolling empirical quantile bin-offset paths (O01 upgrade)
         causal_t_hist.append(snap.t)
         causal_id_hist.append(snap.active_id)
-        hor_sec = int(step_cfg["forecastHorizonSeconds"])
+        hor_sec = (
+            int(_js_round(480.0 * min(15.0, (100.0 / max(10.0, float(step_cfg["binStepBps"]))) ** 1.65)))
+            if (step_cfg["binStepBps"] <= 50 and int(step_cfg["forecastHorizonSeconds"]) == int(DEFAULTS["forecastHorizonSeconds"]))
+            else int(step_cfg["forecastHorizonSeconds"])
+        )
         f_steps = int(step_cfg["forecastSteps"])
         if len(causal_t_hist) >= 150 and (snap.t - causal_t_hist[0]) >= hor_sec + 1800 and (idx - cached_emp_step >= 24):
             cached_emp_step = idx
@@ -2321,8 +2394,9 @@ def replay_segment_exact(
         model["lastTime"] = snap.t
         if ref["valid"]:
             model["history"].append(model["market"])
-            if len(model["history"]) > step_cfg["regimeLookback"] + 4:
-                model["history"] = model["history"][-step_cfg["regimeLookback"] :]
+            hist_cap = max(int(step_cfg["regimeLookback"]) + 4, 160)
+            if len(model["history"]) > hist_cap:
+                model["history"] = model["history"][-hist_cap:]
 
         # Resolve matured fee forecasts
         still_waiting = []
@@ -2484,8 +2558,9 @@ def replay_segment_exact(
                             )
                             chosen_action = act
                             if selected_pred_fee is not None and atype in ("OPEN", "REPOSITION"):
+                                eff_pred_hor = int(dec.get("effectiveHorizonSeconds") or step_cfg["forecastHorizonSeconds"])
                                 open_forecast_queue.append(
-                                    (snap.t + int(step_cfg["forecastHorizonSeconds"]), float(selected_pred_fee), marks["gross_fee_y"])
+                                    (snap.t + eff_pred_hor, float(selected_pred_fee), marks["gross_fee_y"])
                                 )
                         except LedgerError as exc:
                             rejection_counts[str(exc)] += 1

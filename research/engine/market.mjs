@@ -76,6 +76,21 @@ function classify(s,c){
       if(acc < -1.5*c.stressLogReturnThreshold){cumStress=true;break;}
     }
   }
+  let bleedStress=false;
+  if(paper&&s.history.length>=4){
+    const fullH=s.history,tNowH=fullH.at(-1)?.t,pNowH=fullH.at(-1)?.ref?.price;
+    if(Number.isFinite(tNowH)&&Number.isFinite(pNowH)&&pNowH>0){
+      let peakP=pNowH;
+      for(let k=fullH.length-2;k>=0;k--){
+        const tk=fullH[k]?.t;
+        if(Number.isFinite(tk)&&tNowH-tk>1800)break;
+        const pk=fullH[k]?.ref?.price;
+        if(Number.isFinite(pk)&&pk>peakP)peakP=pk;
+      }
+      const bleedTh=Math.max(0.065,Math.min(0.14,Math.max(2.6*c.trendLogReturnThreshold,8.0*(c.binStepBps/10000))));
+      if(peakP>pNowH&&Math.log(pNowH/peakP) < -bleedTh){bleedStress=true;flags.push("SLOW_BLEED_STRESS");}
+    }
+  }
 
   const mature=markoutSummary(s);
   const proxy=m.proxyMarkout??s.proxyMarkout??null;
@@ -92,7 +107,7 @@ function classify(s,c){
   const downEffThreshold=prevRegime==="DOWNTREND"?c.trendEfficiencyThreshold*0.8:c.trendEfficiencyThreshold;
 
   let regime="HEALTHY_RANGE";
-  if(flags.includes("TOKEN_RISK")||flags.includes("EXIT_DEPTH_LOW")||stepStress||cumStress)regime="STRESS";
+  if(flags.includes("TOKEN_RISK")||flags.includes("EXIT_DEPTH_LOW")||stepStress||cumStress||bleedStress)regime="STRESS";
   else if(!paper&&(flags.includes("HOLDER_UNKNOWN")||flags.includes("FLOW_UNKNOWN")||ps.length<c.regimeMinObservations))regime="UNKNOWN";
   else if(m.holderOutflow>c.holderOutflowThreshold&&m.buyImbalance<0)regime="DISTRIBUTION_RANGE";
   else if(flags.includes("FLOW_LOW"))regime="DEAD_RANGE";

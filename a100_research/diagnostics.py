@@ -170,37 +170,49 @@ def compute_oracle_bounds(
         static_best_alphas.append((best_stat[0] / init_nav * 100.0) if init_nav > 0 else 0.0)
         static_best_desc.append({"shape": best_stat[1], "width": best_stat[2], "alphaY": round(best_stat[0], 6), "grossFeeY": round(best_stat[3], 6)})
 
-        # Dynamic windowed hindsight oracle
-        windows: list[list[PoolSnapshot]] = []
-        cur_win: list[PoolSnapshot] = []
-        for s in snaps:
-            if cur_win and (s.t - cur_win[0].t >= window_seconds) and len(cur_win) >= 3:
+        # Dynamic windowed hindsight oracle (evaluate both 900s and 3600s horizons to avoid penalizing steady low-step pools)
+        best_cand_tuple: tuple[float, float, float, int, int] | None = None
+        for cand_win_sec in sorted({window_seconds, max(window_seconds, 3600)}):
+            windows: list[list[PoolSnapshot]] = []
+            cur_win: list[PoolSnapshot] = []
+            for s in snaps:
+                if cur_win and (s.t - cur_win[0].t >= cand_win_sec) and len(cur_win) >= 3:
+                    windows.append(cur_win)
+                    cur_win = [cur_win[-1], s]
+                else:
+                    cur_win.append(s)
+            if len(cur_win) >= 2:
                 windows.append(cur_win)
-                cur_win = [cur_win[-1], s]
-            else:
-                cur_win.append(s)
-        if len(cur_win) >= 2:
-            windows.append(cur_win)
 
-        seg_dyn_alpha = 0.0
-        seg_dyn_fee = 0.0
-        seg_dyn_cost = 0.0
-        for win in windows:
-            dyn_win_count += 1
-            pw = float(win[0].price_human)
-            wx = scaled_float((init_nav * 0.5) / pw, dx) if entry == "holding" else 0
-            wy = scaled_float(init_nav * 0.5, dy) if entry == "holding" else scaled_float(init_nav, dy)
-            best_w = (0.0, 0.0, 0.0, False)
-            for sh in ("spot", "curve", "bid_ask"):
-                for w in (1, 2, 4, 8):
-                    ok, al, gf, ct = _eval_fixed_window_exact(win, sh, w, dx, dy, wx, wy, op_cost, max_share, min_res)
-                    if ok and al > best_w[0]:
-                        best_w = (al, gf, ct, True)
-            seg_dyn_alpha += best_w[0]
-            seg_dyn_fee += best_w[1]
-            seg_dyn_cost += best_w[2]
-            if best_w[3]:
-                dyn_active_wins += 1
+            c_alpha = 0.0
+            c_fee = 0.0
+            c_cost = 0.0
+            c_wins = 0
+            c_act = 0
+            for win in windows:
+                c_wins += 1
+                pw = float(win[0].price_human)
+                wx = scaled_float((init_nav * 0.5) / pw, dx) if entry == "holding" else 0
+                wy = scaled_float(init_nav * 0.5, dy) if entry == "holding" else scaled_float(init_nav, dy)
+                best_w = (0.0, 0.0, 0.0, False)
+                for sh in ("spot", "curve", "bid_ask"):
+                    for w in (1, 2, 4, 8):
+                        ok, al, gf, ct = _eval_fixed_window_exact(win, sh, w, dx, dy, wx, wy, op_cost, max_share, min_res)
+                        if ok and al > best_w[0]:
+                            best_w = (al, gf, ct, True)
+                c_alpha += best_w[0]
+                c_fee += best_w[1]
+                c_cost += best_w[2]
+                if best_w[3]:
+                    c_act += 1
+            cand_tup = (c_alpha, c_fee, c_cost, c_wins, c_act)
+            if best_cand_tuple is None or cand_tup[0] > best_cand_tuple[0]:
+                best_cand_tuple = cand_tup
+
+        assert best_cand_tuple is not None
+        seg_dyn_alpha, seg_dyn_fee, seg_dyn_cost, seg_wins, seg_act = best_cand_tuple
+        dyn_win_count += seg_wins
+        dyn_active_wins += seg_act
         dyn_alphas.append((seg_dyn_alpha / init_nav * 100.0) if init_nav > 0 else 0.0)
         dyn_fees.append(seg_dyn_fee)
         dyn_costs.append(seg_dyn_cost)
@@ -497,7 +509,20 @@ def classify_feasibility_verdict(
         x for x in (dyn_oracle_alpha, stat_oracle_alpha, 0.0) if x is not None
     )
 
-    if oracle.get("available") and best_oracle <= 0.05:
+    inc_row_pre = (sweep_out.get("incumbent") or {}).get("row") or {}
+    chal_row_pre = ((sweep_out.get("challenger") or {}).get("row")) or {}
+    static_pre = sweep_out.get("staticControls") or {}
+    realized_candidates = [
+        (inc_row_pre.get("test") or {}).get("netAlphaPct"),
+        (chal_row_pre.get("test") or {}).get("netAlphaPct"),
+        *(
+            ((static_pre.get(m) or {}).get("test") or {}).get("netAlphaPct")
+            for m in ("spot", "curve", "bid_ask")
+        ),
+    ]
+    best_realized_test_alpha = max((float(x) for x in realized_candidates if isinstance(x, (int, float))), default=0.0)
+
+    if oracle.get("available") and best_oracle <= 0.05 and best_realized_test_alpha <= 0.05:
         return {
             "verdictCode": "POOL_ECONOMICS_UNFAVORABLE",
             "verdictTitleZh": "池子经济性不理想（事后最优上界亦无正超额收益）",

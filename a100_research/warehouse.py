@@ -382,6 +382,23 @@ def stage_to_cache(
     return target_root
 
 
+def _coalesce_intervals(intervals: list[dict[str, Any]], merge_gap_ms: int = 300_000) -> list[dict[str, Any]]:
+    if len(intervals) <= 1:
+        return intervals
+    ordered = sorted(intervals, key=lambda x: int(x["entered_ms"]))
+    merged: list[dict[str, Any]] = [dict(ordered[0])]
+    for iv in ordered[1:]:
+        prev = merged[-1]
+        prev_hi = prev.get("exit_ms")
+        cur_lo = int(iv["entered_ms"])
+        if prev_hi is None or (cur_lo - int(prev_hi)) <= merge_gap_ms:
+            cur_hi = iv.get("exit_ms")
+            prev["exit_ms"] = None if (prev_hi is None or cur_hi is None) else max(int(prev_hi), int(cur_hi))
+        else:
+            merged.append(dict(iv))
+    return merged
+
+
 def _interval_for_ms(intervals: list[dict[str, Any]], observed_ms: int) -> int | None:
     if not intervals:
         return None
@@ -397,7 +414,7 @@ def load_pool_dataset(
     study_root: Path,
     pool: str,
     selection_path: Path | None = None,
-    max_gap_seconds: int = 120,
+    max_gap_seconds: int = 300,
     flow_window_seconds: int = 240,
     verify_hashes: bool = True,
     cache_dir: Path | None = None,
@@ -489,9 +506,10 @@ def load_pool_dataset(
     swap_times = [s.block_time for s in swaps]
     swap_slots = [s.slot for s in swaps]
 
-    intervals = [
+    raw_intervals = [
         iv for iv in (catalog.get("poolIntervals") or []) if iv.get("pool") == pool
     ] if catalog.get("dynamicPools") else []
+    intervals = _coalesce_intervals(raw_intervals, merge_gap_ms=max_gap_seconds * 1000)
 
     snapshots: list[PoolSnapshot] = []
     fee_state_present = 0

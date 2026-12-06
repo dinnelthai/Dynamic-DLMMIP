@@ -68,14 +68,14 @@ def generate_parameter_grid(max_configs: int = 256, seed: int = 42) -> list[dict
     if max_configs <= 1:
         return configs
 
-    # Deterministic structured anchors around key economic hypotheses
+    # Deterministic structured anchors around key economic hypotheses (safe non-reckless bounds)
     structured = [
-        {"lambda": 0.15, "kappaSol": 0.1, "targetRatio": 0.5, "minImprovementSol": 0.001, "uncertaintySol": 0.001, "cooldownSeconds": 60, "forecastHorizonSeconds": 1800},
-        {"lambda": 1.0, "kappaSol": 0.3, "targetRatio": 0.35, "minImprovementSol": 0.005, "uncertaintySol": 0.005, "cooldownSeconds": 180},
-        {"lambda": 0.25, "kappaSol": 0.05, "targetRatio": 0.5, "minImprovementSol": 0.0005, "uncertaintySol": 0.0005, "cooldownSeconds": 30, "trendEfficiencyThreshold": 0.75, "forecastHorizonSeconds": 3600},
-        {"lambda": 0.1, "kappaSol": 0.05, "targetRatio": 0.5, "minImprovementSol": 0.0, "uncertaintySol": 0.0005, "cooldownSeconds": 45, "regimeLookback": 24, "forecastHorizonSeconds": 2400},
-        {"lambda": 2.0, "kappaSol": 0.5, "targetRatio": 0.25, "minImprovementSol": 0.01, "uncertaintySol": 0.01, "cooldownSeconds": 300, "trendLogReturnThreshold": 0.04},
-        {"lambda": 0.3, "kappaSol": 0.15, "targetRatio": 0.6, "minImprovementSol": 0.002, "uncertaintySol": 0.002, "cooldownSeconds": 90, "regimeLookback": 8, "forecastHorizonSeconds": 900},
+        {"lambda": 0.25, "kappaSol": 0.12, "targetRatio": 0.45, "minImprovementSol": 0.002, "uncertaintySol": 0.002, "cooldownSeconds": 90, "forecastHorizonSeconds": 1200},
+        {"lambda": 0.85, "kappaSol": 0.30, "targetRatio": 0.35, "minImprovementSol": 0.005, "uncertaintySol": 0.004, "cooldownSeconds": 180},
+        {"lambda": 0.35, "kappaSol": 0.10, "targetRatio": 0.50, "minImprovementSol": 0.001, "uncertaintySol": 0.001, "cooldownSeconds": 60, "trendEfficiencyThreshold": 0.60, "forecastHorizonSeconds": 1800},
+        {"lambda": 0.30, "kappaSol": 0.10, "targetRatio": 0.45, "minImprovementSol": 0.001, "uncertaintySol": 0.0015, "cooldownSeconds": 60, "regimeLookback": 18, "forecastHorizonSeconds": 2400},
+        {"lambda": 1.50, "kappaSol": 0.40, "targetRatio": 0.30, "minImprovementSol": 0.006, "uncertaintySol": 0.006, "cooldownSeconds": 240, "trendLogReturnThreshold": 0.018},
+        {"lambda": 0.45, "kappaSol": 0.18, "targetRatio": 0.50, "minImprovementSol": 0.0025, "uncertaintySol": 0.0025, "cooldownSeconds": 90, "regimeLookback": 10, "forecastHorizonSeconds": 900},
     ]
     seen = {tuple(sorted(configs[0].items()))}
     for sc in structured:
@@ -109,16 +109,16 @@ def generate_parameter_grid(max_configs: int = 256, seed: int = 42) -> list[dict
 
     for i in range(n_rem):
         cand = {
-            "lambda": round(float(math.exp(math.log(0.05) + u_lam[i] * (math.log(4.0) - math.log(0.05)))), 4),
-            "kappaSol": round(float(u_kap[i] * 1.2), 4),
-            "targetRatio": round(float(0.2 + u_tgt[i] * 0.6), 4),
-            "minImprovementSol": round(float(u_imp[i] * 0.02), 5),
-            "uncertaintySol": round(float(u_unc[i] * 0.015), 5),
-            "cooldownSeconds": int(round(15 + u_cd[i] * (1200 - 15))),
-            "regimeLookback": int(round(6 + u_lb[i] * (48 - 6))),
-            "trendEfficiencyThreshold": round(float(0.45 + u_eff[i] * (0.85 - 0.45)), 4),
-            "trendLogReturnThreshold": round(float(0.005 + u_tr[i] * (0.075 - 0.005)), 4),
-            "forecastHorizonSeconds": int(round(300 + u_hor[i] * (3600 - 300))),
+            "lambda": round(float(math.exp(math.log(0.20) + u_lam[i] * (math.log(3.0) - math.log(0.20)))), 4),
+            "kappaSol": round(float(0.05 + u_kap[i] * 0.95), 4),
+            "targetRatio": round(float(0.25 + u_tgt[i] * 0.40), 4),
+            "minImprovementSol": round(float(0.0005 + u_imp[i] * 0.0145), 5),
+            "uncertaintySol": round(float(0.0005 + u_unc[i] * 0.0115), 5),
+            "cooldownSeconds": int(round(45 + u_cd[i] * (900 - 45))),
+            "regimeLookback": int(round(6 + u_lb[i] * (36 - 6))),
+            "trendEfficiencyThreshold": round(float(0.45 + u_eff[i] * (0.72 - 0.45)), 4),
+            "trendLogReturnThreshold": round(float(0.008 + u_tr[i] * (0.045 - 0.008)), 4),
+            "forecastHorizonSeconds": int(round(360 + u_hor[i] * (3600 - 360))),
         }
         key = tuple(sorted(cand.items()))
         if key not in seen:
@@ -377,6 +377,27 @@ def screen_configs_gpu(
         prev_regime = np.zeros(B, dtype=np.int8)
         bid_to_col = data["bid_to_col"]
         step_ratio = 1.0 + data["bin_step"] / 10000.0
+        seg_step_scale = min(1.0, max(0.12, data["bin_step"] / 100.0)) if data["bin_step"] <= 50 else 1.0
+        seg_hor_sec = np.where(
+            (data["bin_step"] <= 50) & (np.abs(hor_sec - float(DEFAULTS["forecastHorizonSeconds"])) < 1e-6),
+            round(480.0 * min(15.0, (100.0 / max(10.0, float(data["bin_step"]))) ** 1.65)),
+            hor_sec,
+        )
+        bleed_th_vec = np.maximum(0.065, np.minimum(0.14, np.maximum(2.6 * tr_th, 8.0 * (data["bin_step"] / 10000.0))))
+        base_margin = min_imp + 1.85 * unc
+        open_margin_np = base_margin * max(0.25, seg_step_scale)
+        reb_margin_np = base_margin * max(0.60, seg_step_scale)
+        seg_lam_np = lam * seg_step_scale if data["bin_step"] <= 50 else lam
+        seg_cool_np = np.where(
+            (data["bin_step"] <= 30) & (np.abs(cooldown - float(DEFAULTS["cooldownSeconds"])) < 1e-6),
+            np.maximum(cooldown, 300.0),
+            cooldown,
+        )
+        if use_torch:
+            t_open_margin = xp.tensor(open_margin_np, device=dev, dtype=dtype)
+            t_reb_margin = xp.tensor(reb_margin_np, device=dev, dtype=dtype)
+            t_seg_lam = xp.tensor(seg_lam_np, device=dev, dtype=dtype)
+            d_seg_cool = xp.tensor(seg_cool_np, device=dev, dtype=dtype)
 
         for t_idx in range(T):
             px = float(data["prices"][t_idx])
@@ -474,6 +495,18 @@ def screen_configs_gpu(
                 effs[mask_lb] = eff_val
                 stress_flag[mask_lb] = st_val
 
+            if t_idx >= 3 and px > 0:
+                p_win_30m = px
+                for k30 in range(t_idx - 1, -1, -1):
+                    if (ts - float(data["timestamps"][k30])) > 1800.0:
+                        break
+                    pk30 = float(data["prices"][k30])
+                    if pk30 > p_win_30m:
+                        p_win_30m = pk30
+                if p_win_30m > px:
+                    dd_log_30m = math.log(px / p_win_30m)
+                    stress_flag |= dd_log_30m < -bleed_th_vec
+
             stress_flag |= ex_depth < float(DEFAULTS["minDepthSol"])
             dead_flag = (flow_y > 0) and (flow_y < float(DEFAULTS["minFlowSol"]))
             if dead_flag:
@@ -484,6 +517,7 @@ def screen_configs_gpu(
             dn_eff_th = np.where(prev_regime == -1, eff_th * 0.8, eff_th)
             uptrend = admitted & (effs > up_eff_th) & (trends > tr_th)
             downtrend = admitted & (effs > dn_eff_th) & (trends < -tr_th)
+            confirmed_downtrend = downtrend & (prev_regime == -1)
             prev_regime = np.where(uptrend, 1, np.where(downtrend, -1, 0)).astype(np.int8)
 
             # Map rel_offsets (-8..+8 around active_id) to columns in M
@@ -509,7 +543,13 @@ def screen_configs_gpu(
             sum_wy = np.sum(sub_wy, axis=1)
             # Vectorized 5-scenario proxy evaluation over [B, C]
             # Proxy compares expected horizon fee capture minus IL & CVaR across 5 deterministic scenarios
-            step_vol_y = (flow_y * (hor_sec / flow_win)) if (flow_y > 0 and flow_win > 0) else np.zeros(B)
+            if flow_y > 0 and flow_win > 0:
+                real_s = 0.80 if data["bin_step"] <= 30 else 0.62
+                dec_e = 0.08 if data["bin_step"] <= 30 else 0.30
+                h_scale = ((2.0 * flow_win / np.maximum(2.0 * flow_win, seg_hor_sec)) ** dec_e) * real_s
+                step_vol_y = flow_y * (seg_hor_sec / flow_win) * h_scale
+            else:
+                step_vol_y = np.zeros(B)
             amp = np.clip(np.round(np.where(vols > 0, vols, 0.02) / math.log(step_ratio)), 2.0, 8.0)
 
             # Simplified exact-aligned 5-scenario utility proxy across [B, C]
@@ -554,7 +594,8 @@ def screen_configs_gpu(
                 alpha_loss = xp.maximum(0.5 * bid_tot * stress_move, 0.25 * ask_tot * stress_move) + op_cost
                 term_ratio = xp.where(nav_v.view(B, 1) > 1e-9, (ask_tot + bid_tot * 0.3) / nav_v.view(B, 1), t_zero)
                 exp_il = 0.25 * (bid_tot + ask_tot) * (stress_move ** 2)
-                cand_util = (exp_fee - exp_il - op_cost) - t_lam.view(B, 1) * alpha_loss - t_kap.view(B, 1) * ((term_ratio - t_tgt.view(B, 1)) ** 2)
+                eff_lam_t = xp.where(is_open, t_lam, t_seg_lam).view(B, 1)
+                cand_util = (exp_fee - exp_il - op_cost) - eff_lam_t * alpha_loss - t_kap.view(B, 1) * ((term_ratio - t_tgt.view(B, 1)) ** 2)
                 # Mask empty candidates
                 has_dep = (bid_tot + ask_tot) > 1e-6
                 cand_util = xp.where(has_dep, cand_util, t_neg_inf)
@@ -562,9 +603,12 @@ def screen_configs_gpu(
 
                 # Compare against baseline (HOLD/NO_LP has ~0 incremental utility)
                 t_ts = xp.tensor(ts, device=dev, dtype=dtype)
-                can_act = xp.tensor(admitted, device=dev, dtype=xp.bool) & (t_ts - last_act_t >= d_cool) & (rebalances < max_reb) & (best_u > t_margin)
-                # Exit on stress
-                must_exit = xp.tensor(stress_flag, device=dev, dtype=xp.bool) & is_open
+                eff_margin = xp.where(is_open, t_reb_margin, t_open_margin)
+                can_act = xp.tensor(admitted, device=dev, dtype=xp.bool) & (t_ts - last_act_t >= d_seg_cool) & (rebalances < max_reb) & (best_u > eff_margin)
+                # Exit on stress or 2-step confirmed downtrend with exposed Bid liquidity
+                pos_tot_liq = princ_x * px + princ_y
+                dt_bid_exit = xp.tensor(confirmed_downtrend, device=dev, dtype=xp.bool) & is_open & (pos_tot_liq > 1e-9) & (princ_y > 0.15 * pos_tot_liq)
+                must_exit = (xp.tensor(stress_flag, device=dev, dtype=xp.bool) & is_open) | dt_bid_exit
                 # Apply exits
                 wallet_x = xp.where(must_exit, tot_x, wallet_x)
                 wallet_y = xp.where(must_exit, xp.clamp(tot_y - op_cost, min=0.0), wallet_y)
@@ -576,7 +620,7 @@ def screen_configs_gpu(
                 last_act_t = xp.where(must_exit, t_ts, last_act_t)
 
                 # Apply OPEN / REPOSITION where can_act and not is_open (or significant reposition)
-                do_open = can_act & (~must_exit) & ((~is_open) | (best_u > t_margin * 2.0))
+                do_open = can_act & (~must_exit) & ((~is_open) | (best_u > t_reb_margin * 2.0))
                 if xp.any(do_open):
                     sel_dx = xp.gather(dep_x, 1, best_ci.view(B, 1, 1).expand(B, 1, len(cols_idx))).squeeze(1)
                     sel_dy = xp.gather(dep_y, 1, best_ci.view(B, 1, 1).expand(B, 1, len(cols_idx))).squeeze(1)
@@ -622,14 +666,18 @@ def screen_configs_gpu(
                 alpha_loss = np.maximum(0.5 * bid_tot * stress_move, 0.25 * ask_tot * stress_move) + op_cost
                 term_ratio = np.where(nav_v[:, None] > 1e-9, (ask_tot + bid_tot * 0.3) / nav_v[:, None], 0.0)
                 exp_il = 0.25 * (bid_tot + ask_tot) * (stress_move ** 2)
-                cand_util = (exp_fee - exp_il - op_cost) - lam[:, None] * alpha_loss - kap[:, None] * ((term_ratio - tgt[:, None]) ** 2)
+                eff_lam_np = np.where(is_open, lam, seg_lam_np)[:, None]
+                cand_util = (exp_fee - exp_il - op_cost) - eff_lam_np * alpha_loss - kap[:, None] * ((term_ratio - tgt[:, None]) ** 2)
                 has_dep = (bid_tot + ask_tot) > 1e-6
                 cand_util = np.where(has_dep, cand_util, -1e18)
                 best_ci = np.argmax(cand_util, axis=1)
                 best_u = cand_util[np.arange(B), best_ci]
 
-                can_act = admitted & ((ts - last_act_t) >= cooldown) & (rebalances < max_reb) & (best_u > t_margin)
-                must_exit = stress_flag & is_open
+                eff_margin_np = np.where(is_open, reb_margin_np, open_margin_np)
+                can_act = admitted & ((ts - last_act_t) >= seg_cool_np) & (rebalances < max_reb) & (best_u > eff_margin_np)
+                pos_tot_liq_np = princ_x * px + princ_y
+                dt_bid_exit_np = confirmed_downtrend & is_open & (pos_tot_liq_np > 1e-9) & (princ_y > 0.15 * pos_tot_liq_np)
+                must_exit = (stress_flag & is_open) | dt_bid_exit_np
                 if np.any(must_exit):
                     wallet_x[must_exit] = tot_x[must_exit]
                     wallet_y[must_exit] = np.maximum(0.0, tot_y[must_exit] - op_cost)
@@ -640,7 +688,7 @@ def screen_configs_gpu(
                     shares[must_exit] = 0.0
                     last_act_t[must_exit] = ts
 
-                do_open = can_act & (~must_exit) & ((~is_open) | (best_u > t_margin * 2.0))
+                do_open = can_act & (~must_exit) & ((~is_open) | (best_u > reb_margin_np * 2.0))
                 if np.any(do_open):
                     rows_idx = np.arange(B)
                     sel_dx = dep_x[rows_idx, best_ci]
@@ -955,37 +1003,44 @@ def run_gpu_sweep(
             if cid == 0:
                 incumbent_bundle = {"row": row, "train": tr, "validation": va, "test": te}
             else:
+                inc_tr_score = incumbent_bundle["train"]["score"] if incumbent_bundle is not None else None
+                inc_tr_dd = float((incumbent_bundle["train"].get("maxDrawdownPct") or 0.0) if incumbent_bundle is not None else 0.0)
+                tr_dd = float(tr.get("maxDrawdownPct") or 0.0)
+                min_score_delta = 0.03 if max_configs > 16 else 1e-4
                 train_ok = (
                     tr["score"] is not None
-                    and incumbent_bundle is not None
-                    and incumbent_bundle["train"]["score"] is not None
+                    and inc_tr_score is not None
                     and tr["riskBreaches"] <= incumbent_bundle["train"]["riskBreaches"]
-                    and tr["score"] > incumbent_bundle["train"]["score"] + 1e-4
+                    and tr_dd <= inc_tr_dd + 1.5
+                    and tr["score"] > inc_tr_score + min_score_delta
                 )
                 has_val = (
                     incumbent_bundle is not None
                     and incumbent_bundle["validation"]["segmentCount"] > 0
                     and incumbent_bundle["validation"]["score"] is not None
                 )
+                inc_va_score = incumbent_bundle["validation"]["score"] if has_val else None
+                inc_va_dd = float((incumbent_bundle["validation"].get("maxDrawdownPct") or 0.0) if has_val else 0.0)
+                inc_va_alpha = float((incumbent_bundle["validation"].get("netAlphaPct") or 0.0) if has_val else 0.0)
+                va_dd = float(va.get("maxDrawdownPct") or 0.0)
+                va_alpha = float(va.get("netAlphaPct") or 0.0)
                 val_ok = (
                     not has_val
                     or (
                         va["score"] is not None
                         and va["riskBreaches"] <= incumbent_bundle["validation"]["riskBreaches"]
-                        and va["score"] > incumbent_bundle["validation"]["score"] + 1e-4
+                        and va_dd <= inc_va_dd + 1.5
+                        and va["score"] > inc_va_score + min_score_delta
+                        and (max_configs <= 16 or va_alpha > max(0.02, inc_va_alpha))
                     )
                 )
                 if train_ok and val_ok:
-                    if best_train_challenger is None:
+                    tr_gain = float(tr["score"] - inc_tr_score)
+                    va_gain = float(va["score"] - inc_va_score) if has_val else tr_gain
+                    robust_rank = (0.65 * min(tr_gain, va_gain) + 0.35 * va_gain, va_gain, tr_gain)
+                    row["_robustRank"] = robust_rank
+                    if best_train_challenger is None or robust_rank > best_train_challenger.get("_robustRank", (-1e9, -1e9, -1e9)):
                         best_train_challenger = row
-                    else:
-                        cur_key = (va["score"] if has_val else tr["score"], tr["score"])
-                        prev_key = (
-                            best_train_challenger["validation"]["score"] if has_val else best_train_challenger["train"]["score"],
-                            best_train_challenger["train"]["score"],
-                        )
-                        if cur_key > prev_key:
-                            best_train_challenger = row
 
         # Evaluate Frozen Test + step traces in parallel on the single Train+Validation-gated challenger
         challenger_bundle: dict[str, Any] | None = None
