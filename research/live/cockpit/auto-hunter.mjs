@@ -49,7 +49,7 @@ const TIER2_MAJOR_SYMBOLS = new Set([
 const METEORA_API_BASE = 'https://dlmm.datapi.meteora.ag';
 const POSITION_RENT_SOL = 0.0574; // Real Solana Meteora Position V2 rent-exempt lamports (refunded on close)
 // Frozen shadow-arena version. Any rule change must bump this and start a fresh, archived run.
-export const STRATEGY_VERSION = 'v1';
+export const STRATEGY_VERSION = 'v2';
 // Never open / rebalance on a snapshot older than this: shadow fills must use prices that still exist on-chain.
 const MAX_SNAPSHOT_AGE_MS = 15000;
 // Our liquidity may be at most this share of total pool depth, and at most this share of any non-empty bin.
@@ -145,8 +145,8 @@ export const STRATEGY_SPECS = [
     minTvlUsd: 40000,
     minExitSol: 2.0,
     maxEntryImpactBps: 95,
-    widthScale: 1.45,
-    rebalanceOutMs: 300000,
+    widthScale: 1.22,
+    rebalanceOutMs: 480000,
     stopLossPct: -5.0,
     allowDowntrend: false
   },
@@ -419,7 +419,9 @@ export function scorePoolCandidate(rawPool, strategyProfile = 'balanced') {
     const has30m = rawPool.fees?.['30m'] != null;
     const f30 = Number(rawPool.fees?.['30m']) || 0;
     const liveDailyPct = tvl > 0 ? ((f30 * 48) / tvl) * 100 : (fees24h / tvl) * 100;
-    if (has30m && (f30 < 2.5 || liveDailyPct < 0.12)) {
+    const minLiveDailyPct = assetTier === 'TIER_1_ANCHOR' ? 0.12 : 0.25;
+    const minF30Usd = assetTier === 'TIER_1_ANCHOR' ? 2.5 : 3.5;
+    if (has30m && (f30 < minF30Usd || liveDailyPct < minLiveDailyPct)) {
       return {
         pool: addr, symbolX, symbolY, mintX: tx.address, mintY: ty.address,
         tvl, vol24h, fees24h, binStep, dynFeePct, currentPrice,
@@ -427,7 +429,7 @@ export function scorePoolCandidate(rawPool, strategyProfile = 'balanced') {
         turnover24h: vol24h / tvl,
         score: 29,
         stage: 'REJECTED',
-        rejectReason: `30m 实时套利流休眠 (${liveDailyPct.toFixed(2)}%/日)`
+        rejectReason: `30m 实时套利流休眠 (${liveDailyPct.toFixed(2)}%/日 < ${minLiveDailyPct}%/日)`
       };
     }
   }
@@ -481,8 +483,9 @@ export function scorePoolCandidate(rawPool, strategyProfile = 'balanced') {
     const has30m = rawPool.fees?.['30m'] != null;
     const fees30m = Number(rawPool.fees?.['30m']) || 0;
     const impliedDailyFee = has30m ? fees30m * 48 : fees24h;
+    const liveDailyPct = tvl > 0 ? (impliedDailyFee / tvl) * 100 : 0;
     const pulseAccel = has30m && fees24h > 0 ? impliedDailyFee / fees24h : 1.0;
-    if (has30m && (fees30m < 6 || pulseAccel < 0.38)) {
+    if ((has30m && (fees30m < 6 || pulseAccel < 0.38)) || liveDailyPct < 0.35) {
       return {
         pool: addr, symbolX, symbolY, mintX: tx.address, mintY: ty.address,
         tvl, vol24h, fees24h, binStep, dynFeePct, currentPrice,
@@ -490,7 +493,10 @@ export function scorePoolCandidate(rawPool, strategyProfile = 'balanced') {
         turnover24h: vol24h / tvl,
         score: 30,
         stage: 'REJECTED',
-        rejectReason: `30m 实时热度退潮 (脉冲比 ${pulseAccel.toFixed(2)}x)`
+        rejectReason:
+          liveDailyPct < 0.35
+            ? `实时费率过低 (${liveDailyPct.toFixed(2)}%/日 < 0.35%/日)`
+            : `30m 实时热度退潮 (脉冲比 ${pulseAccel.toFixed(2)}x)`
       };
     }
   }
@@ -1480,8 +1486,9 @@ export function createAutoHunterEngine({
       curY += b.currentY;
     }
 
+    const isAskLadder = Boolean(bot.singleSidedSol && (baseIsSol || bot.askRecoveryMode));
     const nowInRange = bot.singleSidedSol
-      ? baseIsSol
+      ? isAskLadder
         ? market.activeId >= bot.lowerBinId - 3 && market.activeId <= bot.upperBinId
         : market.activeId >= bot.lowerBinId && market.activeId <= bot.upperBinId + 3
       : market.activeId >= bot.lowerBinId && market.activeId <= bot.upperBinId;
@@ -1536,7 +1543,9 @@ export function createAutoHunterEngine({
       bot.pnlUsdPct = entryUsd > 0 ? ((bot.currentValueSol * market.activePrice) / entryUsd - 1) * 100 : 0;
       bot.riskPnlPct = bot.pnlUsdPct;
     } else {
-      bot.riskPnlPct = bot.pnlPct;
+      const costBasis = Number.isFinite(bot.costBasisSol) && bot.costBasisSol > 0 ? bot.costBasisSol : bot.allocatedSol;
+      const cumulativePnlSol = (bot.cumulativeRealizedSol || 0) + bot.pnlSol;
+      bot.riskPnlPct = costBasis > 0 ? (cumulativePnlSol / costBasis) * 100 : bot.pnlPct;
     }
     bot.miniSpectrum = buildMiniSpectrum(market, bot);
 
@@ -1967,6 +1976,31 @@ export function createAutoHunterEngine({
       vault.totalGasSimulatedSol += closeGas + openGas;
       vault.activeBots.delete(bot.pool);
 
+      vault.closedBotHistory.unshift({
+        id: bot.id,
+        strategyId: spec.id,
+        strategyLabel: spec.shortLabel,
+        pool: bot.pool,
+        symbolX: bot.symbolX,
+        symbolY: bot.symbolY || 'SOL',
+        shape: bot.shape,
+        lowerBinId: bot.lowerBinId,
+        upperBinId: bot.upperBinId,
+        openedAt: bot.openedAt,
+        closedAt: Date.now(),
+        holdMinutes: Number(((Date.now() - bot.openedAt) / 60000).toFixed(1)),
+        allocatedSol: bot.allocatedSol,
+        recoveredSol: effectiveRecoveredSol,
+        realizedSol: realized,
+        feesEarnedSol: bot.unclaimedFeeSol,
+        strandedTokenX: 0,
+        passiveFillCount: bot.passiveFillCount,
+        exitReason: `${reasonLabel}（转挂零滑点Ask反抽卖墙）`
+      });
+      if (vault.closedBotHistory.length > 50) vault.closedBotHistory.length = 50;
+
+      const origCostBasis = Number.isFinite(bot.costBasisSol) && bot.costBasisSol > 0 ? bot.costBasisSol : bot.allocatedSol;
+      const nextCumRealized = (bot.cumulativeRealizedSol || 0) + realized;
       const newBot = {
         ...bot,
         id: `bot-${spec.id.slice(0, 3)}-${randomUUID().slice(0, 6)}`,
@@ -1976,6 +2010,7 @@ export function createAutoHunterEngine({
         lastRebalanceAt: Date.now(),
         outOfRangeSince: null,
         rebalanceCount: nextReb,
+        consecutiveUpTrails: 0,
         passiveFillCount: 0,
         shape: 'spot',
         askRecoveryMode: true,
@@ -1983,6 +2018,8 @@ export function createAutoHunterEngine({
         upperBinId: lpQ.upperBinId,
         binCount: lpQ.binCount,
         allocatedSol: newAllocatedSol,
+        costBasisSol: origCostBasis,
+        cumulativeRealizedSol: nextCumRealized,
         lockedRentSol: POSITION_RENT_SOL,
         peakPnlPct: 0,
         entryImpactBps: 0,
@@ -1996,6 +2033,7 @@ export function createAutoHunterEngine({
         unclaimedFeeSol: 0,
         pnlSol: 0,
         pnlPct: 0,
+        riskPnlPct: origCostBasis > 0 ? (nextCumRealized / origCostBasis) * 100 : 0,
         inRange: true,
         activeId: market.activeId,
         currentPrice: market.activePrice,
@@ -2026,7 +2064,16 @@ export function createAutoHunterEngine({
       return true;
     }
 
-    function autonomousOpenBot(spec, vault, cand, market, admission, allocationSol, prevRebalanceCount = 0) {
+    function autonomousOpenBot(
+      spec,
+      vault,
+      cand,
+      market,
+      admission,
+      allocationSol,
+      prevRebalanceCount = 0,
+      {consecutiveUpTrails = 0, trailBufferBins = 0} = {}
+    ) {
     if (!isFreshForTrading(market)) return false;
     const isSingleSidedSol = Boolean(spec.singleSidedSol || admission.singleSidedSol);
     const baseIsSol = Boolean(cand.baseIsSol || isBaseSolMarket(market));
@@ -2050,9 +2097,13 @@ export function createAutoHunterEngine({
     const netDepositSol = totalBudgetSol - POSITION_RENT_SOL;
     if (totalBudgetSol > vault.cashSol - 0.04 || netDepositSol < 0.15) return false;
 
+    const effectiveShift = isSingleSidedSol && !baseIsSol ? Math.max(0, Math.min(2, trailBufferBins)) : 0;
+    const lowerBinId = admission.lowerBinId - effectiveShift;
+    const upperBinId = admission.upperBinId - effectiveShift;
+
     const lpQ = quoteLpDeposit(market, {
-      lowerBinId: admission.lowerBinId,
-      upperBinId: admission.upperBinId,
+      lowerBinId,
+      upperBinId,
       shape: admission.shape,
       solAmount: baseIsSol ? 0 : netDepositSol,
       tokenAmount: baseIsSol ? netDepositSol : 0,
@@ -2060,6 +2111,24 @@ export function createAutoHunterEngine({
       slippageBps: 100
     });
     if (!lpQ.feasible) return false;
+
+    // Single-sided pure-SOL Bid ladders pay 0 entry swap fee, so pre-check full-size Bid exit slippage
+    // to avoid thin pools that inflict 70-150bps liquidation drag if stop-loss triggers.
+    if (isSingleSidedSol && !baseIsSol && market.activePrice > 0) {
+      const stressSellToken = netDepositSol / market.activePrice;
+      const exitProbe = quoteSpotSwap(market, {side: 'SELL', amountIn: stressSellToken, slippageBps: 200});
+      const exitImpactBps = exitProbe.feasible ? exitProbe.priceImpactBps : 9999;
+      if (!exitProbe.feasible || exitImpactBps > spec.maxEntryImpactBps) {
+        logger?.logEvent('POOL_EXIT_IMPACT_REJECTED', {
+          strategyId: spec.id,
+          pool: cand.pool,
+          pair: pairLabel,
+          exitImpactBps,
+          limitBps: spec.maxEntryImpactBps
+        });
+        return false;
+      }
+    }
 
     // Per-bin crowding cap: in non-empty bins our virtual liquidity must stay a minority so the shadow fee/price path stays realistic.
     const maxBinSharePct = Math.max(0, ...lpQ.bins.filter(b => b.shareRaw && b.shareRaw !== '0').map(b => b.poolSharePct || 0));
@@ -2150,6 +2219,7 @@ export function createAutoHunterEngine({
       lastRebalanceAt: Date.now(),
       outOfRangeSince: null,
       rebalanceCount: prevRebalanceCount,
+      consecutiveUpTrails,
       passiveFillCount: 0,
       shape: lpQ.shape,
       regime: admission.regime,
@@ -2158,6 +2228,8 @@ export function createAutoHunterEngine({
       upperBinId: lpQ.upperBinId,
       binCount: lpQ.binCount,
       allocatedSol: spentSol,
+      costBasisSol: spentSol,
+      cumulativeRealizedSol: 0,
       lockedRentSol: POSITION_RENT_SOL,
       singleSidedSol: isSingleSidedSol,
       sleeveRole: admission.sleeveRole || null,
@@ -2297,8 +2369,10 @@ export function createAutoHunterEngine({
           if (spec.isPortfolioCombo) {
             const heldMinutes = (Date.now() - bot.openedAt) / 60000;
             const realizedHourlyFeePct = heldMinutes > 10 ? ((bot.unclaimedFeeSol / bot.allocatedSol) / (heldMinutes / 60)) * 100 : 0.1;
+            const minProfitFloorPct = Math.max(0.15, (bot.peakPnlPct || 0) * 0.25);
             const profitRatchetTriggered =
               (bot.peakPnlPct || 0) >= 0.55 &&
+              bot.pnlPct >= minProfitFloorPct &&
               ((!bot.inRange && bot.pnlPct <= bot.peakPnlPct * 0.58) ||
                 (bot.singleSidedSol && bot.currentX <= 1e-6 && bot.pnlPct >= 0.32));
             const deadFlowRotate =
@@ -2312,7 +2386,7 @@ export function createAutoHunterEngine({
                 vault,
                 bot,
                 market,
-                `组合浮盈棘轮锁利 (峰值 +${bot.peakPnlPct.toFixed(2)}% → 锁定 +${bot.pnlPct.toFixed(2)}%)`,
+                `组合浮盈棘轮锁利 (峰值 +${bot.peakPnlPct.toFixed(2)}% → 锁定 ${bot.pnlPct >= 0 ? '+' : ''}${bot.pnlPct.toFixed(2)}%)`,
                 false
               );
               await persistCheckpointIfDue(true);
@@ -2320,7 +2394,7 @@ export function createAutoHunterEngine({
             }
             if (deadFlowRotate) {
               autonomousCloseBot(spec, vault, bot, market, `45m 实测收息偏慢 (${(realizedHourlyFeePct * 24).toFixed(2)}%/日)，组合主动换马高脉冲池`, false);
-              vault.cooldownPools.set(pool, {untilMs: Date.now() + 25 * 60 * 1000, reason: '低费率换马冷却'});
+              vault.cooldownPools.set(pool, {untilMs: Date.now() + 120 * 60 * 1000, reason: '低费率换马冷却'});
               await persistCheckpointIfDue(true);
               continue;
             }
@@ -2357,8 +2431,13 @@ export function createAutoHunterEngine({
               pureSolReady &&
               ((bot.askRecoveryMode && binsAboveLadder >= 1) ||
                 (bot.passiveFillCount >= 2 && binsAboveLadder >= 1 && bot.pnlSol > 0.005));
+            const prevUpTrails = bot.consecutiveUpTrails || 0;
+            const minTrailWaitMs = prevUpTrails >= 3 ? 300000 : Math.max(spec.rebalanceOutMs, 120000);
             const upwardTrailNeeded =
-              !bot.askRecoveryMode && pureSolReady && binsAboveLadder >= 4 && outDurationMs >= spec.rebalanceOutMs;
+              !bot.askRecoveryMode &&
+              pureSolReady &&
+              binsAboveLadder >= 6 &&
+              outDurationMs >= minTrailWaitMs;
             const flipToAskRecovery =
               !bot.askRecoveryMode &&
               bot.currentX > 1e-6 &&
@@ -2366,15 +2445,20 @@ export function createAutoHunterEngine({
               outDurationMs >= 180000;
 
             if (bounceHarvestReady || upwardTrailNeeded) {
+              const nextUpTrails = bounceHarvestReady ? 0 : prevUpTrails + 1;
+              const trailBufferBins = nextUpTrails >= 2 ? 2 : 0;
               const label = bot.askRecoveryMode
                 ? `Ask 反抽卖墙全部成交，零滑点兑回 100% 纯 SOL (${bot.pnlSol >= 0 ? '+' : ''}${bot.pnlSol.toFixed(4)} SOL)`
                 : bounceHarvestReady
                   ? `插针反抽自动兑回 100% 纯 SOL 止盈 (+${bot.pnlSol.toFixed(4)} SOL)，零滑点上移跟挂`
-                  : `现价上行偏离买盘墙 ${binsAboveLadder} 格，100% 纯 SOL 零滑点上移跟单`;
+                  : `现价上行偏离买盘墙 ${binsAboveLadder} 格，100% 纯 SOL 零滑点上移跟单${trailBufferBins > 0 ? ` (防追高退守 -${trailBufferBins} 格)` : ''}`;
               const recSol = autonomousCloseBot(spec, vault, bot, market, label, true);
               vault.totalRebalances++;
               if (adm.admitted && recSol >= 0.35) {
-                autonomousOpenBot(spec, vault, cand, market, adm, recSol, (bot.rebalanceCount || 0) + 1);
+                autonomousOpenBot(spec, vault, cand, market, adm, recSol, (bot.rebalanceCount || 0) + 1, {
+                  consecutiveUpTrails: nextUpTrails,
+                  trailBufferBins
+                });
               }
               await persistCheckpointIfDue(true);
             } else if (flipToAskRecovery) {
@@ -2389,8 +2473,9 @@ export function createAutoHunterEngine({
               await persistCheckpointIfDue(true);
             }
           } else {
-            // Anti-churn guard on tight <=10bps pools: require >=180s sustained excursion before paying net-swap rebalance fees!
-            const effectiveRebMs = bot.binStep <= 10 ? Math.max(spec.rebalanceOutMs, 180000) : spec.rebalanceOutMs;
+            // Anti-churn guard across ALL dual-sided pools: >=180s on tight <=10bps, >=120s on wider >10bps!
+            const effectiveRebMs =
+              bot.binStep <= 10 ? Math.max(spec.rebalanceOutMs, 180000) : Math.max(spec.rebalanceOutMs, 120000);
             if (!bot.inRange && outDurationMs >= effectiveRebMs && Date.now() - bot.lastRebalanceAt > effectiveRebMs) {
               if (adm.admitted && !cand._fallback) {
                 autonomousRebalanceBot(

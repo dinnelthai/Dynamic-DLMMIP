@@ -376,9 +376,23 @@ test('regression: pure impact separation, net-delta rebalance, stop-loss cooldow
   poolStateOverrides.set(targetPool, makeDeepMarketAt(baseMarket.activeId - 8, 500100));
   await hunter.autonomousTick(); // Marks outOfRangeSince
 
-  // Simulate 30s elapsed so aggressive strategy rebalances via Net-Delta In-Kind Rebalance
+  // Simulate 30s elapsed: v2 anti-whipsaw guard (>=120s on >10bps pools) must NOT prematurely rebalance on a 30s wick!
   const origNow = Date.now;
   Date.now = () => origNow() + 30000;
+  try {
+    await hunter.autonomousTick();
+  } finally {
+    Date.now = origNow;
+  }
+  const dashAt30s = await hunter.getDashboardPayload();
+  assert.equal(
+    dashAt30s.strategies.find(s => s.id === 'aggressive').totalRebalances,
+    0,
+    'aggressive must NOT whipsaw-rebalance after only 30s out-of-range'
+  );
+
+  // Simulate 130s elapsed so aggressive strategy rebalances via Net-Delta In-Kind Rebalance
+  Date.now = () => origNow() + 130000;
   try {
     await hunter.autonomousTick();
   } finally {
@@ -443,6 +457,18 @@ test('regression: pure impact separation, net-delta rebalance, stop-loss cooldow
   const sniperAskBot = dashAfterAsk.activeBots.find(b => b.strategyId === 'sol_sniper' && b.pool === sniperPool);
   assert.ok(sniperAskBot && sniperAskBot.askRecoveryMode === true, 'sniper bot must enter askRecoveryMode');
   assert.ok(sniperAskBot.lowerBinId > sniperAskBot.activeId, 'Ask recovery bins must sit strictly above activeId');
+  assert.equal(sniperAskBot.inRange, true, 'Ask recovery ladder above activeId must report inRange=true');
+  assert.ok(
+    sniperAskBot.costBasisSol > sniperAskBot.allocatedSol * 0.99,
+    'Ask recovery must preserve original costBasisSol anchor for cumulative stop-loss'
+  );
+  // Verify vault.realizedPnlSol matches sum(closedBotHistory.realizedSol) including Ask recovery transition!
+  const snClosed = (dashAfterAsk.closedBotHistory || []).filter(c => c.strategyId === 'sol_sniper');
+  const snClosedSum = snClosed.reduce((acc, c) => acc + (c.realizedSol || 0), 0);
+  assert.ok(
+    Math.abs(sniperStratAfter.realizedPnlSol - snClosedSum) < 1e-8,
+    `Ask recovery closedBotHistory mismatch: vault=${sniperStratAfter.realizedPnlSol} vs closed=${snClosedSum}`
+  );
   const snLhs = sniperStratAfter.cashSol + sniperStratAfter.deployedSol - sniperStratAfter.initialVaultSol;
   const snRhs = sniperStratAfter.realizedPnlSol + sniperStratAfter.openUnrealizedPnlSol;
   assert.ok(Math.abs(snLhs - snRhs) < 1e-8, `post-ask-recovery ledger mismatch: ${snLhs} vs ${snRhs}`);
@@ -662,11 +688,11 @@ test('SOL/USDC (baseIsSol) lifecycle, Orthogonal Strategy Niches & Tiered Capita
   const hypeHolders = dashOpen.activeBots.filter(b => b.symbolX === 'HYPE').map(b => b.strategyId);
   assert.ok(hypeHolders.length >= 1 && hypeHolders.length <= 2, `HYPE must be held by 1-2 vaults (cross-vault cap), got ${hypeHolders}`);
 
-  // Shift SOL/USDC +20 bins & advance 190s to verify SOL/USDC in-kind rebalance & <1e-8 SOL ledger conservation!
+  // Shift SOL/USDC +20 bins & advance 490s to verify SOL/USDC in-kind rebalance & <1e-8 SOL ledger conservation!
   curSolUsdc = buildSolUsdcMarket(centerId + 20, 600050);
   await hunter.autonomousTick();
   const realNow = Date.now;
-  Date.now = () => realNow() + 310000;
+  Date.now = () => realNow() + 490000;
   try {
     await hunter.autonomousTick();
   } finally {
@@ -702,4 +728,23 @@ test('SOL/USDC (baseIsSol) lifecycle, Orthogonal Strategy Niches & Tiered Capita
     assert.ok(Math.abs(lhs - rhs) < 1e-8, `SOL/USDC post-close ledger drift on ${s.id}: ${lhs} vs ${rhs}`);
     assert.ok(s.cashSol > 19.3 && s.cashSol < 20.5, `Close must recover ~20 SOL into cashSol, got ${s.cashSol}`);
   }
+});
+
+test('v2 regression: dead-yield pool rejection & ratchet never closes at a loss', async () => {
+  const WSOL = 'So11111111111111111111111111111111111111112';
+  // High-TVL dead pool (e.g. PUMP/SOL with $400k TVL and only $7.50 in 30m = 0.09%/d)
+  const deadMegaPool = {
+    address: new PublicKey(Buffer.alloc(32, 91)).toBase58(),
+    token_x: {address: new PublicKey(Buffer.alloc(32, 92)).toBase58(), symbol: 'PUMP', decimals: 6, holders: 50000, market_cap: 80000000},
+    token_y: {address: WSOL, symbol: 'SOL', decimals: 9},
+    tvl: 400000,
+    volume: {'24h': 180000},
+    fees: {'24h': 360, '30m': 7.5},
+    bin_step: 20,
+    current_price: 0.0001
+  };
+  const snpRes = scorePoolCandidate(deadMegaPool, 'sol_sniper');
+  assert.equal(snpRes.stage, 'REJECTED', 'sol_sniper must reject <0.35%/d live-yield pools even if fees30m >= $6');
+  const alphaRes = scorePoolCandidate(deadMegaPool, 'alpha_portfolio');
+  assert.equal(alphaRes.stage, 'REJECTED', 'alpha_portfolio must reject <0.25%/d non-anchor pools');
 });

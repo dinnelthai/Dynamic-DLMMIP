@@ -429,7 +429,14 @@ export function createCockpitApp({
           solUsdPrice: dash.solUsdPrice,
           uptimeHours: dash.uptimeHours,
           activeBotCount: dash.summary.activeBotCount,
-          strategies: dash.strategies.map(s => ({id: s.id, nav: s.totalNavSol, activeBots: s.activeBotCount}))
+          strategies: dash.strategies.map(s => ({
+            id: s.id,
+            nav: s.totalNavSol,
+            netPnlSolPct: Number((s.netPnlPct ?? 0).toFixed(3)),
+            navUsd: Number.isFinite(s.totalNavUsd) ? Number(s.totalNavUsd.toFixed(2)) : null,
+            netPnlUsdPct: Number.isFinite(s.netPnlUsdPct) ? Number(s.netPnlUsdPct.toFixed(3)) : null,
+            activeBots: s.activeBotCount
+          }))
         });
         return;
       }
