@@ -8,11 +8,21 @@ import {PROGRAM} from '../inspect-pool.mjs';
 import {IntegerKernel as K} from '../../integer.mjs';
 import {q64ToHumanPrice,rawToHuman,resolveQuoteSymbol} from './simulator-core.mjs';
 const BN=anchor.BN; const toUintStr=v=>{if(v==null)return '0';const s=v.toString();return /^\d+$/.test(s)?s:'0';};
-export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',fetcher=fetch,onDiagnostic=()=>{}}={}){
-  let coder=null,rpc=null; const cache=new Map(),inFlight=new Map(),metaHints=new Map();
+export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',fetcher=fetch,concurrency=3,spacingMs=150,timeoutMs=7500,onDiagnostic=()=>{}}={}){
+  let coder=null,rpcLanes=null,laneCursor=0; const cache=new Map(),inFlight=new Map(),metaHints=new Map();
   async function ensureInit(){
     if(!coder)coder=new anchor.BorshAccountsCoder(JSON.parse(await readFile(idlPath,'utf8')));
-    if(!rpc)rpc=createReadRpc(rpcUrl,{fetcher,timeoutMs:9000,totalMs:20000,maxAttempts:2,spacingMs:550,maxBytes:12*1024*1024,grant:null}); }
+    if(!rpcLanes){
+      const n=Math.max(1,Math.min(6,Math.round(Number(concurrency)||3)));
+      const laneSpacing=Math.max(0,Math.min(5000,Math.round(Number(spacingMs)||150)));
+      const laneTimeout=Math.max(1000,Math.min(30000,Math.round(Number(timeoutMs)||7500)));
+      rpcLanes=Array.from({length:n},()=>createReadRpc(rpcUrl,{fetcher,timeoutMs:laneTimeout,totalMs:Math.min(60000,laneTimeout*2+2000),maxAttempts:2,spacingMs:laneSpacing,maxBytes:12*1024*1024,grant:null}));
+    }
+  }
+  function rpc(request){
+    const lane=rpcLanes[laneCursor++%rpcLanes.length];
+    return lane(request);
+  }
   function decodeRec(rec){
     if(!rec||!Array.isArray(rec.data)||rec.data[1]!=='base64'||!rec.data[0])return null;
     return {data:Buffer.from(rec.data[0],'base64'),owner:new PublicKey(rec.owner),executable:Boolean(rec.executable),lamports:rec.lamports??0}; }

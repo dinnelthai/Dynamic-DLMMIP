@@ -362,6 +362,7 @@ test('regression: pure impact separation, net-delta rebalance, stop-loss cooldow
   const marketStore = new Map();
   const hunter = createAutoHunterEngine({
     enableNetworkRpc: true,
+    enableAskRecovery: true,
     stopLossCooldownMs: 3600000,
     fetcher: async () => new Response(JSON.stringify({data: mockPools}), {status: 200}),
     fetchCandles: async (_p, _tf, m) => ({candles: [{close: m.activePrice}, {close: m.activePrice}]}),
@@ -846,4 +847,423 @@ test('v3 audit regressions: 3-BinArray X-Ray, close_position, USDT quote symbol,
   // Gas (~0.0000105 SOL * $180 = ~$0.00189 USDC) must be deducted in USDC, not 0.0000105 USDC!
   const gasUsdcCharged = 1000 - 100 - spotRes.state.portfolio.walletQuote;
   assert.ok(gasUsdcCharged > 0.001, `expected SOL->USDC converted gas > $0.001, got ${gasUsdcCharged}`);
+});
+
+test('Stage 2.1: strict fee conservation, cash conservation, and fidelityMetrics checkpoint persistence', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'dlmm-stage21-'));
+  try {
+    const {createAutopilotLogger} = await import('./autopilot-logger.mjs');
+    const logger = createAutopilotLogger({dataDir: tmpDir});
+    const poolAddr = new PublicKey(Buffer.alloc(32, 71)).toBase58();
+    const mintX = new PublicKey(Buffer.alloc(32, 72)).toBase58();
+    const buildMarket = (activeId, slot, feeGrowthX = '0', feeGrowthY = '0') => {
+      const binMap = new Map(), nearbyBins = [];
+      for (let off = -40; off <= 40; off++) {
+        const bid = activeId + off;
+        const pq = K.qPrice(bid, 20n);
+        const price = (Number(pq) / Number(K.Q)) * 1e-3;
+        const yHuman = bid <= activeId ? 12 : 0;
+        const xHuman = bid >= activeId ? 12 / price : 0;
+        const amountXRaw = BigInt(Math.round(xHuman * 1e6)).toString();
+        const amountYRaw = BigInt(Math.round(yHuman * 1e9)).toString();
+        const liq = (BigInt(amountYRaw) * K.Q + BigInt(amountXRaw) * pq).toString();
+        const row = {
+          binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw, amountYRaw, xHuman, yHuman,
+          valueInQuote: yHuman + xHuman * price, liquiditySupplyRaw: liq,
+          feeXPerTokenRaw: feeGrowthX, feeYPerTokenRaw: feeGrowthY
+        };
+        binMap.set(bid, row); nearbyBins.push(row);
+      }
+      const active = binMap.get(activeId);
+      return {
+        pool: poolAddr, sequence: slot, slot, rawHash: `h-${slot}`, receivedAt: Date.now(), ageSeconds: 0,
+        mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+        binStep: 20, activeId, activePrice: active.price, activePriceQ64Raw: active.priceQ64Raw, oracle: null,
+        feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: 20, variableFeeBps: 0, totalFeeBps: 20, feeRateRaw: '2000000'},
+        totalPoolX: 400 / active.price, totalPoolY: 400, exitDepthQuote: 120, nearbyBins, binMap, recentChainTxs: []
+      };
+    };
+    let curMarket = buildMarket(-500, 1000, '0', '0');
+    const poolItems = [{
+      address: poolAddr,
+      token_x: {address: mintX, symbol: 'CONSV', decimals: 6, holders: 15000, market_cap: 35000000},
+      token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+      tvl: 350000, volume: {'24h': 1200000}, fees: {'24h': 2400, '30m': 60},
+      bin_step: 20, current_price: curMarket.activePrice
+    }];
+    const makeHunter = () => createAutoHunterEngine({
+      enableNetworkRpc: true,
+      logger,
+      fetcher: async () => new Response(JSON.stringify({data: poolItems}), {status: 200}),
+      fetchCandles: async (_p, _tf, m) => ({candles: [{close: m.activePrice}, {close: m.activePrice}]}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async () => curMarket
+    });
+    const assertConservation = (dash, label) => {
+      for (const s of dash.strategies) {
+        const closedFees = dash.closedBotHistory.filter(c => c.strategyId === s.id).reduce((acc, c) => acc + (c.feesEarnedSol || 0), 0);
+        const activeFees = dash.activeBots.filter(b => b.strategyId === s.id).reduce((acc, b) => acc + (b.unclaimedFeeSol || 0), 0);
+        const feeErr = Math.abs(s.totalFeesEarnedSol - (closedFees + activeFees + (s.archivedClosedFeesSol || 0)));
+        assert.ok(feeErr < 1e-9, `${label} fee conservation failed for ${s.id}: diff=${feeErr}`);
+        const activeAlloc = dash.activeBots.filter(b => b.strategyId === s.id).reduce((acc, b) => acc + (b.allocatedSol || 0), 0);
+        const cashErr = Math.abs((s.initialVaultSol + s.realizedPnlSol - activeAlloc) - s.cashSol);
+        assert.ok(cashErr < 1e-9, `${label} cash conservation failed for ${s.id}: diff=${cashErr}`);
+        assert.equal(s.lockedRentIncludedInDeployed, true);
+      }
+    };
+    const h1 = makeHunter();
+    await h1.autonomousTick();
+    assertConservation(await h1.getDashboardPayload(), 'after-open');
+
+    // Accrue fees + move price substantially (tests accrual-time vs MTM drift)
+    curMarket = buildMarket(-485, 1005, (1n << 60n).toString(), (1n << 58n).toString());
+    await h1.autonomousTick();
+    const dashAfterFees = await h1.getDashboardPayload();
+    assertConservation(dashAfterFees, 'after-fee-accrual');
+    const savedScans = dashAfterFees.fidelityMetrics.meteoraScanCycles;
+    const savedRpcs = dashAfterFees.fidelityMetrics.mainnetRpcEvaluations;
+    assert.ok(savedScans >= 1 && savedRpcs >= 1);
+
+    // Trigger rebalance out-of-range
+    curMarket = buildMarket(-440, 1010, (2n << 60n).toString(), (2n << 58n).toString());
+    const realNow = Date.now;
+    Date.now = () => realNow() + 200000;
+    try { await h1.autonomousTick(); } finally { Date.now = realNow; }
+    assertConservation(await h1.getDashboardPayload(), 'after-rebalance');
+
+    // Simulate process restart and checkpoint restore
+    const h2 = makeHunter();
+    await h2.startLoop();
+    h2.stopLoop();
+    const dashRestored = await h2.getDashboardPayload();
+    assert.ok(dashRestored.fidelityMetrics.meteoraScanCycles >= savedScans, 'meteoraScanCycles must persist across restart');
+    assert.ok(dashRestored.fidelityMetrics.mainnetRpcEvaluations >= savedRpcs, 'mainnetRpcEvaluations must persist across restart');
+    assertConservation(dashRestored, 'after-restart-restore');
+    await logger.readRawEventsJsonl();
+  } finally {
+    await rm(tmpDir, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
+  }
+});
+
+test('Stage 2.2: voluntary exit cooldown blocks same-tick and sub-cooldown re-entry', async () => {
+  const poolAddr = new PublicKey(Buffer.alloc(32, 81)).toBase58();
+  const mintX = new PublicKey(Buffer.alloc(32, 82)).toBase58();
+  const buildMarket = (activeId, slot) => {
+    const binMap = new Map(), nearbyBins = [];
+    for (let off = -40; off <= 40; off++) {
+      const bid = activeId + off;
+      const pq = K.qPrice(bid, 20n);
+      const price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yHuman = bid <= activeId ? 15 : 0;
+      const xHuman = bid >= activeId ? 15 / price : 0;
+      const amountXRaw = BigInt(Math.round(xHuman * 1e6)).toString();
+      const amountYRaw = BigInt(Math.round(yHuman * 1e9)).toString();
+      const liq = (BigInt(amountYRaw) * K.Q + BigInt(amountXRaw) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw, amountYRaw, xHuman, yHuman, valueInQuote: yHuman + xHuman * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const active = binMap.get(activeId);
+    return {
+      pool: poolAddr, sequence: slot, slot, rawHash: `cd-${slot}`, receivedAt: Date.now(), ageSeconds: 0,
+      mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep: 20, activeId, activePrice: active.price, activePriceQ64Raw: active.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: 20, variableFeeBps: 0, totalFeeBps: 20, feeRateRaw: '2000000'},
+      totalPoolX: 500 / active.price, totalPoolY: 500, exitDepthQuote: 150, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+  let curMarket = buildMarket(-500, 2000);
+  let downtrend = false;
+  const poolItems = [{
+    address: poolAddr,
+    token_x: {address: mintX, symbol: 'STONK', decimals: 6, holders: 12000, market_cap: 30000000},
+    token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+    tvl: 300000, volume: {'24h': 900000}, fees: {'24h': 1800, '30m': 50},
+    bin_step: 20, current_price: curMarket.activePrice
+  }];
+  const hunter = createAutoHunterEngine({
+    enableNetworkRpc: true,
+    exitCooldownMs: 300000,
+    fetcher: async () => new Response(JSON.stringify({data: poolItems}), {status: 200}),
+    fetchCandles: async () => downtrend
+      ? {candles: [{close: 1.0}, {close: 0.985}, {close: 0.97}, {close: 0.955}, {close: 0.94}]}
+      : {candles: [{close: 1.0}, {close: 1.0}, {close: 1.0}, {close: 1.0}]},
+    listLocalPools: async () => [],
+    loadPoolMarket: async () => curMarket
+  });
+  await hunter.autonomousTick();
+  const openedCount = (await hunter.getDashboardPayload()).activeBots.length;
+  assert.ok(openedCount >= 1, 'expected at least 1 bot to open');
+
+  // Move out of range + downtrend -> triggers voluntary DOWNTREND_DEFENSIVE close
+  downtrend = true;
+  curMarket = buildMarket(-550, 2005);
+  await hunter.autonomousTick();
+  const realNow = Date.now;
+  Date.now = () => realNow() + 200000;
+  try {
+    await hunter.autonomousTick();
+    // Immediately flip back to healthy range within cooldown window (still < 300s after exit)
+    downtrend = false;
+    curMarket = buildMarket(-550, 2010);
+    Date.now = () => realNow() + 260000;
+    await hunter.autonomousTick();
+  } finally { Date.now = realNow; }
+  const afterFlip = await hunter.getDashboardPayload();
+  const nonAggBots = afterFlip.activeBots.filter(b => b.strategyId !== 'aggressive');
+  assert.equal(nonAggBots.length, 0, 'pools exited via DOWNTREND_DEFENSIVE must remain in cooldown and not re-enter within 60s');
+});
+
+test('Stage 2.3 & 3.3: DATA_INCOMPLETE scoring gate, multi-snapshot impact stability, and control-group benchmarks', async () => {
+  // 1. Missing/zero 24h fee/volume (MSTRx/SOL bug) must NEVER score >= 46
+  const zeroYieldPool = {
+    address: new PublicKey(Buffer.alloc(32, 93)).toBase58(),
+    token_x: {address: new PublicKey(Buffer.alloc(32, 94)).toBase58(), symbol: 'MSTRx', decimals: 6, holders: 40000, market_cap: 120000000},
+    token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+    tvl: 800000, volume: {'24h': 50000}, fees: {'24h': 20},
+    bin_step: 10, current_price: 0.5
+  };
+  for (const spec of STRATEGY_SPECS) {
+    const res = scorePoolCandidate(zeroYieldPool, spec.id);
+    assert.equal(res.stage, 'REJECTED', `${spec.id} must reject 0.0025%/day DATA_INCOMPLETE pool`);
+    assert.ok(res.score < 46, `${spec.id} score must be < 46, got ${res.score}`);
+  }
+
+  // 2. Shallow-pool single-snapshot glitch (Pois/SOL bug) must not bypass 3-snapshot stability window
+  const shallowPool = new PublicKey(Buffer.alloc(32, 95)).toBase58();
+  const shallowMint = new PublicKey(Buffer.alloc(32, 96)).toBase58();
+  const makeShallowMarket = (depthPerBin, slot) => {
+    const activeId = -400, binMap = new Map(), nearbyBins = [];
+    for (let off = -40; off <= 40; off++) {
+      const bid = activeId + off;
+      const pq = K.qPrice(bid, 25n);
+      const price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yHuman = bid <= activeId ? depthPerBin : 0;
+      const xHuman = bid >= activeId ? depthPerBin / price : 0;
+      const amountXRaw = BigInt(Math.round(xHuman * 1e6)).toString();
+      const amountYRaw = BigInt(Math.round(yHuman * 1e9)).toString();
+      const liq = (BigInt(amountYRaw) * K.Q + BigInt(amountXRaw) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw, amountYRaw, xHuman, yHuman, valueInQuote: yHuman + xHuman * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const active = binMap.get(activeId);
+    return {
+      pool: shallowPool, sequence: slot, slot, rawHash: `sh-${slot}`, receivedAt: Date.now(), ageSeconds: 0,
+      mintX: shallowMint, mintY: WSOL_MINT, vaultX: shallowMint, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep: 25, activeId, activePrice: active.price, activePriceQ64Raw: active.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: 25, variableFeeBps: 0, totalFeeBps: 25, feeRateRaw: '2500000'},
+      totalPoolX: (depthPerBin * 40) / active.price, totalPoolY: depthPerBin * 40, exitDepthQuote: depthPerBin * 8, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+  let shallowMkt = makeShallowMarket(0.4, 3001); // thin -> high impact
+  const shallowItems = [{
+    address: shallowPool,
+    token_x: {address: shallowMint, symbol: 'POIS', decimals: 6, holders: 5000, market_cap: 15000000},
+    token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+    tvl: 45000, volume: {'24h': 250000}, fees: {'24h': 900, '30m': 30},
+    bin_step: 25, current_price: shallowMkt.activePrice
+  }];
+  const hunter = createAutoHunterEngine({
+    enableNetworkRpc: true,
+    impactWindowSize: 3,
+    requireFullImpactWindow: true,
+    fetcher: async () => new Response(JSON.stringify({data: shallowItems}), {status: 200}),
+    fetchCandles: async () => ({candles: [{close: 1}, {close: 1}, {close: 1}]}),
+    listLocalPools: async () => [],
+    loadPoolMarket: async () => shallowMkt
+  });
+  // Tick 1: thin depth -> rejected
+  await hunter.autonomousTick();
+  // Tick 2: single transient glitch (deep) -> STILL rejected because worst-of-3 includes Tick 1 & <3 clean!
+  shallowMkt = makeShallowMarket(30, 3002);
+  await hunter.autonomousTick();
+  assert.equal((await hunter.getDashboardPayload()).activeBots.length, 0, 'single depth glitch must NOT bypass 3-snapshot stability gate');
+
+  // Ticks 3 & 4: sustained clean depth (slots 3003, 3004 -> 3 consecutive clean snapshots) -> admitted!
+  shallowMkt = makeShallowMarket(30, 3003);
+  await hunter.autonomousTick();
+  shallowMkt = makeShallowMarket(30, 3004);
+  await hunter.autonomousTick();
+  const dash = await hunter.getDashboardPayload();
+  assert.ok(dash.activeBots.length >= 1, 'sustained 3 clean snapshots should admit pool');
+
+  // 3. Control group frozen flags & 3-suite benchmarks
+  const con = dash.strategies.find(s => s.id === 'conservative');
+  const bal = dash.strategies.find(s => s.id === 'balanced');
+  const alp = dash.strategies.find(s => s.id === 'alpha_portfolio');
+  assert.equal(con.controlGroupFrozen, true);
+  assert.equal(bal.controlGroupFrozen, true);
+  assert.equal(alp.controlGroupFrozen, false);
+  assert.ok(con.benchmarks?.sol && 'vsSolSol' in con.benchmarks.alphaVsHodl);
+});
+
+test('Task 1: economic rebalance gate backs off, exits after repeated holds, and preserves frozen control group', async () => {
+  const poolAddr = new PublicKey(Buffer.alloc(32, 101)).toBase58();
+  const mintX = new PublicKey(Buffer.alloc(32, 102)).toBase58();
+  const buildMarket = (activeId, slot, depthPerBin = 4) => {
+    const binMap = new Map(), nearbyBins = [];
+    for (let off = -45; off <= 45; off++) {
+      const bid = activeId + off;
+      const pq = K.qPrice(bid, 25n);
+      const price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yHuman = bid <= activeId ? depthPerBin : 0;
+      const xHuman = bid >= activeId ? depthPerBin / price : 0;
+      const amountXRaw = BigInt(Math.round(xHuman * 1e6)).toString();
+      const amountYRaw = BigInt(Math.round(yHuman * 1e9)).toString();
+      const liq = (BigInt(amountYRaw) * K.Q + BigInt(amountXRaw) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw, amountYRaw, xHuman, yHuman, valueInQuote: yHuman + xHuman * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const active = binMap.get(activeId);
+    return {
+      pool: poolAddr, sequence: slot, slot, rawHash: `eg-${slot}`, receivedAt: Date.now(), ageSeconds: 0,
+      mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep: 25, activeId, activePrice: active.price, activePriceQ64Raw: active.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: 25, variableFeeBps: 0, totalFeeBps: 25, feeRateRaw: '2500000'},
+      totalPoolX: (depthPerBin * 45) / active.price, totalPoolY: depthPerBin * 45, exitDepthQuote: depthPerBin * 8, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+  let curMarket = buildMarket(-500, 4000, 12);
+  // Low-ish 24h yield (~0.06%/day) so rebalance swap slippage exceeds 4h expected fee gain
+  const poolItems = [{
+    address: poolAddr,
+    token_x: {address: mintX, symbol: 'ECON', decimals: 6, holders: 15000, market_cap: 35000000},
+    token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+    tvl: 300000, volume: {'24h': 900000}, fees: {'24h': 1800, '30m': 40},
+    bin_step: 25, current_price: curMarket.activePrice
+  }];
+  const holdEvents = [];
+  const fakeLogger = {
+    logEvent: (type, payload) => { if (type === 'REBALANCE_ECONOMIC_GATE_HOLD') holdEvents.push(payload); },
+    logTrade: () => {},
+    recordError: () => {},
+    saveCheckpoint: async () => {},
+    loadCheckpoint: async () => null
+  };
+  const hunter = createAutoHunterEngine({
+    enableNetworkRpc: true,
+    enableEconomicRebalanceGate: true,
+    exitCooldownMs: 300000,
+    logger: fakeLogger,
+    fetcher: async () => new Response(JSON.stringify({data: poolItems}), {status: 200}),
+    fetchCandles: async () => ({candles: [{close: 1}, {close: 1}, {close: 1}]}),
+    listLocalPools: async () => [],
+    loadPoolMarket: async () => curMarket
+  });
+  await hunter.autonomousTick();
+  const opened = (await hunter.getDashboardPayload()).activeBots;
+  assert.ok(opened.some(b => b.strategyId === 'aggressive' || b.strategyId === 'alpha_portfolio'), 'expected non-frozen bot to open');
+
+  // Lower pool fee rate in radar & move price out of range so rebalance swap cost > 4h fee gain
+  poolItems[0].fees = {'24h': 60, '30m': 1}; // 0.02%/day -> very low expected 4h gain
+  curMarket = buildMarket(-445, 4010, 4);
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    // Force rescan to pick up lower fee yield and mark outOfRangeSince
+    hunter.configure({forceRescan: true});
+    await hunter.autonomousTick();
+
+    // Advance past effRebMs (180s) -> 1st economic gate hold (backs off lastRebalanceAt)
+    now += 190000;
+    curMarket.receivedAt = now;
+    await hunter.autonomousTick();
+    const holdsAfter1 = holdEvents.length;
+    assert.ok(holdsAfter1 >= 1, 'expected at least 1 REBALANCE_ECONOMIC_GATE_HOLD event');
+
+    // Advance only 4 seconds -> must NOT re-trigger hold (backoff works, no 4s spin)
+    now += 4000;
+    curMarket.receivedAt = now;
+    await hunter.autonomousTick();
+    assert.equal(holdEvents.length, holdsAfter1, 'backoff must prevent 4s repeated economic gate holds');
+
+    // Advance another 190s -> 2nd economic gate hold -> must close & free slot + cooldown
+    now += 190000;
+    curMarket.receivedAt = now;
+    await hunter.autonomousTick();
+    const after2 = await hunter.getDashboardPayload();
+    const gatedStratIds = new Set(holdEvents.map(e => e.strategyId));
+    for (const sid of gatedStratIds) {
+      assert.equal(after2.activeBots.some(b => b.strategyId === sid && b.pool === poolAddr), false, `${sid} must exit and release slot after 2nd economic hold`);
+      assert.equal(STRATEGY_SPECS.find(s => s.id === sid).controlGroupFrozen, false, 'controlGroupFrozen strategies must never be blocked by economic gate');
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('Task 2: AUTO_ASK_RECOVERY disabled by default (direct exit + cooldown) and opt-in via enableAskRecovery', async () => {
+  const poolAddr = new PublicKey(Buffer.alloc(32, 111)).toBase58();
+  const mintX = new PublicKey(Buffer.alloc(32, 112)).toBase58();
+  const buildMarket = (activeId, slot) => {
+    const binMap = new Map(), nearbyBins = [];
+    for (let off = -45; off <= 45; off++) {
+      const bid = activeId + off;
+      const pq = K.qPrice(bid, 80n);
+      const price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yHuman = bid <= activeId ? 12 : 0;
+      const xHuman = bid >= activeId ? 12 / price : 0;
+      const amountXRaw = BigInt(Math.round(xHuman * 1e6)).toString();
+      const amountYRaw = BigInt(Math.round(yHuman * 1e9)).toString();
+      const liq = (BigInt(amountYRaw) * K.Q + BigInt(amountXRaw) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw, amountYRaw, xHuman, yHuman, valueInQuote: yHuman + xHuman * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const active = binMap.get(activeId);
+    return {
+      pool: poolAddr, sequence: slot, slot, rawHash: `ask-${slot}`, receivedAt: Date.now(), ageSeconds: 0,
+      mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep: 80, activeId, activePrice: active.price, activePriceQ64Raw: active.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: 80, variableFeeBps: 0, totalFeeBps: 80, feeRateRaw: '8000000'},
+      totalPoolX: 500 / active.price, totalPoolY: 500, exitDepthQuote: 120, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+  const runScenario = async (enableAskRecovery) => {
+    let curMarket = buildMarket(-500, 5000);
+    const poolItems = [{
+      address: poolAddr,
+      token_x: {address: mintX, symbol: 'ASKT', decimals: 6, holders: 12000, market_cap: 30000000},
+      token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+      tvl: 120000, volume: {'24h': 600000}, fees: {'24h': 1500, '30m': 45},
+      bin_step: 80, current_price: curMarket.activePrice
+    }];
+    const hunter = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      enableAskRecovery,
+      exitCooldownMs: 300000,
+      fetcher: async () => new Response(JSON.stringify({data: poolItems}), {status: 200}),
+      fetchCandles: async () => ({candles: [{close: 1}, {close: 1}, {close: 1}]}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async () => curMarket
+    });
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      await hunter.autonomousTick();
+      const dash1 = await hunter.getDashboardPayload();
+      const snpBot = dash1.activeBots.find(b => b.singleSidedSol);
+      assert.ok(snpBot, 'expected single-sided SOL bot to open');
+      // Drop just below lowerBinId (without hitting -4.5% hard stop-loss)
+      curMarket = buildMarket(snpBot.lowerBinId - 1, 5005);
+      curMarket.receivedAt = now;
+      await hunter.autonomousTick();
+      now += 190000;
+      curMarket.receivedAt = now;
+      await hunter.autonomousTick();
+      return await hunter.getDashboardPayload();
+    } finally {
+      Date.now = realNow;
+    }
+  };
+
+  // 1. Default (enableAskRecovery = false): direct exit, NO askRecoveryMode
+  const dashOff = await runScenario(false);
+  assert.equal(dashOff.activeBots.some(b => b.askRecoveryMode), false, 'must NOT enter askRecoveryMode when enableAskRecovery=false');
+  assert.equal(dashOff.interceptedReceipts.some(r => r.type === 'AUTO_ASK_RECOVERY'), false, 'must NOT emit AUTO_ASK_RECOVERY receipt when disabled');
+  assert.ok(dashOff.closedBotHistory.some(c => String(c.exitReason || '').includes('已停用Ask反抽')), 'expected direct exit reason recorded');
+
+  // 2. Opt-in (enableAskRecovery = true): enters askRecoveryMode
+  const dashOn = await runScenario(true);
+  assert.ok(dashOn.activeBots.some(b => b.askRecoveryMode), 'must enter askRecoveryMode when enableAskRecovery=true');
 });

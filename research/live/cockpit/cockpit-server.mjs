@@ -107,7 +107,7 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       totalPoolX:market.totalPoolX,totalPoolY:market.totalPoolY,exitDepthQuote:market.exitDepthQuote,
       tvlUsd:meta?.tvl??null,volume24hUsd:meta?.volume24h??null,fees24hUsd:meta?.fees24h??null, nearbyBins:market.nearbyBins,recentChainTxs:market.recentChainTxs
     }; }
-  const hunter=createAutoHunterEngine({loadPoolMarket,listLocalPools:listAvailablePools,fetchCandles,enableNetworkRpc,logger,fetcher:optionsFetcher});
+  const hunter=createAutoHunterEngine({loadPoolMarket,listLocalPools:listAvailablePools,fetchCandles,enableNetworkRpc,enableEconomicRebalanceGate:process.env.ENABLE_ECONOMIC_REBALANCE_GATE!=='0',enableAskRecovery:process.env.ENABLE_ASK_RECOVERY==='1',logger,fetcher:optionsFetcher});
   let watcherTimer=null;
   function broadcastAutoSse(){
     for(const c of autoSseClients){
