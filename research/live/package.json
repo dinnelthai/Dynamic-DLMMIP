@@ -13,6 +13,7 @@
     "bs58": "6.0.0"
   },
   "scripts": {
+    "postinstall": "node ../../scripts/patch-bigint-buffer.mjs",
     "verify:offline": "node verify-offline.mjs",
     "check:local": "node check-local.mjs"
   }

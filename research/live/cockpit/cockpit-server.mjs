@@ -18,7 +18,7 @@ function isValidBase58Pool(addr){
   try{return new PublicKey(addr.trim()).toBase58()===addr.trim();}catch{return false;}
 }
 export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',enableNetworkRpc=true,fetcher:optionsFetcher=fetch}={}){
-  const sessions=new Map(),marketCache=new Map(),poolMetaCache=new Map(),candleCache=new Map(),liveSlotTicks=new Map(),externalCache=new Map(),autoSseClients=new Set();
+  const sessions=new Map(),marketCache=new Map(),poolMetaCache=new Map(),candleCache=new Map(),candleInFlight=new Map(),liveSlotTicks=new Map(),externalCache=new Map(),autoSseClients=new Set();
   const logger=createAutopilotLogger({dataDir});
   const directFetcher=createDirectOnChainFetcher({idlPath,rpcUrl,fetcher:optionsFetcher,onDiagnostic:ev=>logger.logEvent(ev.type,ev)});
   function getSession(pool){
@@ -47,6 +47,29 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
         getSession(pool).onMarketSnapshot(localMarket);return localMarket; }
     }catch{}
     return null; }
+  async function loadPoolMarketsBatch(poolSpecs,{maxAgeMs=20000,allowNetworkFetch=true}={}){
+    const out=new Map(),entries=Array.isArray(poolSpecs)?poolSpecs:[...poolSpecs];
+    if(!entries.length)return out;
+    if(!enableNetworkRpc){
+      await Promise.all(entries.map(async it=>{
+        const pool=typeof it==='string'?it:it?.pool; if(!pool)return;
+        const m=await loadPoolMarket(pool,{maxAgeMs,allowNetworkFetch}); if(m)out.set(pool,m);
+      }));
+      return out;
+    }
+    if(!allowNetworkFetch){
+      for(const it of entries){
+        const pool=typeof it==='string'?it:it?.pool,ageCap=typeof it==='object'&&Number.isFinite(it?.maxAgeMs)?it.maxAgeMs:maxAgeMs;
+        const c=directFetcher.getCached(pool); if(c&&c.ageSeconds*1000<=ageCap)out.set(pool,c);
+      }
+      return out;
+    }
+    const batchMap=await directFetcher.fetchBatchLiveSnapshots(entries,{maxAgeMs});
+    for(const [pool,live] of batchMap.entries()){
+      if(live){recordRealSlotTick(live);getSession(pool).onMarketSnapshot(live);out.set(pool,live);}
+    }
+    return out;
+  }
   async function fetchPoolMeta(market){
     if(!market)return null; const hit=poolMetaCache.get(market.pool);if(hit&&Date.now()-hit.at<60000)return hit.info;
     try{const info=await getPoolInfo(market);poolMetaCache.set(market.pool,{at:Date.now(),info});return info;}
@@ -59,8 +82,8 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       let entries=[];try{entries=await readdir(join(dataDir,sub),{withFileTypes:true});}catch{continue;}
       for(const e of entries){
         if(!e.isDirectory()||!isValidBase58Pool(e.name)||seen.has(e.name))continue; seen.add(e.name); try{
-          const m=await loadPoolMarket(e.name,{allowNetworkFetch:false});if(!m)continue;
-          out.push({pool:e.name,mintX:m.mintX,source:sub,liveStreaming:true,ageSeconds:0,slot:m.slot,activeId:m.activeId,binStep:m.binStep,activePrice:m.activePrice,symbolX:e.name.slice(0,4),symbolY:m.quoteSymbol,tvlUsd:65000,volume24hUsd:220000,fees24hUsd:880,dynamicFeeBps:m.feeParams.totalFeeBps});
+          const m=await loadPoolMarket(e.name,{allowNetworkFetch:false});if(!m||m.quoteSymbol!=='SOL')continue;
+          out.push({pool:e.name,mintX:m.mintX,source:sub,liveStreaming:true,ageSeconds:0,slot:m.slot,activeId:m.activeId,binStep:m.binStep,activePrice:m.activePrice,symbolX:e.name.slice(0,4),symbolY:'SOL',tvlUsd:65000,volume24hUsd:220000,fees24hUsd:880,dynamicFeeBps:m.feeParams.totalFeeBps});
         }catch{}
       }
     }
@@ -87,15 +110,33 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       else{tail.close=market.activePrice;tail.high=Math.max(tail.high,market.activePrice);tail.low=Math.min(tail.low,market.activePrice);}
     }
     return {...payload,unitAligned:true,unitScale,candles:candles.slice(-96)}; }
+  function refreshCandleInBackground(pool,tf,stepSec){
+    const key=`${pool}:${tf}`; if(candleInFlight.has(key))return candleInFlight.get(key);
+    const end=Math.floor(Date.now()/1000),start=end-stepSec*96;
+    const job=(async()=>{
+      try{
+        const raw=await fetchIndexedJson(`/pools/${pool}/ohlcv?timeframe=${tf}&start_time=${start}&end_time=${end}`,{fetcher:optionsFetcher});
+        const rows=Array.isArray(raw?.data)?raw.data.filter(c=>Number.isFinite(c?.open)&&Number.isFinite(c?.close)&&c?.low>0).sort((a,b)=>a.timestamp-b.timestamp):[];
+        const payload={pool,timeframe:tf,source:'METEORA_DATAPI',candles:rows};
+        candleCache.set(key,{at:Date.now(),payload});
+        return payload;
+      }catch{return null;}
+      finally{candleInFlight.delete(key);}
+    })();
+    candleInFlight.set(key,job); return job;
+  }
   async function fetchCandles(pool,timeframe='5m',market=null){
     const tf=['1m','5m','15m','1h'].includes(timeframe)?timeframe:'5m',stepSec=tf==='1m'?60:tf==='5m'?300:tf==='15m'?900:3600;
-    const key=`${pool}:${tf}`,cached=candleCache.get(key); if(cached&&Date.now()-cached.at<20000)return stitchLiveCandle(cached.payload,market,stepSec);
-    if(!enableNetworkRpc)return buildObservedSlotCandles(pool,tf,stepSec,market); const end=Math.floor(Date.now()/1000),start=end-stepSec*96; try{
-      const raw=await fetchIndexedJson(`/pools/${pool}/ohlcv?timeframe=${tf}&start_time=${start}&end_time=${end}`,{fetcher:optionsFetcher});
-      const rows=Array.isArray(raw?.data)?raw.data.filter(c=>Number.isFinite(c?.open)&&Number.isFinite(c?.close)&&c?.low>0).sort((a,b)=>a.timestamp-b.timestamp):[];
-      const payload={pool,timeframe:tf,source:'METEORA_DATAPI',candles:rows};
-      candleCache.set(key,{at:Date.now(),payload});return stitchLiveCandle(payload,market,stepSec);
-    }catch{return buildObservedSlotCandles(pool,tf,stepSec,market);}
+    const freshTtlMs=tf==='1m'?30000:180000,staleServeMs=600000;
+    const key=`${pool}:${tf}`,cached=candleCache.get(key),now=Date.now();
+    if(cached&&now-cached.at<freshTtlMs)return stitchLiveCandle(cached.payload,market,stepSec);
+    if(!enableNetworkRpc)return buildObservedSlotCandles(pool,tf,stepSec,market);
+    if(cached&&now-cached.at<staleServeMs){
+      void refreshCandleInBackground(pool,tf,stepSec);
+      return stitchLiveCandle(cached.payload,market,stepSec);
+    }
+    const payload=await refreshCandleInBackground(pool,tf,stepSec);
+    return payload?stitchLiveCandle(payload,market,stepSec):buildObservedSlotCandles(pool,tf,stepSec,market);
   }
   function serializePublicMarket(market,meta){
     if(!market)return null; return {
@@ -107,11 +148,12 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       totalPoolX:market.totalPoolX,totalPoolY:market.totalPoolY,exitDepthQuote:market.exitDepthQuote,
       tvlUsd:meta?.tvl??null,volume24hUsd:meta?.volume24h??null,fees24hUsd:meta?.fees24h??null, nearbyBins:market.nearbyBins,recentChainTxs:market.recentChainTxs
     }; }
-  const hunter=createAutoHunterEngine({loadPoolMarket,listLocalPools:listAvailablePools,fetchCandles,enableNetworkRpc,enableEconomicRebalanceGate:process.env.ENABLE_ECONOMIC_REBALANCE_GATE!=='0',enableAskRecovery:process.env.ENABLE_ASK_RECOVERY==='1',logger,fetcher:optionsFetcher});
+  const hunter=createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch,primePoolHint:directFetcher.primePoolHint,listLocalPools:listAvailablePools,fetchCandles,enableNetworkRpc,enableEconomicRebalanceGate:process.env.ENABLE_ECONOMIC_REBALANCE_GATE!=='0',enableAskRecovery:process.env.ENABLE_ASK_RECOVERY==='1',logger,fetcher:optionsFetcher});
   let watcherTimer=null;
   function broadcastAutoSse(){
+    if(!autoSseClients.size)return;
     for(const c of autoSseClients){
-      hunter.getDashboardPayload(c.focusPool).then(p=>c.res.write(`event: warroom\ndata: ${JSON.stringify(p)}\n\n`)).catch(()=>autoSseClients.delete(c)); }
+      hunter.getDashboardPayload(c.focusPool,{allowNetworkFetch:false}).then(p=>c.res.write(`event: warroom\ndata: ${JSON.stringify(p)}\n\n`)).catch(()=>autoSseClients.delete(c)); }
   }
   function startWatcher(){if(!watcherTimer){void hunter.startLoop();watcherTimer=setInterval(broadcastAutoSse,2500);}}
   function stopWatcher(){
@@ -131,8 +173,23 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
         catch{sendJson(res,403,{error:'CROSS_ORIGIN_FORBIDDEN'});return;}
       }
       const url=new URL(req.url||'/','http://127.0.0.1'),path=url.pathname.replace(/^\/dlmm(?=\/|$)/,'')||'/'; if(req.method==='GET'&&path==='/health'){
-        const d=await hunter.getDashboardPayload();
-        sendJson(res,200,{ok:true,service:'autoresearch-dlmm-cockpit',mode:d.summary.mode,strategyVersion:d.strategyVersion,accountingStandard:d.accountingStandard,solUsdPrice:d.solUsdPrice,uptimeHours:d.uptimeHours,activeBotCount:d.summary.activeBotCount,strategies:d.strategies.map(s=>({id:s.id,nav:s.totalNavSol,netPnlSolPct:Number((s.netPnlPct??0).toFixed(3)),navUsd:Number.isFinite(s.totalNavUsd)?Number(s.totalNavUsd.toFixed(2)):null,netPnlUsdPct:Number.isFinite(s.netPnlUsdPct)?Number(s.netPnlUsdPct.toFixed(3)):null,activeBots:s.activeBotCount}))});
+        const d=await hunter.getDashboardPayload(null,{allowNetworkFetch:false});
+        sendJson(res,200,{
+          ok:true,service:'autoresearch-dlmm-cockpit',mode:d.summary.mode,
+          strategyVersion:d.strategyVersion,accountingStandard:d.accountingStandard,
+          uptimeHours:d.uptimeHours,activeBotCount:d.summary.activeBotCount,
+          totalNavSol:Number(d.summary.totalNavSol.toFixed(6)),netPnlSol:Number(d.summary.netPnlSol.toFixed(6)),
+          netPnlSolPct:Number((d.summary.netPnlPct??0).toFixed(3)),
+          strategies:d.strategies.map(s=>({
+            id:s.id,controlGroupFrozen:Boolean(s.controlGroupFrozen),
+            nav:Number(s.totalNavSol.toFixed(6)),netPnlSol:Number(s.netPnlSol.toFixed(6)),
+            netPnlSolPct:Number((s.netPnlPct??0).toFixed(3)),
+            feesEarnedSol:Number(s.totalFeesEarnedSol.toFixed(6)),
+            frictionSol:Number((s.totalFrictionSol??0).toFixed(6)),
+            maxDrawdownSolPct:Number((s.maxDrawdownPct??0).toFixed(3)),
+            activeBots:s.activeBotCount
+          }))
+        });
         return; }
       if(req.method==='GET'&&(path==='/'||path==='/index.html')){
         const html=await readFile(join(COCKPIT_DIR,'public','index.html'));
@@ -142,21 +199,23 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
         const bytes=await readFile(join(COCKPIT_DIR,'public',name));
         res.writeHead(200,{'Content-Type':MIME[extname(name)]||'application/octet-stream','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(bytes);return;
       }
-      if(req.method==='GET'&&path==='/api/cockpit/autopilot'){sendJson(res,200,await hunter.getDashboardPayload(url.searchParams.get('focus')||null));return;}
+      if(req.method==='GET'&&path==='/api/cockpit/autopilot'){
+        const focusArg=url.searchParams.get('focus')||null;
+        sendJson(res,200,await hunter.getDashboardPayload(focusArg,{allowNetworkFetch:Boolean(focusArg)}));return; }
       if(req.method==='GET'&&path==='/api/cockpit/autopilot-stream'){
         const focusPool=url.searchParams.get('focus')||null;
         res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store, no-transform',Connection:'keep-alive','X-Accel-Buffering':'no'});
         const client={res,focusPool};autoSseClients.add(client);
-        res.write(`event: warroom\ndata: ${JSON.stringify(await hunter.getDashboardPayload(focusPool))}\n\n`);
+        res.write(`event: warroom\ndata: ${JSON.stringify(await hunter.getDashboardPayload(focusPool,{allowNetworkFetch:false}))}\n\n`);
         const hb=setInterval(()=>{try{res.write(': heartbeat\n\n');}catch{clearInterval(hb);autoSseClients.delete(client);}},15000);
         req.on?.('close',()=>{clearInterval(hb);autoSseClients.delete(client);}); return; }
       if(req.method==='POST'&&path==='/api/cockpit/autopilot-config'){
         const body=await readJsonBody(req); if(body.focusPool)hunter.setFocusPool(String(body.focusPool));
         if(body.forceRescan){await hunter.scanGlobalPools(true);await hunter.autonomousTick();}
-        const dash=await hunter.getDashboardPayload(body.focusPool||null);broadcastAutoSse();sendJson(res,200,dash);return; }
+        const dash=await hunter.getDashboardPayload(body.focusPool||null,{allowNetworkFetch:Boolean(body.focusPool)});broadcastAutoSse();sendJson(res,200,dash);return; }
       if(req.method==='GET'&&path==='/api/cockpit/dump'){
-        const dump=await logger.buildDiagnosticDump(await hunter.getDashboardPayload()),stamp=new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
-        sendJson(res,200,dump,{'Content-Disposition':`attachment; filename="autoresearch-dlmm-3strat-dump-${stamp}.json"`});return; }
+        const dump=await logger.buildDiagnosticDump(await hunter.getDashboardPayload(null,{allowNetworkFetch:false})),stamp=new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
+        sendJson(res,200,dump,{'Content-Disposition':`attachment; filename="autoresearch-dlmm-sol-dump-${stamp}.json"`});return; }
       if(req.method==='GET'&&path==='/api/cockpit/dump-jsonl'){
         const raw=await logger.readRawEventsJsonl(),stamp=new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
         res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-store','Content-Disposition':`attachment; filename="autoresearch-events-${stamp}.jsonl"`});res.end(raw);return;
@@ -186,5 +245,5 @@ const isMain=process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]; 
   const {values}=parseArgs({options:{port:{type:'string',default:process.env.COCKPIT_PORT||'8791'},host:{type:'string',default:process.env.COCKPIT_HOST||'127.0.0.1'}}});
   const port=Number(values.port),host=values.host,app=createCockpitApp(); app.startWatcher();
   const server=createServer((req,res)=>{void app.handler(req,res);});
-  server.listen(port,host,()=>console.log(`AutoResearch 3-Strategy Autonomous LP Arena: http://${host}:${port}`));
+  server.listen(port,host,()=>console.log(`AutoResearch Pure-SOL Autonomous LP Arena: http://${host}:${port}`));
   const shutdown=()=>{app.stopWatcher();server.close(()=>process.exit(0));}; process.on('SIGINT',shutdown);process.on('SIGTERM',shutdown); }

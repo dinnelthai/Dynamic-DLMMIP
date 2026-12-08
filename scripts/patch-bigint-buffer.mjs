@@ -1,21 +1,24 @@
 #!/usr/bin/env node
 /**
  * Upgrades bigint-buffer's slow hex-reverse pure-JS fallback to V8 native
- * DataView / Buffer BigInt intrinsics (readBigUInt64LE/BE) and removes the
- * noisy "bigint: Failed to load bindings" startup warning on systems without g++/make.
+ * Buffer BigInt intrinsics (readBigUInt64LE/BE & writeBigUInt64LE/BE), avoids
+ * unmaintained native N-API v1 bindings (preventing ABI crashes across Node
+ * upgrades and "bigint: Failed to load bindings" warnings), and resolves
+ * reliably from any working directory (including npm postinstall).
  */
 import {readFile, writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
 
-const target = resolve(process.argv[2] || 'research/live/node_modules/bigint-buffer/dist/node.js');
+const defaultTarget = fileURLToPath(
+  new URL('../research/live/node_modules/bigint-buffer/dist/node.js', import.meta.url)
+);
+const target = process.argv[2] ? resolve(process.argv[2]) : defaultTarget;
 
 const FAST_IMPL = `'use strict';
 Object.defineProperty(exports, "__esModule", { value: true });
-let converter;
-try { converter = require('bindings')('bigint_buffer'); } catch {}
 
 function toBigIntLE(buf) {
-  if (converter !== undefined) return converter.toBigInt(buf, false);
   const len = buf.length;
   if (len === 0) return 0n;
   if (len === 8) return buf.readBigUInt64LE(0);
@@ -34,7 +37,6 @@ function toBigIntLE(buf) {
 exports.toBigIntLE = toBigIntLE;
 
 function toBigIntBE(buf) {
-  if (converter !== undefined) return converter.toBigInt(buf, true);
   const len = buf.length;
   if (len === 0) return 0n;
   if (len === 8) return buf.readBigUInt64BE(0);
@@ -98,7 +100,15 @@ function toBufferBE(num, width) {
 exports.toBufferBE = toBufferBE;
 `;
 
-const prev = await readFile(target, 'utf8');
+let prev = null;
+try {
+  prev = await readFile(target, 'utf8');
+} catch (err) {
+  if (err?.code === 'ENOENT' && !process.argv[2]) {
+    process.exit(0);
+  }
+  throw err;
+}
 if (!prev.includes('toBigIntLE')) {
   throw new Error(`Unexpected file at ${target}`);
 }

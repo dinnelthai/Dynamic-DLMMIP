@@ -1,5 +1,6 @@
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 import {createHash} from 'node:crypto';
 import anchor from '@coral-xyz/anchor';
@@ -12,6 +13,16 @@ import {PROGRAM,SDK_COMMIT,IDL_BLOB,blob} from './inspect-pool.mjs';
 const assert=(v,m)=>{if(!v)throw Error(m);}; const sha=b=>createHash('sha256').update(b).digest('hex'); const key=v=>new PublicKey(v).toBase58();
 const u=(v,bits=64)=>{const n=BigInt(v.toString());assert(n>=0n&&n<(1n<<BigInt(bits)),'invalid unsigned field');return n.toString();};
 const i32=v=>{assert(Number.isInteger(v)&&v>=-2147483648&&v<=2147483647,'invalid bin id');return v;}; const TAG=Buffer.from('e445a52e51cb9a1d','hex');
+let cachedSwapIdlPath=null,cachedSwapRuntime=null;
+async function getSwapDecodeRuntime(idlPath){
+  if(cachedSwapIdlPath!==idlPath||!cachedSwapRuntime){
+    const bytes=await readFile(idlPath);assert(blob(bytes)===IDL_BLOB,'pinned IDL mismatch');const idl=JSON.parse(bytes);
+    const coder=new anchor.BorshCoder(idl),parser=new anchor.EventParser(PROGRAM,coder);
+    const swaps=idl.instructions.filter(x=>/^swap/i.test(x.name)).map(x=>Buffer.from(x.discriminator));
+    cachedSwapIdlPath=idlPath;cachedSwapRuntime={idl,coder,parser,swaps};
+  }
+  return cachedSwapRuntime;
+}
 function normalize(e,pool){
   const d=e.data;if(!['Swap','Swap2Evt'].includes(e.name)||key(d.lb_pair)!==pool)return null; assert(typeof d.swap_for_y==='boolean','direction absent');
   const row={event:e.name,pool,from:key(d.from),startBinId:i32(d.start_bin_id),endBinId:i32(d.end_bin_id),swapForY:d.swap_for_y,direction:d.swap_for_y?'X_TO_Y':'Y_TO_X',amountInRaw:u(d.amount_in),amountOutRaw:u(d.amount_out),feeBpsFieldRaw:u(d.fee_bps,128),protocolFeeRaw:u(d.protocol_fee),hostFeeRaw:u(d.host_fee),perBinStatus:'UNAVAILABLE'};
@@ -32,19 +43,16 @@ function balances(meta,keys,address){
   if(pre?.length!==1||post?.length!==1||pre[0].mint!==post[0].mint)return null;
   return {mint:pre[0].mint,preRaw:u(pre[0].uiTokenAmount.amount),postRaw:u(post[0].uiTokenAmount.amount),deltaRaw:(BigInt(u(post[0].uiTokenAmount.amount))-BigInt(u(pre[0].uiTokenAmount.amount))).toString()};
 }
-async function main(){
-  const {values}=parseArgs({options:{capture:{type:'string'},idl:{type:'string'},identity:{type:'string'},help:{type:'boolean'}}});
-  if(values.help){console.log('node research/live/inspect-swaps.mjs --capture data/raw/swaps-... --idl data/raw/dlmm-idl.json [--identity POOL_REPORT.json]');return;}
-  assert(values.capture&&values.idl,'capture and IDL required');
-  const bytes=await readFile(values.idl);assert(blob(bytes)===IDL_BLOB,'pinned IDL mismatch');const idl=JSON.parse(bytes);
-  const coder=new anchor.BorshCoder(idl);const parser=new anchor.EventParser(PROGRAM,coder);
-  const m=JSON.parse(await readFile(join(values.capture,'manifest.json'),'utf8'));assert(m.schemaVersion===1&&m.commitment==='finalized'&&key(m.pool)===m.pool&&Array.isArray(m.files)&&Array.isArray(m.signatures),'invalid capture manifest');
-  const position=m.position?key(m.position):null; const identity=values.identity?JSON.parse(await readFile(values.identity,'utf8')):null;
+export async function inspectSwapsCapture({capture,idl:idlPath,identityPath=null}){
+  assert(capture&&idlPath,'capture and IDL required');
+  const {coder,parser,swaps}=await getSwapDecodeRuntime(idlPath);
+  const m=JSON.parse(await readFile(join(capture,'manifest.json'),'utf8'));assert(m.schemaVersion===1&&m.commitment==='finalized'&&key(m.pool)===m.pool&&Array.isArray(m.files)&&Array.isArray(m.signatures),'invalid capture manifest');
+  const position=m.position?key(m.position):null; const identity=identityPath?JSON.parse(await readFile(identityPath,'utf8')):null;
   if(identity)assert(identity.pool===m.pool&&identity.sdkCommit===SDK_COMMIT&&identity.idlBlob===IDL_BLOB,'identity report mismatch');
   const files=new Map();for(const f of m.files){assert(typeof f.file==='string'&&/^(signatures-\d+|block-\d+|tx-[1-9A-HJ-NP-Za-km-z]{64,88})\.json$/.test(f.file)&&!files.has(f.file),'invalid or duplicate evidence path');files.set(f.file,f);}
   async function load(file,method,param){
     const f=files.get(file);assert(f&&f.method===method&&f.params?.[0]===param&&f.params?.[1]?.commitment==='finalized','missing/mismatched finalized request evidence');
-    const b=await readFile(join(values.capture,file));assert(sha(b)===f.sha256,'evidence hash mismatch');const p=JSON.parse(b);assert(p.jsonrpc==='2.0'&&p.id===f.requestId&&!p.error&&p.result!=null,'invalid evidence payload');return p.result;
+    const b=await readFile(join(capture,file));assert(sha(b)===f.sha256,'evidence hash mismatch');const p=JSON.parse(b);assert(p.jsonrpc==='2.0'&&p.id===f.requestId&&!p.error&&p.result!=null,'invalid evidence payload');return p.result;
   }
   const report={pool:m.pool,sdkCommit:SDK_COMMIT,idlBlob:IDL_BLOB,status:'PARTIAL',position,events:[],positionEvents:[],transactions:[],gaps:[...(m.gaps??[])],limitations:['Supplied evidence only; no live or complete history claim.','CPI events preferred over log mirror; log-only evidence has no instruction path.','Transaction-level vault deltas are observations, not per-swap reconciliation.','No inferred per-bin fill, fee rate units or legacy MM fee.']};
   try{
@@ -75,7 +83,7 @@ async function main(){
       const fingerprint=r=>JSON.stringify(Object.fromEntries(Object.entries(r).filter(([k])=>!['outerIndex','innerIndex','source'].includes(k))));
       if(cpi.length&&logs.length&&JSON.stringify(cpi.map(fingerprint))!==JSON.stringify(logs.map(fingerprint)))report.gaps.push({signature:s.signature,reason:'CPI_LOG_EVENT_MISMATCH'});
       const rawRows=cpi.length?cpi:logs; if(!cpi.length&&logs.length)report.gaps.push({signature:s.signature,reason:'LOG_ONLY_NO_INSTRUCTION_PATH'});
-      const swaps=idl.instructions.filter(x=>/^swap/i.test(x.name)).map(x=>Buffer.from(x.discriminator)); let calls=0;
+      let calls=0;
       for(const ix of [...(msg.instructions??[]),...(meta.innerInstructions??[]).flatMap(g=>g.instructions)]){
         if(keys[ix.programIdIndex]!==PROGRAM.toBase58()||keys[ix.accounts?.[0]]!==m.pool||typeof ix.data!=='string')continue;
         const d=Buffer.from(bs58.decode(ix.data));if(swaps.some(tag=>d.subarray(0,tag.length).equals(tag)))calls++; }
@@ -94,5 +102,13 @@ async function main(){
   report.transactions.sort((a,b)=>a.slot-b.slot||a.txIndex-b.txIndex);
   report.status=(position?report.positionEvents.length:report.events.length)&&!report.gaps.length?'EVENTS_DECODED_UNVERIFIED':'PARTIAL';
   if(position)report.limitations.push('Position lifecycle is bounded event evidence, not transfer-reconciled ledger; no inference of missing deposits, withdrawals, claim balances, ownership history or PnL.');
+  return report;
+}
+async function main(){
+  const {values}=parseArgs({options:{capture:{type:'string'},idl:{type:'string'},identity:{type:'string'},help:{type:'boolean'}}});
+  if(values.help){console.log('node research/live/inspect-swaps.mjs --capture data/raw/swaps-... --idl data/raw/dlmm-idl.json [--identity POOL_REPORT.json]');return;}
+  const report=await inspectSwapsCapture({capture:values.capture,idl:values.idl,identityPath:values.identity??null});
   console.log(JSON.stringify(report,null,2));if(report.status!=='EVENTS_DECODED_UNVERIFIED')process.exitCode=1; }
-main().catch(e=>{console.error('T04 inspection blocked: '+e.message);process.exitCode=1;});
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
+  main().catch(e=>{console.error('T04 inspection blocked: '+e.message);process.exitCode=1;});
+}

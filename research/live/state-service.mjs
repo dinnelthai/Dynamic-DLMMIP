@@ -5,7 +5,12 @@ import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
 import {parseArgs} from 'node:util';
 import {PublicKey} from '@solana/web3.js';
+import {captureAccounts} from '../capture-accounts.mjs';
+import {captureSwaps} from './capture-swaps.mjs';
 import {decodeMarketCapture} from './inspect-bins.mjs';
+import {inspectPositionCapture} from './inspect-position.mjs';
+import {inspectSwapsCapture} from './inspect-swaps.mjs';
+import {createReadRpc} from './rpc-read.mjs';
 import {mergeHistory,streamHealth,pendingStream,historyBatch,completeEmptyEventIndex,observedStream} from './state-core.mjs';
 import {runCollectorLanes,serializedWriter} from './collector-scheduler.mjs';
 import {repairPlan,advanceRepair,failedRepair,historyCoverage} from './history-repair.mjs';
@@ -18,6 +23,7 @@ import {sha} from './evidence-digest.mjs';
 import {acquireWriterLock} from './terminal-runtime.mjs';
 const ROOT=fileURLToPath(new URL('../../',import.meta.url)),RAW=resolve(ROOT,'data/raw');
 const assert=(v,m)=>{if(!v)throw Error(m);},key=v=>new PublicKey(v).toBase58();
+const wrapScriptErr=(scriptName,fn)=>fn().catch(e=>{if(e&&typeof e==='object'&&!e.script)e.script=scriptName;throw e;});
 const {values}=parseArgs({options:{config:{type:'string'},once:{type:'boolean'},'market-only':{type:'boolean'},port:{type:'string',default:'8788'},help:{type:'boolean'}}});
 if(values.help){console.log('node research/live/state-service.mjs --config data/live-config.json [--once [--market-only] | --port 8788]');process.exit(0);}
 assert(values.config,'config required'); const marketOnly=values['market-only']===true;
@@ -36,6 +42,10 @@ assert(Number.isSafeInteger(historyTimeoutSeconds)&&historyTimeoutSeconds>=30&&h
 const positionSeconds=cfg.positionPollSeconds??interval,referenceSeconds=cfg.referencePollSeconds??Math.max(interval,60),historySeconds=cfg.historyPollSeconds??interval;
 assert([positionSeconds,referenceSeconds,historySeconds].every(v=>Number.isInteger(v)&&v>=15&&v<=3600),'invalid stream intervals');
 const idl=resolve(ROOT,cfg.idl??'data/raw/dlmm-idl.json'),dir=join(ROOT,'data',marketOnly?'live-preview':'live',pool);
+const rpcEndpoint=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com';
+const sharedAccountRpc=createReadRpc(rpcEndpoint,{maxBytes:32*1024*1024});
+const sharedHistoryRpc=createReadRpc(rpcEndpoint,{maxBytes:16*1024*1024});
+const finalizedTxCache=new Map(),finalizedBlockCache=new Map();
 await mkdir(dir,{recursive:true,mode:0o700});
 const stateFile=join(dir,'state.json'),lockPath=join(dir,'writer.lock'),lock=await acquireWriterLock(lockPath);
 let state={schemaVersion:1,pool,sequence:0,streams:{},history:{},decisionReady:false,limitations:[
@@ -66,11 +76,11 @@ const positionHints=new Map(),children=new Set(),controller=new AbortController(
   async function readManifest(p){
     const file=join(p,'manifest.json');assert((await stat(file)).size<=16*1024*1024,'manifest too large'); return JSON.parse(await readFile(file,'utf8')); }
   async function accounts(addresses){
+    assert(!stopping,'service stopping');
     const unique=[...new Set(addresses)].filter(a=>a!==pool); assert(unique.length<=99,'snapshot exceeds one RPC request; no cross-slot stitching');
-    const r=await run('research/capture-accounts.mjs',['--pool',pool,'--provider',provider,...unique.flatMap(a=>['--account',a])]);
-    const p=await capturePath(r.report.directory),m=await readManifest(p);
+    const out=await wrapScriptErr('capture-accounts.mjs',()=>captureAccounts({pool,accounts:unique,provider,rootDir:ROOT,rpc:sharedAccountRpc,rpcUrl:rpcEndpoint}));
+    const p=await capturePath(out.directory),m=await readManifest(p);
     assert(m.pool===pool&&m.raw&&Number.isSafeInteger(m.contextSlot),'raw snapshot unavailable'); return {p,m}; }
-  const inspect=async(script,p,extra=[])=>(await run('research/live/'+script,['--capture',p,'--idl',idl,...extra])).report;
   async function market(){
     const clock='SysvarC1ock11111111111111111111111111111111';
     const plan=()=>dependencyPlan({pool,market:marketHints,positions,positionHints,clock:cfg.includeClock===true?clock:null});
@@ -83,7 +93,7 @@ const positionHints=new Map(),children=new Set(),controller=new AbortController(
       const positionReports={}; if(marketReady){
         for(const address of positions){
           try{
-            const report=await inspect('inspect-position.mjs',p,['--position',address]);
+            const report=await wrapScriptErr('inspect-position.mjs',()=>inspectPositionCapture({capture:p,idl,position:address}));
             assert(report.slot===m.contextSlot&&report.rawHash===m.raw.sha256&&report.position===address,'position evidence mismatch');
             if(Array.isArray(report.requiredAccounts))positionHints.set(address,report.requiredAccounts);
             if(report.status==='POSITION_CALCULATED_UNVERIFIED')positionReports[address]=report; }catch{}
@@ -99,7 +109,7 @@ const positionHints=new Map(),children=new Set(),controller=new AbortController(
     if(shared?.status==='POSITION_CALCULATED_UNVERIFIED')return {capture:common.capture,slot:common.slot,report:shared,commonMarketCapture:true,commonReceivedAt:cs.receivedAt};
     let required=[...new Set([address,...(positionHints.get(address)??[])])].filter(a=>a!==pool); if(required.length>99)required=[address];
     for(let attempt=0;attempt<3;attempt++){
-      const {p,m}=await accounts(required),report=await inspect('inspect-position.mjs',p,['--position',address]);
+      const {p,m}=await accounts(required),report=await wrapScriptErr('inspect-position.mjs',()=>inspectPositionCapture({capture:p,idl,position:address}));
       assert(report.slot===m.contextSlot&&report.rawHash===m.raw.sha256&&report.position===address,'position evidence mismatch');
       if(Array.isArray(report.requiredAccounts))positionHints.set(address,report.requiredAccounts);
       if(report.status==='POSITION_CALCULATED_UNVERIFIED')return {capture:relative(ROOT,p),slot:m.contextSlot,report,commonMarketCapture:false};
@@ -107,15 +117,17 @@ const positionHints=new Map(),children=new Set(),controller=new AbortController(
       assert(next.length>required.length,'position missing or unsupported');required=next; }
     throw Error('position discovery did not converge'); }
   async function history(address){
-    const args=['--pool',pool,'--provider',provider,'--pages',String(historyPages),'--limit',String(historyLimit)];
-    if(address!==pool)args.push('--position',address);
+    assert(!stopping,'service stopping');
     const oldHead=observedStream(state.streams['history:'+address]),head=oldHead?.evidence?.repairCapture===true?oldHead.evidence.recentHead:oldHead;
     const previous=state.history[address],turn=(previous?.repairTurn??0)+1,plan=values.once?{repair:false,before:null}:repairPlan(previous,turn);
-    if(plan.before)args.push('--before',plan.before); if(previous)state.history[address]={...previous,repairTurn:turn};
+    if(previous)state.history[address]={...previous,repairTurn:turn};
     const failRepair=reason=>{if(plan.repair&&previous)state.history[address]={...state.history[address],repair:failedRepair(previous,plan,reason),repairTurn:turn};};
-    let r,p,m;
-    try{r=await run('research/live/capture-swaps.mjs',args,historyTimeoutSeconds*1000);p=await capturePath(r.report.directory);m=await readManifest(p);}
-    catch(e){failRepair('CAPTURE_FAILED');throw e;}
+    const knownSignatures=!plan.repair&&previous?.headSignatures?.length?new Set(previous.headSignatures.map(s=>s.signature)):null;
+    let out,p,m;
+    try{
+      out=await wrapScriptErr('capture-swaps.mjs',()=>captureSwaps({pool,position:address===pool?null:address,pages:historyPages,limit:historyLimit,before:plan.before,provider,rootDir:ROOT,rpc:sharedHistoryRpc,rpcUrl:rpcEndpoint,knownSignatures,finalizedTxCache,finalizedBlockCache}));
+      p=await capturePath(out.directory);m=await readManifest(p);
+    }catch(e){failRepair('CAPTURE_FAILED');throw e;}
     assert(m.pool===pool&&m.indexAddress===address&&m.position===(address===pool?null:address)&&m.commitment==='finalized'&&Array.isArray(m.signatures)&&m.before===plan.before,'history identity mismatch');
     if(m.status==='EMPTY_PAGE_OBSERVED_UNVERIFIED'&&m.signatures.length===0&&!m.gaps?.length){
       failRepair('EMPTY_PAGE');return {capture:relative(ROOT,p),historyStatus:'EMPTY_OR_UNAVAILABLE',repairCapture:plan.repair,repair:state.history[address]?.repair??null,added:0,overlap:0};
@@ -124,7 +136,7 @@ const positionHints=new Map(),children=new Set(),controller=new AbortController(
       failRepair('CAPTURE_PARTIAL');
       return {capture:relative(ROOT,p),historyStatus:'CAPTURE_PARTIAL',repairCapture:plan.repair,repair:state.history[address]?.repair??null,signatureCount:m.signatures.length,gapCount:m.gaps?.length??0,gapReasons:[...new Set((m.gaps??[]).map(g=>g.reason))].slice(0,20),added:0,overlap:0};
     }
-    let decoded;try{decoded=await inspect('inspect-swaps.mjs',p);}catch(e){failRepair('DECODE_FAILED');throw e;}
+    let decoded;try{decoded=await wrapScriptErr('inspect-swaps.mjs',()=>inspectSwapsCapture({capture:p,idl}));}catch(e){failRepair('DECODE_FAILED');throw e;}
     assert(decoded.pool===pool&&decoded.position===(address===pool?null:address)&&Array.isArray(decoded.transactions)&&Array.isArray(decoded.gaps),'history report mismatch');
     const emptyIndex=completeEmptyEventIndex(m,decoded); if((decoded.status!=='EVENTS_DECODED_UNVERIFIED'&&!emptyIndex)||decoded.gaps.length){
       failRepair('DECODE_PARTIAL');return {capture:relative(ROOT,p),historyStatus:'DECODE_PARTIAL',repairCapture:plan.repair,repair:state.history[address]?.repair??null,added:0,overlap:0,decoded};

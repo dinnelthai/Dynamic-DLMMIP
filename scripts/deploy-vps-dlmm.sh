@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Production VPS Deployer for AutoResearch 3-Strategy Autonomous DLMM Arena (https://dlmm.flowgateai.com)
-# Preserves remote /opt/autoresearch-dlmm/data/autopilot/ logs & optional .env across updates.
+# Production VPS Deployer for AutoResearch Pure-SOL Autonomous DLMM Arena (https://dlmm.flowgateai.com)
+# Usage: ./scripts/deploy-vps-dlmm.sh [--reset-arena]
 set -euo pipefail
+
+RESET_ARENA=0
+if [[ "${1:-}" == "--reset-arena" ]]; then
+  RESET_ARENA=1
+fi
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VPS_HOST="root@198.84.126.51"
@@ -11,6 +16,12 @@ RSYNC_SSH="ssh -i $HOME/.ssh/id_ed25519 -o BatchMode=yes"
 
 echo "==> [1/5] Preparing remote directory structure on $VPS_HOST:$REMOTE_DIR ..."
 $SSH_CMD "$VPS_HOST" "mkdir -p $REMOTE_DIR/data/raw $REMOTE_DIR/data/vendor $REMOTE_DIR/data/autopilot $REMOTE_DIR/scripts"
+
+if [[ "$RESET_ARENA" == "1" ]]; then
+  STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+  echo "==> [Reset] Stopping service & archiving previous autopilot logs to archive-$STAMP ..."
+  $SSH_CMD "$VPS_HOST" "systemctl stop autoresearch-cockpit.service || true; mkdir -p $REMOTE_DIR/data/autopilot/archive-$STAMP; mv $REMOTE_DIR/data/autopilot/*.json* $REMOTE_DIR/data/autopilot/archive-$STAMP/ 2>/dev/null || true"
+fi
 
 echo "==> [2/5] Syncing research engine, cockpit UI, pinned IDL & SDK tarball ..."
 rsync -az --delete \
@@ -29,10 +40,10 @@ rsync -az \
 
 rsync -az \
   -e "$RSYNC_SSH" \
-  "$ROOT_DIR/scripts/start-cockpit.sh" "$VPS_HOST:$REMOTE_DIR/scripts/start-cockpit.sh"
+  "$ROOT_DIR/scripts/start-cockpit.sh" "$ROOT_DIR/scripts/patch-bigint-buffer.mjs" "$VPS_HOST:$REMOTE_DIR/scripts/"
 
-echo "==> [3/5] Installing production Node dependencies in research/live ..."
-$SSH_CMD "$VPS_HOST" "cd $REMOTE_DIR/research/live && npm ci --omit=dev --no-audit --no-fund"
+echo "==> [3/5] Installing production Node dependencies & V8 BigInt patch in research/live ..."
+$SSH_CMD "$VPS_HOST" "cd $REMOTE_DIR/research/live && npm ci --omit=dev --no-audit --no-fund && node $REMOTE_DIR/scripts/patch-bigint-buffer.mjs"
 
 echo "==> [4/5] Configuring systemd service (autoresearch-cockpit.service) & Caddy (dlmm.flowgateai.com) ..."
 $SSH_CMD "$VPS_HOST" 'bash -s' <<'EOF'
@@ -40,7 +51,7 @@ set -euo pipefail
 
 cat >/etc/systemd/system/autoresearch-cockpit.service <<'UNIT'
 [Unit]
-Description=AutoResearch DLMM 3-Strategy Autonomous Shadow Arena
+Description=AutoResearch DLMM Pure-SOL Autonomous Shadow Arena
 After=network-online.target
 Wants=network-online.target
 
@@ -88,7 +99,7 @@ CADDY
 fi
 EOF
 
-echo "==> [5/5] Waiting for autonomous Mainnet pool scan & verifying service health ..."
+echo "==> [5/5] Waiting for autonomous Mainnet pool scan & verifying Pure-SOL service health ..."
 sleep 7
 $SSH_CMD "$VPS_HOST" "systemctl is-active autoresearch-cockpit.service && curl -fsS http://127.0.0.1:8791/health"
 echo ""

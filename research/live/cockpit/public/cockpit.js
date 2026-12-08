@@ -33,19 +33,21 @@ function applyWarRoomPayload(payload){
 function renderHeaderBar(d){
   $('hdrInterceptCount').textContent=String(d.summary.interceptedTxCount||0); const rawPool=rawPoolOf(state.detailPool);
   const focusBot=d.activeBots?.find(b=>b.botKey===state.detailPool||b.pool===state.detailPool); const focusCand=d.radarPools?.find(p=>p.pool===rawPool);
-  const sym=focusBot?.symbolX||focusCand?.symbolX||'',symY=focusBot?.symbolY||focusCand?.symbolY||'SOL';
-  $('navDetailPair').textContent=sym?`${focusBot?.strategyLabel?focusBot.strategyLabel+'·':''}${sym}/${symY}`:''; }
+  const sym=focusBot?.symbolX||focusCand?.symbolX||'';
+  $('navDetailPair').textContent=sym?`${focusBot?.strategyLabel?focusBot.strategyLabel+'·':''}${sym}/SOL`:''; }
 function updateOverviewDom(d){
-  const s=d.summary,rs=d.radarStats||{}; const useUsd=Number.isFinite(s.netPnlUsd),pnlBase=useUsd?s.netPnlUsd:s.netPnlSol,sign=pnlBase>=0?'+':'';
-  const badge=$('ovPnlBadge');badge.textContent=`${sign}${(useUsd?s.netPnlUsdPct:s.netPnlPct).toFixed(2)}%`;badge.classList.toggle('neg',pnlBase<0);
-  const fmtS=v=>`${v>=0?'+':'-'}$${Math.abs(v).toFixed(2)}`;
-  $('ovPnlSub').textContent=useUsd?`${s.strategyVersion||''} · USDC 本位总损益 ${fmtS(s.netPnlUsd)}（SOL 涨跌 ${fmtS(s.solPriceEffectUsd)} · 策略贡献 ${fmtS(s.strategyEffectUsd)}）· 领跑：${s.leaderStrategyLabel||'-'} · 巡航 ${(d.uptimeHours||0).toFixed(2)}h`:`总净损益 ${sign}${s.netPnlSol.toFixed(4)} SOL · 领跑：${s.leaderStrategyLabel||'均衡自适应'} · 巡航 ${(d.uptimeHours||0).toFixed(2)}h`;
+  const s=d.summary,rs=d.radarStats||{};
+  const pnlSol=Number(s.netPnlSol)||0,sign=pnlSol>=0?'+':'';
+  const badge=$('ovPnlBadge');badge.textContent=`${sign}${(Number(s.netPnlPct)||0).toFixed(2)}%`;badge.classList.toggle('neg',pnlSol<0);
+  const netFeeSol=(Number(s.totalFeesEarnedSol)||0)-(Number(s.totalGasSimulatedSol)||0)-(Number(s.totalSwapSlippageSol)||0);
+  const feeSign=netFeeSol>=0?'+':'';
+  $('ovPnlSub').textContent=`${s.strategyVersion||'v2.5-sol'} · 纯 SOL 本位净损益 ${sign}${pnlSol.toFixed(4)} SOL（扣摩擦净费效 ${feeSign}${netFeeSol.toFixed(4)} SOL）· 领跑：${s.leaderStrategyLabel||'均衡自适应'} · 巡航 ${(d.uptimeHours||0).toFixed(2)}h`;
   $('ovSlotUsage').textContent=`并行驻场 ${s.activeBotCount} / ${s.maxConcurrentBots} 仓 (${rs.distinctActivePools||0} 独立池) · 备用金 ${s.cashSol.toFixed(2)} SOL`;
   $('ovRebalanceStats').textContent=`动态移仓 ${s.totalRebalances||0} 次 · 真实滑点+Gas摩擦 ${((s.totalGasSimulatedSol||0)+(s.totalSwapSlippageSol||0)).toFixed(4)} SOL`;
   const probedCount=rs.rpcProbedCount||(d.radarPools||[]).filter(p=>p.onChainSlot!=null).length,scannedTotal=rs.totalScanned||d.radarPools?.length||0;
   $('radarBlipCount').textContent=`${scannedTotal} POOLS`;$('fnScanned').textContent=String(scannedTotal);
   $('fnQualified').textContent=String(rs.qualifiedCount||0);$('fnProbed').textContent=String(probedCount);$('fnActive').textContent=`${s.activeBotCount} 仓`;
-  if(rs.lastScanAt)$('ovScanTimestamp').textContent=`● 100% MAINNET LIVE · 上次全网脉冲扫描 ${Math.max(0,Math.round((Date.now()-rs.lastScanAt)/1000))}s 前`;
+  if(rs.lastScanAt)$('ovScanTimestamp').textContent=`● 100% PURE SOL STANDARD · 上次全网脉冲扫描 ${Math.max(0,Math.round((Date.now()-rs.lastScanAt)/1000))}s 前`;
   reconcileStrategyArena(d.strategies||[],s.leaderStrategyId);reconcileFleetPods(d.activeBots||[]);renderOverviewRadarTable(d.radarPools||[]);
   const topId=d.decisionFeed?.[0]?.id;if(topId&&topId!==lastFeedTopId){lastFeedTopId=topId;renderOverviewFeed(d.decisionFeed||[]);}
 }
@@ -58,7 +60,7 @@ function reconcileStrategyArena(strategies,leaderId){
   const host=$('strategyArenaGrid');if(!strategies.length)return; for(const strat of strategies){
     let rec=state.stratRegistry.get(strat.id); if(!rec){
       const card=document.createElement('article');card.className=`strat-card accent-${esc(strat.accent||'cyan')}`;card.dataset.sid=strat.id;
-      card.innerHTML=`<div class="strat-head"><div class="strat-title-wrap"><strong><span class="strat-badge ${esc(strat.id)}">${esc(strat.shortLabel)}</span> <span class="js-st-name"></span></strong><small class="js-st-tag"></small><div class="combo-sleeves-bar js-st-sleeves" hidden></div></div><span class="crown-pill js-st-crown" hidden>👑 实时领跑</span></div><div class="strat-nav-row mono"><strong class="strat-nav-val js-st-nav">20.0000 SOL</strong><span class="pnl-pill js-st-pct">+0.00%</span></div><div class="strat-spark-box"><canvas></canvas></div><div class="strat-metrics"><div><span>捕获真实手续费</span><strong class="neon-gold js-st-fee">+0.0000</strong></div><div><span>换汇滑点+Gas</span><strong class="js-st-fric">0.0000</strong></div><div><span>驻场仓 / 移仓</span><strong class="js-st-slots">0/3 · 0次</strong></div><div><span>最大回撤 / 结转</span><strong class="js-st-dd">0.00%</strong></div></div>`;
+      card.innerHTML=`<div class="strat-head"><div class="strat-title-wrap"><strong><span class="strat-badge ${esc(strat.id)}">${esc(strat.shortLabel)}</span> <span class="js-st-name"></span></strong><small class="js-st-tag"></small><div class="combo-sleeves-bar js-st-sleeves" hidden></div></div><span class="crown-pill js-st-crown" hidden>👑 实时领跑</span></div><div class="strat-nav-row mono"><strong class="strat-nav-val js-st-nav">20.0000 SOL</strong><span class="pnl-pill js-st-pct">+0.00%</span></div><div class="strat-spark-box"><canvas></canvas></div><div class="strat-metrics"><div><span>捕获真实手续费</span><strong class="neon-gold js-st-fee">+0.0000</strong></div><div><span>换汇滑点+Gas</span><strong class="js-st-fric">0.0000</strong></div><div><span>驻场仓 / 移仓</span><strong class="js-st-slots">0/3 · 0次</strong></div><div><span>SOL回撤 / 已实现</span><strong class="js-st-dd">0.00%</strong></div></div>`;
       card.addEventListener('click',()=>setStrategyFilter(state.strategyFilter===strat.id?'all':strat.id));
       host.append(card);rec={el:card,canvas:card.querySelector('canvas'),strat};state.stratRegistry.set(strat.id,rec); }
     rec.strat=strat;const el=rec.el; el.classList.toggle('selected',state.strategyFilter===strat.id);
@@ -66,14 +68,15 @@ function reconcileStrategyArena(strategies,leaderId){
     el.querySelector('.js-st-crown').hidden=strat.id!==leaderId; const slBar=el.querySelector('.js-st-sleeves');
     if(strat.isPortfolioCombo&&strat.sleeveBreakdown){
       const sb=strat.sleeveBreakdown;slBar.hidden=false;
-      slBar.innerHTML=`<span class="sleeve-pill">蓝筹套利核 ${Number(sb.coreArb)||0}/2</span><span class="sleeve-pill">纯SOL脉冲翼 ${Number(sb.pulseSniper)||0}/2</span><span class="sleeve-pill">机动增强仓 ${Number(sb.alphaBoost)||0}/1</span><span class="sleeve-pill">全市场宽度: ${sb.breadthState==='RISK_ON'?'🟢 积极做市':'🛡️ 40%现金护盾'}</span>`;
-    }else slBar.hidden=true; const stUsd=Number.isFinite(strat.netPnlUsd),base=stUsd?strat.netPnlUsd:strat.netPnlSol,sign=base>=0?'+':'';
+      slBar.innerHTML=`<span class="sleeve-pill">对SOL蓝筹核 ${Number(sb.coreArb)||0}/2</span><span class="sleeve-pill">纯SOL脉冲翼 ${Number(sb.pulseSniper)||0}/2</span><span class="sleeve-pill">机动增强仓 ${Number(sb.alphaBoost)||0}/1</span><span class="sleeve-pill">全市场宽度: ${sb.breadthState==='RISK_ON'?'🟢 积极做市':'🛡️ 36% SOL护盾'}</span>`;
+    }else slBar.hidden=true;
+    const pnlSol=Number(strat.netPnlSol)||0,sign=pnlSol>=0?'+':'';
     const navEl=el.querySelector('.js-st-nav');
-    navEl.textContent=stUsd?`$${strat.totalNavUsd.toFixed(2)} (${strat.totalNavSol.toFixed(3)} SOL)`:`${strat.totalNavSol.toFixed(4)} SOL`;
+    navEl.textContent=`${strat.totalNavSol.toFixed(4)} SOL`;
     navEl.style.color=strat.accent==='violet'?'#e9d5ff':strat.accent==='rose'?'#ff85c0':(ACCENT_HEX[strat.accent]||'var(--gold)');
     const pctEl=el.querySelector('.js-st-pct');
-    pctEl.textContent=stUsd?`${sign}${strat.netPnlUsdPct.toFixed(2)}% (${sign}$${Math.abs(strat.netPnlUsd).toFixed(2)}) · 策略 ${strat.strategyEffectUsd>=0?'+':'-'}$${Math.abs(strat.strategyEffectUsd).toFixed(2)}`:`${sign}${strat.netPnlPct.toFixed(2)}% (${sign}${strat.netPnlSol.toFixed(3)})`;
-    pctEl.classList.toggle('neg',base<0); el.querySelector('.js-st-fee').textContent=`+${strat.totalFeesEarnedSol.toFixed(5)}`;
+    pctEl.textContent=`${sign}${(Number(strat.netPnlPct)||0).toFixed(2)}% (${sign}${pnlSol.toFixed(4)} SOL)`;
+    pctEl.classList.toggle('neg',pnlSol<0); el.querySelector('.js-st-fee').textContent=`+${strat.totalFeesEarnedSol.toFixed(5)} SOL`;
     el.querySelector('.js-st-fric').textContent=`${((strat.totalGasSimulatedSol||0)+(strat.totalSwapSlippageSol||0)).toFixed(4)} SOL`;
     el.querySelector('.js-st-slots').textContent=`${strat.activeBotCount}/${strat.maxConcurrentBots} · ${strat.totalRebalances}次`;
     el.querySelector('.js-st-dd').textContent=`${(strat.maxDrawdownPct||0).toFixed(2)}% / ${strat.realizedPnlSol>=0?'+':''}${strat.realizedPnlSol.toFixed(3)}`;
@@ -82,7 +85,7 @@ function reconcileStrategyArena(strategies,leaderId){
 function reconcileFleetPods(allBots){
   const grid=$('fleetMatrixGrid'),bots=state.strategyFilter==='all'?allBots:allBots.filter(b=>b.strategyId===state.strategyFilter); if(!bots.length){
     for(const rec of state.podRegistry.values())rec.el.remove(); state.podRegistry.clear();
-    if(!grid.querySelector('.loading-fleet-card'))grid.innerHTML='<div class="loading-fleet-card"><div class="quantum-spinner"></div><strong>三大策略正在并行直采 Solana 主网 LbPair + BinArray 评估建仓门禁…</strong><span>满足真实买盘深度与 6 层 CVaR 效用门禁的池子将自动部署影子做市战舰</span></div>';
+    if(!grid.querySelector('.loading-fleet-card'))grid.innerHTML='<div class="loading-fleet-card"><div class="quantum-spinner"></div><strong>五大纯 SOL 策略正在并行直采 Solana 主网 */SOL 池 LbPair + BinArray…</strong><span>满足真实 SOL 买盘深度与 6 层因果毒流门禁的池子将自动部署影子做市战舰</span></div>';
     return; }
   grid.querySelector('.loading-fleet-card')?.remove(); const activeKeys=new Set(bots.map(b=>b.botKey||b.pool));
   for(const [k,rec] of state.podRegistry.entries())if(!activeKeys.has(k)){rec.el.remove();state.podRegistry.delete(k);}
@@ -94,15 +97,15 @@ function reconcileFleetPods(allBots){
       pod.addEventListener('pointerleave',()=>{pod.style.transform='';}); pod.addEventListener('click',()=>openPoolDetail(bKey));
       pod.addEventListener('keydown',ev=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();openPoolDetail(bKey);}});
       grid.append(pod);rec={el:pod,canvas:pod.querySelector('canvas'),bot,barsLerp:[],particles:[]};state.podRegistry.set(bKey,rec); }
-    rec.bot=bot;const el=rec.el,pnlSign=bot.pnlSol>=0?'+':'',solPct=Math.max(0,Math.min(100,bot.solRatioPct??50)),symY=bot.symbolY||'SOL';
+    rec.bot=bot;const el=rec.el,pnlSign=bot.pnlSol>=0?'+':'',solPct=Math.max(0,Math.min(100,bot.solRatioPct??50));
     el.querySelector('.pod-avatar').textContent=String(bot.symbolX||'T').slice(0,2).toUpperCase();
-    el.querySelector('.js-pair').innerHTML=`<span class="strat-badge ${esc(bot.strategyId||'balanced')}">${esc(bot.strategyLabel||'均衡自适应')}${bot.sleeveLabel?'·'+esc(bot.sleeveLabel):''}</span> ${esc(bot.symbolX)}/${esc(symY)} <span class="step-chip">${Number(bot.binStep)||0}bps</span>`;
+    el.querySelector('.js-pair').innerHTML=`<span class="strat-badge ${esc(bot.strategyId||'balanced')}">${esc(bot.strategyLabel||'均衡自适应')}${bot.sleeveLabel?'·'+esc(bot.sleeveLabel):''}</span> ${esc(bot.symbolX)}/SOL <span class="step-chip">${Number(bot.binStep)||0}bps</span>`;
     el.querySelector('.js-sub').textContent=`${bot.regime} · Slot #${Number(bot.lastSlot||0).toLocaleString()}`;
     const stEl=el.querySelector('.js-status');stEl.className='pod-status js-status'+(bot.inRange?'':' out');
     stEl.textContent=bot.singleSidedSol?(bot.inRange?(bot.currentX>0?'● 阶梯接针中·等反抽兑SOL':'● 100%纯SOL守株待插针'):'⚡ 偏离买盘墙·跟单确认中'):(bot.inRange?'● 区间内高频收息':'⚡ 越界移仓确认中');
     el.querySelector('.js-score').textContent=`评分 ${(bot.poolScore||0).toFixed(1)} · 费效 ${(bot.poolFeeTvl24hPct||0).toFixed(2)}%/日`;
-    el.querySelector('.js-inv-l').textContent=bot.baseIsSol?`本位 SOL ${solPct.toFixed(0)}% (${bot.currentX.toFixed(3)})`:`买盘 SOL ${solPct.toFixed(0)}% (${bot.currentY.toFixed(3)})`;
-    el.querySelector('.js-inv-r').textContent=bot.baseIsSol?`${(100-solPct).toFixed(0)}% ${symY} (${fmtNum(bot.currentY,1)})`:`${(100-solPct).toFixed(0)}% ${bot.symbolX} (${fmtNum(bot.currentX,0)})`;
+    el.querySelector('.js-inv-l').textContent=`买盘 SOL ${solPct.toFixed(0)}% (${bot.currentY.toFixed(3)})`;
+    el.querySelector('.js-inv-r').textContent=`卖盘 ${bot.symbolX} ${(100-solPct).toFixed(0)}% (${fmtNum(bot.currentX,0)})`;
     el.querySelector('.js-inv-bar').style.width=`${solPct.toFixed(1)}%`; el.querySelector('.js-val').textContent=`${bot.currentValueSol.toFixed(4)} SOL`;
     const pnlEl=el.querySelector('.js-pnl');pnlEl.textContent=`${pnlSign}${bot.pnlSol.toFixed(4)} (${pnlSign}${bot.pnlPct.toFixed(2)}%)`;pnlEl.style.color=bot.pnlSol>=0?'var(--cyan)':'var(--coral)';
     el.querySelector('.js-fee').textContent=`+${(bot.unclaimedFeeSol||0).toFixed(6)} SOL`;
@@ -113,13 +116,13 @@ function renderOverviewRadarTable(pools){
   const tbody=$('overviewRadarRows');
   const filtered=pools.filter(p=>state.radarFilter==='active'?p.botActive:state.radarFilter==='qualified'?!p.botActive&&p.stage==='QUALIFIED':state.radarFilter==='gated'?['REJECTED','GATED_OUT','WATCHLIST'].includes(p.stage):true);
   tbody.replaceChildren();
-  if(!filtered.length){tbody.innerHTML='<tr><td colspan="7" style="text-align:center;color:#5a6e8f;padding:24px">当前筛选条件下暂无池记录</td></tr>';return;}
+  if(!filtered.length){tbody.innerHTML='<tr><td colspan="7" style="text-align:center;color:#5a6e8f;padding:24px">当前筛选条件下暂无 */SOL 池记录</td></tr>';return;}
   const tagMap={alpha_portfolio:'★组',conservative:'稳',balanced:'均',aggressive:'激',sol_sniper:'针'}; for(const p of filtered.slice(0,26)){
     const tr=document.createElement('tr'),sc=p.scoresByStrategy||{},f=k=>sc[k]?sc[k].toFixed(0):'—';
     const activeTags=(p.activeStrategies||[]).map(sid=>tagMap[sid]||'针').join('+');
     const statusColor=p.botActive?'var(--cyan)':p.stage==='QUALIFIED'?'#d8b4fe':'var(--text-dim)';
     const prefix=p.botActive?`★ [${activeTags}] 驻场中 · `:p.stage==='QUALIFIED'?'✓ 候选待命 · ':'✕ ';
-    tr.innerHTML=`<td><strong>${esc(p.symbolX)}/${esc(p.symbolY||'SOL')}</strong> <span style="color:var(--text-dim)">${Number(p.binStep)||0}bps</span></td><td><b style="color:#34d399">${f('alpha_portfolio')}</b>/<span style="color:var(--cyan)">${f('conservative')}</span>/<span style="color:#e9d5ff">${f('balanced')}</span>/<span style="color:var(--gold)">${f('aggressive')}</span>/<span style="color:#ff85c0">${f('sol_sniper')}</span></td><td>${p.feeTvl24hPct.toFixed(1)}% / <span style="color:#ff85c0">${(p.pulseDailyYieldPct??p.feeTvl24hPct).toFixed(1)}%</span></td><td>${fmtUsd(p.tvl)} / ${fmtUsd(p.vol24h)}</td><td>${p.exitDepthSol!=null?p.exitDepthSol.toFixed(2)+' SOL':'排队直采'}</td><td style="color:${statusColor};max-width:250px;overflow:hidden;text-overflow:ellipsis">${esc(prefix+(p.gateNote||p.rejectReason||'监控中'))}</td><td><button type="button" class="btn-row-inspect">透视</button></td>`;
+    tr.innerHTML=`<td><strong>${esc(p.symbolX)}/SOL</strong> <span style="color:var(--text-dim)">${Number(p.binStep)||0}bps</span></td><td><b style="color:#34d399">${f('alpha_portfolio')}</b>/<span style="color:var(--cyan)">${f('conservative')}</span>/<span style="color:#e9d5ff">${f('balanced')}</span>/<span style="color:var(--gold)">${f('aggressive')}</span>/<span style="color:#ff85c0">${f('sol_sniper')}</span></td><td>${p.feeTvl24hPct.toFixed(1)}% / <span style="color:#ff85c0">${(p.pulseDailyYieldPct??p.feeTvl24hPct).toFixed(1)}%</span></td><td>${fmtUsd(p.tvl)} / ${fmtUsd(p.vol24h)}</td><td>${p.exitDepthSol!=null?p.exitDepthSol.toFixed(2)+' SOL':'排队直采'}</td><td style="color:${statusColor};max-width:250px;overflow:hidden;text-overflow:ellipsis">${esc(prefix+(p.gateNote||p.rejectReason||'监控中'))}</td><td><button type="button" class="btn-row-inspect">透视</button></td>`;
     const firstBotKey=p.activeStrategies?.[0]?`${p.activeStrategies[0]}:${p.pool}`:p.pool; tr.onclick=()=>openPoolDetail(firstBotKey);tbody.append(tr); }
 }
 function renderOverviewFeed(feed){
@@ -146,9 +149,9 @@ function updateDetailDom(d){
   for(const b of d.activeBots||[]){
     const bKey=b.botKey||b.pool,pill=document.createElement('button');pill.type='button';
     pill.className='dt-pool-pill mono'+(bKey===state.detailPool?' active':'');
-    pill.textContent=`[${b.strategyLabel||'均衡'}] ${b.symbolX}/${b.symbolY||'SOL'} (${b.pnlSol>=0?'+':''}${b.pnlPct.toFixed(2)}%)`;
+    pill.textContent=`[${b.strategyLabel||'均衡'}] ${b.symbolX}/SOL (${b.pnlSol>=0?'+':''}${b.pnlPct.toFixed(2)}%)`;
     pill.onclick=()=>openPoolDetail(bKey);tabsHost.append(pill); }
-  const quoteLabel=m?.symbolY||bot?.symbolY||cand?.symbolY||'SOL';
+  const quoteLabel='SOL';
   $('dtPairName').textContent=`${bot?.strategyName?`[${bot.strategyName}] `:''}${m?.symbolX||bot?.symbolX||cand?.symbolX||shortAddr(rawPoolOf(state.detailPool))} / ${quoteLabel}`;
   $('dtPriceTag').textContent=m?`${fmtPrice(m.activePrice)} ${quoteLabel} (Bin #${m.activeId} · ${m.binStep}bps)`:'正在拉取主网深度…';
   $('dtSlotTag').textContent=m?`Slot #${Number(m.slot).toLocaleString()}`:'Slot —'; const ly=bot?.layers||cand?.layers||{};
@@ -157,18 +160,18 @@ function updateDetailDom(d){
   $('ly3').textContent=ly.l3Budget||`槽位预算 ${(d.summary.initialVaultSol/d.summary.maxConcurrentBots).toFixed(2)} SOL`;
   $('ly4').textContent=ly.l4Forecast||(cand?`24h 费效 ${cand.feeTvl24hPct.toFixed(2)}%`:'—');
   $('ly5').textContent=ly.l5Utility||(bot?`${bot.shape.toUpperCase()} [${bot.lowerBinId}~${bot.upperBinId}]`:'—');
-  $('ly6').textContent=ly.l6Ledger||'128-bit Q64 精确份额账本';
+  $('ly6').textContent=ly.l6Ledger||'纯 SOL 本位 128-bit Q64 精确份额账本';
   renderDetailAttribution(bot,cand);renderDetailXray(focus.poolReceipts||[],d.interceptedReceipts||[]); }
 function renderDetailAttribution(bot,cand){
   const host=$('dtPositionBody'); if(!bot){
     $('dtBotStatusBadge').textContent=cand?.gateNote||'雷达监控态（未分配做市槽位）';
     host.innerHTML=`<div class="attr-box" style="grid-column:1/-1"><span>未建仓原因 / 门禁评估</span><strong>${esc(cand?.gateNote||cand?.rejectReason||'等待空闲槽位或链上深度核验')}</strong></div>`;
     return; }
-  $('dtBotStatusBadge').textContent=bot.inRange?'● AI 自动驻场高频收息中':'⚡ 价格越界，监控移仓门禁中'; const sign=bot.pnlSol>=0?'+':'',symY=bot.symbolY||'SOL'; const items=[
+  $('dtBotStatusBadge').textContent=bot.inRange?'● AI 自动驻场高频收息中':'⚡ 价格越界，监控移仓门禁中'; const sign=bot.pnlSol>=0?'+':''; const items=[
   ['所属托管策略',bot.strategyName||bot.strategyLabel||'均衡六层自适应'],
   ['初始划拨(含租金)',`${bot.allocatedSol.toFixed(4)} SOL (含 ${Number(bot.lockedRentSol||0.0574).toFixed(4)} 租金)`],
-  ['当前实时估值',`${bot.currentValueSol.toFixed(4)} SOL`], ['浮动净损益',`${sign}${bot.pnlSol.toFixed(4)} SOL (${sign}${bot.pnlPct.toFixed(2)}%)`],
-  ['真实稀释手续费',`+${(bot.unclaimedFeeSol||0).toFixed(6)} SOL`], [`池内买盘 ${symY}`,`${bot.currentY.toFixed(4)} ${symY} (${(bot.solRatioPct||0).toFixed(0)}%)`],
+  ['当前实时估值',`${bot.currentValueSol.toFixed(4)} SOL`], ['纯SOL浮动损益',`${sign}${bot.pnlSol.toFixed(4)} SOL (${sign}${bot.pnlPct.toFixed(2)}%)`],
+  ['真实稀释手续费',`+${(bot.unclaimedFeeSol||0).toFixed(6)} SOL`], ['池内买盘 SOL',`${bot.currentY.toFixed(4)} SOL (${(bot.solRatioPct||0).toFixed(0)}%)`],
   ['池内卖盘代币',`${fmtNum(bot.currentX,1)} ${bot.symbolX}`], ['被动吃单 / 移仓',`${bot.passiveFillCount||0} 次 / ${bot.rebalanceCount||0} 次`]
 ]; host.replaceChildren();
   for(const [k,v] of items){const d=document.createElement('div');d.className='attr-box';d.innerHTML=`<span>${esc(k)}</span><strong>${esc(v)}</strong>`;host.append(d);}
@@ -347,8 +350,8 @@ function drawDetailQuantumSonar(now){
     const totalH=lp.bid+lp.ask+lp.bot;
     if(totalH>1){const refH=Math.min(mirrorMaxH,totalH*0.36),rg=ctx.createLinearGradient(0,baseLineY,0,baseLineY+refH);rg.addColorStop(0,b.yHuman>=b.xHuman*b.price?'rgba(0,255,209,0.28)':'rgba(168,85,247,0.28)');rg.addColorStop(1,'transparent');ctx.fillStyle=rg;ctx.fillRect(bx,baseLineY+1.5,bw,refH);}
     if(b.binId===m.activeId)activeX=x+colW*0.5; }); if(hoveredIdx>=0){
-    const hb=bins[hoveredIdx],hbb=botMap.get(hb.binId),symY=m.symbolY||'SOL';
-    $('dtBinHoverReadout').textContent=`Bin #${hb.binId}${hb.binId===m.activeId?' [ACTIVE]':''} · Q64价 ${fmtPrice(hb.price)} ${symY} · 链上买盘 ${hb.yHuman.toFixed(4)} ${symY} / 卖盘 ${fmtNum(hb.xHuman,1)} ${m.symbolX}${hbb?` · 战舰份额 ${(hbb.poolSharePct||0).toFixed(2)}%`:''}`;
+    const hb=bins[hoveredIdx],hbb=botMap.get(hb.binId);
+    $('dtBinHoverReadout').textContent=`Bin #${hb.binId}${hb.binId===m.activeId?' [ACTIVE]':''} · Q64价 ${fmtPrice(hb.price)} SOL · 链上买盘 ${hb.yHuman.toFixed(4)} SOL / 卖盘 ${fmtNum(hb.xHuman,1)} ${m.symbolX}${hbb?` · 战舰份额 ${(hbb.poolSharePct||0).toFixed(2)}%`:''}`;
   }
   ctx.strokeStyle='rgba(0,255,209,0.4)';ctx.beginPath();ctx.moveTo(padL,baseLineY);ctx.lineTo(w-padR,baseLineY);ctx.stroke();
   const lg=ctx.createLinearGradient(activeX-16,0,activeX+16,0);lg.addColorStop(0,'transparent');lg.addColorStop(0.5,'rgba(255,200,59,0.32)');lg.addColorStop(1,'transparent');
@@ -371,7 +374,7 @@ function masterLoop(now){
 $('dtCandleCanvas').addEventListener('pointermove',ev=>{state.candleHoverX=ev.clientX-ev.currentTarget.getBoundingClientRect().left;});
 $('dtCandleCanvas').addEventListener('pointerleave',()=>{state.candleHoverX=null;});
 $('dtBinSonarCanvas').addEventListener('pointermove',ev=>{state.sonarHoverX=ev.clientX-ev.currentTarget.getBoundingClientRect().left;});
-$('dtBinSonarCanvas').addEventListener('pointerleave',()=>{state.sonarHoverX=null;$('dtBinHoverReadout').textContent='移动鼠标掠过量子光谱柱，实时透视单 Bin 精确 Q64 定点价格、链上储备与真实稀释份额占比';});
+$('dtBinSonarCanvas').addEventListener('pointerleave',()=>{state.sonarHoverX=null;$('dtBinHoverReadout').textContent='移动鼠标掠过量子光谱柱，实时透视单 Bin 精确 Q64 定点价格、链上 SOL 买盘储备与真实稀释份额占比';});
 $('navOverviewBtn').addEventListener('click',backToOverview); $('btnBackOverview').addEventListener('click',backToOverview);
 $('navDetailBtn').addEventListener('click',()=>{const p=state.detailPool||state.data?.activeBots?.[0]?.botKey||state.data?.radarPools?.[0]?.pool;if(p)openPoolDetail(p);});
 $('strategyFilterTabs').addEventListener('click',ev=>{const b=ev.target.closest('button[data-sfilter]');if(b)setStrategyFilter(b.dataset.sfilter);});

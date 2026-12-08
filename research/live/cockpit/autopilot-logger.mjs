@@ -24,11 +24,11 @@ export function createAutopilotLogger({dataDir}){
   function logTrade(tradeRecord){enqueueAppend(tradesPath,tradesPrevPath,tradeRecord);}
   async function saveCheckpoint(stateSnapshot){
     await ensureDir(); const tmp=`${checkpointPath}.tmp-${process.pid}`;
-    await writeFile(tmp,JSON.stringify({schemaVersion:2,savedAt:new Date().toISOString(),savedEpochMs:Date.now(),errorBreakdown:Object.fromEntries(errorStats.entries()),...stateSnapshot},null,2),{mode:0o600});
+    await writeFile(tmp,JSON.stringify({schemaVersion:3,savedAt:new Date().toISOString(),savedEpochMs:Date.now(),errorBreakdown:Object.fromEntries(errorStats.entries()),...stateSnapshot},null,2),{mode:0o600});
     await rename(tmp,checkpointPath); }
   async function loadCheckpoint(){
     try{
-      const parsed=JSON.parse(await readFile(checkpointPath,'utf8')); if(parsed?.schemaVersion===2){
+      const parsed=JSON.parse(await readFile(checkpointPath,'utf8')); if(parsed?.schemaVersion===3&&parsed?.accountingStandard==='SOL'){
         for(const [k,v] of Object.entries(parsed.errorBreakdown??{}))errorStats.set(k,v); return parsed; }
     }catch{}
     return null; }
@@ -44,19 +44,38 @@ export function createAutopilotLogger({dataDir}){
   }
   async function buildDiagnosticDump(livePayload){
     await writeChain; const [eventsTail,tradesTail]=await Promise.all([tailJsonl(eventsPath,1000),tailJsonl(tradesPath,500)]);
-    const closed=livePayload.closedBotHistory??[],wins=closed.filter(c=>(c.realizedSol??0)>0).length; return {
-      dumpSchema:'autoresearch-autopilot-dump-v2',exportedAt:new Date().toISOString(),
-      startedAt:livePayload.startedAtIso??null,uptimeHours:livePayload.uptimeHours??0,fidelityAudit:livePayload.fidelityMetrics??{},
-      executiveSummary:{...livePayload.summary,closedRoundTrips:closed.length,winCount:wins,lossCount:closed.length-wins,winRatePct:closed.length>0?Number(((wins/closed.length)*100).toFixed(2)):null,distinctErrorTypes:errorStats.size,totalErrorOccurrences:[...errorStats.values()].reduce((s,e)=>s+e.count,0)},
-      threeStrategyComparison:(livePayload.strategies??[]).map(s=>({
-        id:s.id,name:s.name,initialVaultSol:s.initialVaultSol,totalNavSol:Number(s.totalNavSol.toFixed(6)),
-        netPnlSol:Number(s.netPnlSol.toFixed(6)),netPnlPct:Number(s.netPnlPct.toFixed(3)),
-        totalFeesEarnedSol:Number(s.totalFeesEarnedSol.toFixed(6)),totalSwapSlippageSol:Number((s.totalSwapSlippageSol||0).toFixed(6)),
-        totalGasSimulatedSol:Number(s.totalGasSimulatedSol.toFixed(6)),maxDrawdownPct:Number((s.maxDrawdownPct||0).toFixed(3)),
-        activeBotCount:s.activeBotCount,totalRebalances:s.totalRebalances,closedCount:s.closedCount,
-        winRatePct:s.winRatePct!=null?Number(s.winRatePct.toFixed(2)):null
-      })), errorBreakdown:Object.fromEntries(errorStats.entries()), activeBots:livePayload.activeBots,closedBotHistory:closed,radarPools:livePayload.radarPools,
-      portfolioCurve:livePayload.portfolioCurve,tradeLedger:tradesTail,eventJournal:eventsTail }; }
+    const closed=livePayload.closedBotHistory??[],wins=closed.filter(c=>(c.realizedSol??0)>0).length;
+    const frozenList=(livePayload.strategies??[]).filter(s=>s.controlGroupFrozen);
+    const frozenMeanPct=frozenList.length?frozenList.reduce((acc,s)=>acc+(s.netPnlPct||0),0)/frozenList.length:0;
+    return {
+      dumpSchema:'autoresearch-autopilot-dump-v2',accountingStandard:'SOL',strategyVersion:livePayload.strategyVersion??'v2.5-sol',
+      exportedAt:new Date().toISOString(),startedAt:livePayload.startedAtIso??null,uptimeHours:livePayload.uptimeHours??0,
+      fidelityAudit:livePayload.fidelityMetrics??{},
+      executiveSummary:{
+        ...livePayload.summary,closedRoundTrips:closed.length,winCount:wins,lossCount:closed.length-wins,
+        winRatePct:closed.length>0?Number(((wins/closed.length)*100).toFixed(2)):null,
+        distinctErrorTypes:errorStats.size,totalErrorOccurrences:[...errorStats.values()].reduce((s,e)=>s+e.count,0)
+      },
+      threeStrategyComparison:(livePayload.strategies??[]).map(s=>{
+        const frictionSol=(s.totalSwapSlippageSol||0)+(s.totalGasSimulatedSol||0);
+        return {
+          id:s.id,name:s.name,controlGroupFrozen:Boolean(s.controlGroupFrozen),initialVaultSol:s.initialVaultSol,
+          totalNavSol:Number(s.totalNavSol.toFixed(6)),netPnlSol:Number(s.netPnlSol.toFixed(6)),netPnlPct:Number(s.netPnlPct.toFixed(3)),
+          alphaVsFrozenMeanPct:Number(((s.netPnlPct||0)-frozenMeanPct).toFixed(3)),
+          totalFeesEarnedSol:Number(s.totalFeesEarnedSol.toFixed(6)),totalSwapSlippageSol:Number((s.totalSwapSlippageSol||0).toFixed(6)),
+          totalGasSimulatedSol:Number(s.totalGasSimulatedSol.toFixed(6)),netFeeAfterFrictionSol:Number((s.totalFeesEarnedSol-frictionSol).toFixed(6)),
+          feeCoverageRatio:frictionSol>1e-9?Number((s.totalFeesEarnedSol/frictionSol).toFixed(3)):null,
+          maxDrawdownPct:Number((s.maxDrawdownPct||0).toFixed(3)),
+          activeBotCount:s.activeBotCount,totalRebalances:s.totalRebalances,closedCount:s.closedCount,
+          winRatePct:s.winRatePct!=null?Number(s.winRatePct.toFixed(2)):null
+        };
+      }),
+      errorBreakdown:Object.fromEntries(errorStats.entries()),
+      activeBots:livePayload.activeBots,closedBotHistory:closed,radarPools:livePayload.radarPools,
+      portfolioCurve:livePayload.portfolioCurve,tradeLedger:tradesTail,eventJournal:eventsTail
+    };
+  }
   async function readRawEventsJsonl(){
     await writeChain; const tail=await tailJsonl(eventsPath,5000); return tail.records.map(r=>JSON.stringify(r)).join('\n')+(tail.records.length?'\n':''); }
-  return {logEvent,logTrade,recordError,saveCheckpoint,loadCheckpoint,buildDiagnosticDump,readRawEventsJsonl}; }
+  return {logEvent,logTrade,recordError,saveCheckpoint,loadCheckpoint,buildDiagnosticDump,readRawEventsJsonl};
+}

@@ -5,6 +5,7 @@ import anchor from '@coral-xyz/anchor';
 import {PublicKey} from '@solana/web3.js';
 import {IntegerKernel as K} from '../../integer.mjs';
 import {Engine} from '../../engine.mjs';
+import sdk from '../sdk-runtime.mjs';
 import {buildSpotSwapXray,buildLpOpenXray,buildLpCloseXray} from './tx-xray.mjs';
 export const Q64=K.Q,BPS_SCALE=10000n,POSITION_RENT_SOL=0.05740608,DEFAULT_COMPUTE_UNITS=220000,DEFAULT_PRIORITY_MICRO_LAMPORTS=25000;
 const Q_FLOAT=Number(K.Q),U64_MAX=(1n<<64n)-1n; const KNOWN_QUOTE_MINTS={
@@ -24,13 +25,20 @@ export function rawToHuman(rawVal,decimals){
   return (neg?-1:1)*(Number(abs/base)+Number(abs%base)/10**decimals); }
 const lbPairFeeCache=new Map();let cachedIdlCoder=null;
 async function getIdlCoder(idlPath){
-  if(!cachedIdlCoder)cachedIdlCoder=new anchor.BorshAccountsCoder(JSON.parse(await readFile(idlPath,'utf8'))); return cachedIdlCoder; }
+  if(!cachedIdlCoder){
+    let idlObj=null;
+    if(idlPath){try{idlObj=JSON.parse(await readFile(idlPath,'utf8'));}catch(e){if(e?.code!=='ENOENT')throw e;}}
+    cachedIdlCoder=new anchor.BorshAccountsCoder(idlObj||sdk.IDL);
+  }
+  return cachedIdlCoder; }
 export async function decodeLiveMarketState(stateObj,{rootDir,idlPath}={}){
   const mStream=stateObj?.streams?.market,ev=mStream?.evidence??mStream?.previousEvidence,id=ev?.identity,binsEv=ev?.bins;
   if(!ev||!id||!binsEv||!Array.isArray(binsEv.arrays))return null;
   const decimalsX=id.sides?.[0]?.decimals??6,decimalsY=id.sides?.[1]?.decimals??9,quoteSymbol=resolveQuoteSymbol(id.mintY,decimalsY);
+  const tokenProgramX=id.sides?.[0]?.tokenProgram,tokenProgramY=id.sides?.[1]?.tokenProgram;
+  const bitmapExtensionExists=binsEv.extension==='PRESENT',bitmapExtensionAddress=binsEv.bitmap??null;
   const binStep=Number(id.binStep),activeId=Number(id.activeId); let feeParams=lbPairFeeCache.get(id.rawHash)??null;
-  if(!feeParams&&rootDir&&idlPath&&ev.capture){
+  if(!feeParams&&rootDir&&ev.capture){
     try{
       const accJson=JSON.parse(await readFile(join(resolve(rootDir,ev.capture),'accounts.json'),'utf8')); const firstVal=accJson?.result?.value?.[0];
       if(firstVal?.data?.[0]){
@@ -68,7 +76,8 @@ export async function decodeLiveMarketState(stateObj,{rootDir,idlPath}={}){
   .filter((v,i,a)=>v?.signature&&a.findIndex(x=>x?.signature===v.signature)===i).slice(0,12).map(tx=>({signature:tx.signature,slot:tx.slot}));
   const nearbyBins=[];for(let off=-40;off<=40;off++)nearbyBins.push(binMap.get(activeId+off)); return {
     pool:stateObj.pool,sequence:stateObj.sequence??0,slot:ev.slot,rawHash:id.rawHash,receivedAt:mStream.receivedAt??Date.now(),
-    mintX:id.mintX,mintY:id.mintY,vaultX:id.vaultX,vaultY:id.vaultY,decimalsX,decimalsY,quoteSymbol,binStep,activeId,
+    mintX:id.mintX,mintY:id.mintY,vaultX:id.vaultX,vaultY:id.vaultY,tokenProgramX,tokenProgramY,bitmapExtensionExists,bitmapExtensionAddress,
+    decimalsX,decimalsY,quoteSymbol,binStep,activeId,
     activePrice:activeBin.price,activePriceQ64Raw:activeBin.priceQ64Raw,oracle:feeParams.oracle,feeParams,
     totalPoolX:rawToHuman(totalPoolXRaw,decimalsX),totalPoolY:rawToHuman(totalPoolYRaw,decimalsY),exitDepthQuote,nearbyBins,binMap,recentChainTxs }; }
 export function inferInterSlotActivity(prev,curr){
@@ -77,8 +86,8 @@ export function inferInterSlotActivity(prev,curr){
   for(const [binId,cb] of curr.binMap.entries()){
     const pb=prev.binMap.get(binId);if(!pb)continue; const supply=(BigInt(pb.liquiditySupplyRaw)+BigInt(cb.liquiditySupplyRaw))/2n;if(supply<=0n)continue;
     const dGx=BigInt(cb.feeXPerTokenRaw)-BigInt(pb.feeXPerTokenRaw),dGy=BigInt(cb.feeYPerTokenRaw)-BigInt(pb.feeYPerTokenRaw);
-    if(dGx>0n){accruedFeeXRaw+=((supply>>64n)*dGx)>>64n;touchedBins.push(binId);}
-    if(dGy>0n){accruedFeeYRaw+=((supply>>64n)*dGy)>>64n;touchedBins.push(binId);}
+    if(dGx>0n){accruedFeeXRaw+=(supply*dGx)>>128n;touchedBins.push(binId);}
+    if(dGy>0n){accruedFeeYRaw+=(supply*dGy)>>128n;touchedBins.push(binId);}
   }
   const feeXHuman=rawToHuman(accruedFeeXRaw,curr.decimalsX),feeYHuman=rawToHuman(accruedFeeYRaw,curr.decimalsY),deltaBins=curr.activeId-prev.activeId;
   const uniqTouched=[...new Set(touchedBins)].slice(0,6);
@@ -203,21 +212,23 @@ export function createCockpitSession({initialQuoteCapital=10,walletAddress=null}
     for(const pos of lpPositions){
       if(pos.status!=='OPEN')continue; let curX=0,curY=0; for(const b of pos.bins){
         const mb=market.binMap.get(b.binId),priceQ64=BigInt(b.priceQ64Raw||mb?.priceQ64Raw||K.Q);
-        const liqQ64=BigInt(b.virtualLiquidityQ64||'0'),share=BigInt(b.shareRaw||'0'),extSupply=mb?BigInt(mb.liquiditySupplyRaw||'0'):0n;
+        const liqQ64=BigInt(b.virtualLiquidityQ64||'0'),extSupply=mb?BigInt(mb.liquiditySupplyRaw||'0'):0n;
+        const extValQ64=mb?BigInt(mb.amountYRaw||'0')*K.Q+BigInt(mb.amountXRaw||'0')*priceQ64:0n;
+        let share=BigInt(b.shareRaw||'0');
+        if(share===0n&&liqQ64>0n&&extSupply>0n&&extValQ64>0n){share=(extSupply*liqQ64)/extValQ64;b.shareRaw=share.toString();}
         if(liqQ64>0n&&priceQ64>0n){
           if(b.binId<market.activeId){b.currentX=0;b.currentY=rawToHuman(liqQ64/K.Q,market.decimalsY);}
           else if(b.binId>market.activeId){b.currentY=0;b.currentX=rawToHuman(liqQ64/priceQ64,market.decimalsX);}
           else{
-            const extValQ64=mb?BigInt(mb.amountYRaw||'0')*K.Q+BigInt(mb.amountXRaw||'0')*priceQ64:0n;
             const yValQ64=extValQ64>0n?(liqQ64*(BigInt(mb.amountYRaw||'0')*K.Q))/extValQ64:liqQ64/2n;
             b.currentY=rawToHuman(yValQ64/K.Q,market.decimalsY);b.currentX=rawToHuman((liqQ64-yValQ64)/priceQ64,market.decimalsX); }
         }
         if(share>0n&&mb&&extSupply>0n){
           const totalSupply=extSupply+share;
           const dGx=BigInt(mb.feeXPerTokenRaw)-BigInt(b.checkpointFeeXRaw),dGy=BigInt(mb.feeYPerTokenRaw)-BigInt(b.checkpointFeeYRaw);
-          if(dGx>0n){const totFx=((extSupply>>64n)*dGx)>>64n;pos.unclaimedFeeX+=rawToHuman((totFx*share)/totalSupply,market.decimalsX);b.checkpointFeeXRaw=mb.feeXPerTokenRaw;}
-          else if(dGx<0n)b.checkpointFeeXRaw=mb.feeXPerTokenRaw;
-          if(dGy>0n){const totFy=((extSupply>>64n)*dGy)>>64n;pos.unclaimedFeeY+=rawToHuman((totFy*share)/totalSupply,market.decimalsY);b.checkpointFeeYRaw=mb.feeYPerTokenRaw;}
+          if(dGx>0n){const rawFx=(extSupply*dGx*share)/(totalSupply<<128n);pos.unclaimedFeeX+=rawToHuman(rawFx,market.decimalsX);b.checkpointFeeXRaw=mb.feeXPerTokenRaw;}
+          else if(dGx<0n)b.checkpointFeeXRaw=mb.feeYPerTokenRaw?mb.feeXPerTokenRaw:'0';
+          if(dGy>0n){const rawFy=(extSupply*dGy*share)/(totalSupply<<128n);pos.unclaimedFeeY+=rawToHuman(rawFy,market.decimalsY);b.checkpointFeeYRaw=mb.feeYPerTokenRaw;}
           else if(dGy<0n)b.checkpointFeeYRaw=mb.feeYPerTokenRaw; }
         const nowSide=b.binId<market.activeId?'BID':b.binId>market.activeId?'ASK':'ACTIVE'; if(b.lastActiveSide&&b.lastActiveSide!==nowSide){
           const binNotional=b.currentY+b.currentX*market.activePrice;

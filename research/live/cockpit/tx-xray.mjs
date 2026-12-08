@@ -2,15 +2,17 @@ import {createHash} from 'node:crypto';
 import anchor from '@coral-xyz/anchor';
 import bs58 from 'bs58';
 import {ComputeBudgetProgram,Keypair,PublicKey,SystemProgram,SYSVAR_RENT_PUBKEY,TransactionInstruction,TransactionMessage,VersionedTransaction} from '@solana/web3.js';
-import {TOKEN_PROGRAM_ID,getAssociatedTokenAddressSync} from '@solana/spl-token';
-import {binIdToBinArrayIndex,deriveBinArray,deriveEventAuthority,toWeightDistribution} from '../sdk-runtime.mjs';
+import {TOKEN_PROGRAM_ID,TOKEN_2022_PROGRAM_ID,getAssociatedTokenAddressSync} from '@solana/spl-token';
+import {binIdToBinArrayIndex,deriveBinArray,deriveBinArrayBitmapExtension,deriveEventAuthority,toWeightDistribution} from '../sdk-runtime.mjs';
 import {PROGRAM} from '../inspect-pool.mjs';
 const BN=anchor.BN,COMPUTE_PROGRAM_ID=ComputeBudgetProgram.programId.toBase58();
+const MEMO_PROGRAM_ID=new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
+const MAX_BINS_PER_WEIGHT_IX=24,INTERNAL_BITMAP_MIN=-512,INTERNAL_BITMAP_MAX=511;
 export const DLMM_PROGRAM_ID=PROGRAM.toBase58();
 const ixDisc=name=>createHash('sha256').update(`global:${name}`).digest().subarray(0,8); const DISC=Object.freeze({
-  swap:ixDisc('swap'),initialize_position:ixDisc('initialize_position'),
+  swap:ixDisc('swap'),swap2:ixDisc('swap2'),initialize_position:ixDisc('initialize_position'),
   add_liquidity_by_weight:ixDisc('add_liquidity_by_weight'),add_liquidity_one_side:ixDisc('add_liquidity_one_side'),
-  remove_liquidity_by_range:ixDisc('remove_liquidity_by_range'),claim_fee:ixDisc('claim_fee'),close_position:ixDisc('close_position') });
+  remove_liquidity_by_range:ixDisc('remove_liquidity_by_range'),claim_fee:ixDisc('claim_fee'),claim_fee2:ixDisc('claim_fee2'),close_position:ixDisc('close_position') });
 const sha256Hex=b=>createHash('sha256').update(b).digest('hex');
 const curvePubkey=s=>Keypair.fromSeed(createHash('sha256').update(s).digest().subarray(0,32)).publicKey;
 const DEFAULT_DRY_RUN_WALLET=curvePubkey('shadow-cockpit:dry-run-trader:v1');
@@ -28,6 +30,19 @@ const u16Buf=val=>{const b=Buffer.alloc(2);b.writeUInt16LE(Math.max(0,Math.min(6
 const u32Buf=val=>{const b=Buffer.alloc(4);b.writeUInt32LE(Math.max(0,Math.trunc(Number(val)||0)),0);return b;};
 const metaOf=keys=>keys.map(k=>({role:k.role,pubkey:k.pubkey.toBase58(),signer:k.isSigner,writable:k.isWritable}));
 const toIx=(keys,data)=>new TransactionInstruction({programId:PROGRAM,keys:keys.map(({pubkey,isSigner,isWritable})=>({pubkey,isSigner,isWritable})),data});
+function resolveTokenProg(progHint){
+  if(progHint instanceof PublicKey)return progHint.equals(TOKEN_2022_PROGRAM_ID)?TOKEN_2022_PROGRAM_ID:TOKEN_PROGRAM_ID;
+  return progHint===TOKEN_2022_PROGRAM_ID.toBase58()?TOKEN_2022_PROGRAM_ID:TOKEN_PROGRAM_ID;
+}
+export function needsBitmapExtension(arrayIndexes=[],market=null){
+  if(market?.bitmapExtensionExists===true)return true;
+  return arrayIndexes.some(idx=>idx<INTERNAL_BITMAP_MIN||idx>INTERNAL_BITMAP_MAX);
+}
+function bitmapExtensionMeta(poolKey,arrayIndexes,market){
+  if(!needsBitmapExtension(arrayIndexes,market))return {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'bin_array_bitmap_extension (None)'};
+  const extPk=market?.bitmapExtensionAddress?new PublicKey(market.bitmapExtensionAddress):deriveBinArrayBitmapExtension(poolKey,PROGRAM)[0];
+  return {pubkey:extPk,isSigner:false,isWritable:true,role:'bin_array_bitmap_extension'};
+}
 function deriveSpanBinArrays(poolKey,loBin,hiBin){
   const loIdx=binIdToBinArrayIndex(new BN(loBin)).toNumber(); const hiIdx=Math.max(loIdx+1,binIdToBinArrayIndex(new BN(hiBin)).toNumber()); const out=[];
   for(let idx=loIdx;idx<=hiIdx;idx++)out.push({index:idx,pubkey:deriveBinArray(poolKey,new BN(idx),PROGRAM)[0]}); return out; }
@@ -52,86 +67,142 @@ function poolCtx(market,walletAddress){
   const {pubkey:user,source:walletSource}=resolveTraderPubkey(walletAddress);
   const poolKey=new PublicKey(market.pool),mintX=new PublicKey(market.mintX),mintY=new PublicKey(market.mintY);
   const vaultX=new PublicKey(market.vaultX),vaultY=new PublicKey(market.vaultY),eventAuthority=deriveEventAuthority(PROGRAM)[0];
-  const userAtaX=getAssociatedTokenAddressSync(mintX,user,false,TOKEN_PROGRAM_ID),userAtaY=getAssociatedTokenAddressSync(mintY,user,false,TOKEN_PROGRAM_ID);
-  return {user,walletSource,poolKey,mintX,mintY,vaultX,vaultY,eventAuthority,userAtaX,userAtaY}; }
+  const tokenProgramX=resolveTokenProg(market.tokenProgramX),tokenProgramY=resolveTokenProg(market.tokenProgramY);
+  const usesToken2022=tokenProgramX.equals(TOKEN_2022_PROGRAM_ID)||tokenProgramY.equals(TOKEN_2022_PROGRAM_ID);
+  const userAtaX=getAssociatedTokenAddressSync(mintX,user,false,tokenProgramX),userAtaY=getAssociatedTokenAddressSync(mintY,user,false,tokenProgramY);
+  return {user,walletSource,poolKey,mintX,mintY,vaultX,vaultY,eventAuthority,tokenProgramX,tokenProgramY,usesToken2022,userAtaX,userAtaY}; }
 export function buildSpotSwapXray({market,walletAddress,side,amountInRaw,minAmountOutRaw,sweptBins=[],slippageBps=50}){
   const ctx=poolCtx(market,walletAddress),buy=side==='BUY',oracle=market.oracle?new PublicKey(market.oracle):deriveOraclePda(ctx.poolKey);
   const touched=new Set((sweptBins.length?sweptBins.map(b=>b.binId):[market.activeId]).map(id=>binIdToBinArrayIndex(new BN(id)).toNumber()));
   const binArrays=[...touched].slice(0,6).map(index=>({index,pubkey:deriveBinArray(ctx.poolKey,new BN(index),PROGRAM)[0]}));
-  const computeUnits=180000+binArrays.length*25000; const swapKeys=[ {pubkey:ctx.poolKey,isSigner:false,isWritable:true,role:'lb_pair'},
-  {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'bin_array_bitmap_extension (None)'},
-  {pubkey:ctx.vaultX,isSigner:false,isWritable:true,role:'reserve_x'}, {pubkey:ctx.vaultY,isSigner:false,isWritable:true,role:'reserve_y'},
-  {pubkey:buy?ctx.userAtaY:ctx.userAtaX,isSigner:false,isWritable:true,role:'user_token_in'},
-  {pubkey:buy?ctx.userAtaX:ctx.userAtaY,isSigner:false,isWritable:true,role:'user_token_out'},
-  {pubkey:ctx.mintX,isSigner:false,isWritable:false,role:'token_x_mint'}, {pubkey:ctx.mintY,isSigner:false,isWritable:false,role:'token_y_mint'},
-  {pubkey:oracle,isSigner:false,isWritable:true,role:'oracle'}, {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'host_fee_in (None)'},
-  {pubkey:ctx.user,isSigner:true,isWritable:true,role:'user (signer)'}, {pubkey:TOKEN_PROGRAM_ID,isSigner:false,isWritable:false,role:'token_x_program'},
-  {pubkey:TOKEN_PROGRAM_ID,isSigner:false,isWritable:false,role:'token_y_program'},
-  {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'}, {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'},
-  ...binArrays.map(a=>({pubkey:a.pubkey,isSigner:false,isWritable:true,role:`bin_array[${a.index}]`}))
-]; const swapIx=toIx(swapKeys,Buffer.concat([DISC.swap,u64Buf(amountInRaw),u64Buf(minAmountOutRaw)])); const env=compileUnsignedEnvelope({
+  const arrayIndexes=binArrays.map(a=>a.index),bitmapMeta=bitmapExtensionMeta(ctx.poolKey,arrayIndexes,market);
+  const computeUnits=180000+binArrays.length*25000,useV2=ctx.usesToken2022;
+  const swapKeys=[ {pubkey:ctx.poolKey,isSigner:false,isWritable:true,role:'lb_pair'},
+    bitmapMeta,
+    {pubkey:ctx.vaultX,isSigner:false,isWritable:true,role:'reserve_x'}, {pubkey:ctx.vaultY,isSigner:false,isWritable:true,role:'reserve_y'},
+    {pubkey:buy?ctx.userAtaY:ctx.userAtaX,isSigner:false,isWritable:true,role:'user_token_in'},
+    {pubkey:buy?ctx.userAtaX:ctx.userAtaY,isSigner:false,isWritable:true,role:'user_token_out'},
+    {pubkey:ctx.mintX,isSigner:false,isWritable:false,role:'token_x_mint'}, {pubkey:ctx.mintY,isSigner:false,isWritable:false,role:'token_y_mint'},
+    {pubkey:oracle,isSigner:false,isWritable:true,role:'oracle'}, {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'host_fee_in (None)'},
+    {pubkey:ctx.user,isSigner:true,isWritable:true,role:'user (signer)'}, {pubkey:ctx.tokenProgramX,isSigner:false,isWritable:false,role:'token_x_program'},
+    {pubkey:ctx.tokenProgramY,isSigner:false,isWritable:false,role:'token_y_program'},
+    ...(useV2?[{pubkey:MEMO_PROGRAM_ID,isSigner:false,isWritable:false,role:'memo_program'}]:[]),
+    {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'}, {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'},
+    ...binArrays.map(a=>({pubkey:a.pubkey,isSigner:false,isWritable:true,role:`bin_array[${a.index}]`}))
+  ];
+  const ixName=useV2?'swap2':'swap',disc=useV2?DISC.swap2:DISC.swap;
+  const swapData=useV2?Buffer.concat([disc,u64Buf(amountInRaw),u64Buf(minAmountOutRaw),u32Buf(0)]):Buffer.concat([disc,u64Buf(amountInRaw),u64Buf(minAmountOutRaw)]);
+  const swapIx=toIx(swapKeys,swapData); const env=compileUnsignedEnvelope({
     payer:ctx.user,blockhash:slotBlockhash(market.pool,market.slot),slot:market.slot,computeUnits,
-    instructions:[...cuBudgetEntries(computeUnits),{ix:swapIx,programLabel:'Meteora DLMM',name:'swap',discriminatorHex:DISC.swap.toString('hex'),decodedArgs:{direction:buy?'Quote(Y) -> Base(X) [BUY]':'Base(X) -> Quote(Y) [SELL]',amount_in:String(amountInRaw),min_amount_out:String(minAmountOutRaw),slippage_bps:slippageBps,bin_arrays_traversed:binArrays.map(a=>a.index)},accountsMeta:metaOf(swapKeys)}]
+    instructions:[...cuBudgetEntries(computeUnits),{ix:swapIx,programLabel:'Meteora DLMM',name:ixName,discriminatorHex:disc.toString('hex'),decodedArgs:{direction:buy?'Quote(Y) -> Base(X) [BUY]':'Base(X) -> Quote(Y) [SELL]',amount_in:String(amountInRaw),min_amount_out:String(minAmountOutRaw),slippage_bps:slippageBps,bin_arrays_traversed:arrayIndexes,bitmap_extension_active:bitmapMeta.isWritable,token_2022:useV2},accountsMeta:metaOf(swapKeys)}]
   });
   return {...env,kind:'SPOT_SWAP',traderPubkey:ctx.user.toBase58(),walletSource:ctx.walletSource,programId:DLMM_PROGRAM_ID,computeProgramId:COMPUTE_PROGRAM_ID};
 }
-function lpCommonKeys(ctx,positionKey,spanArrays){
-  const lower=spanArrays[0],upper=spanArrays[spanArrays.length-1],extra=spanArrays.slice(1,-1); return [
+function lpCommonKeys(ctx,positionKey,spanArrays,market){
+  const lower=spanArrays[0],upper=spanArrays[spanArrays.length-1],extra=spanArrays.slice(1,-1);
+  const bitmapMeta=bitmapExtensionMeta(ctx.poolKey,spanArrays.map(a=>a.index),market); return [
   {pubkey:positionKey,isSigner:false,isWritable:true,role:'position'}, {pubkey:ctx.poolKey,isSigner:false,isWritable:true,role:'lb_pair'},
-  {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'bin_array_bitmap_extension (None)'},
+  bitmapMeta,
   {pubkey:ctx.userAtaX,isSigner:false,isWritable:true,role:'user_token_x'}, {pubkey:ctx.userAtaY,isSigner:false,isWritable:true,role:'user_token_y'},
   {pubkey:ctx.vaultX,isSigner:false,isWritable:true,role:'reserve_x'}, {pubkey:ctx.vaultY,isSigner:false,isWritable:true,role:'reserve_y'},
   {pubkey:ctx.mintX,isSigner:false,isWritable:false,role:'token_x_mint'}, {pubkey:ctx.mintY,isSigner:false,isWritable:false,role:'token_y_mint'},
   {pubkey:lower.pubkey,isSigner:false,isWritable:true,role:`bin_array_lower[${lower.index}]`},
   {pubkey:upper.pubkey,isSigner:false,isWritable:true,role:`bin_array_upper[${upper.index}]`},
-  {pubkey:ctx.user,isSigner:true,isWritable:false,role:'sender (signer)'}, {pubkey:TOKEN_PROGRAM_ID,isSigner:false,isWritable:false,role:'token_x_program'},
-  {pubkey:TOKEN_PROGRAM_ID,isSigner:false,isWritable:false,role:'token_y_program'},
+  {pubkey:ctx.user,isSigner:true,isWritable:false,role:'sender (signer)'}, {pubkey:ctx.tokenProgramX,isSigner:false,isWritable:false,role:'token_x_program'},
+  {pubkey:ctx.tokenProgramY,isSigner:false,isWritable:false,role:'token_y_program'},
   {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'}, {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'},
   ...extra.map(a=>({pubkey:a.pubkey,isSigner:false,isWritable:true,role:`bin_array_mid[${a.index}]`}))
 ]; }
+function buildChunkAddInstruction({ctx,market,positionKey,chunkRows,chunkXRaw,chunkYRaw,maxBinSlippage,chunkIndex,totalChunks}){
+  const cLo=chunkRows[0].binId,cHi=chunkRows[chunkRows.length-1].binId,spanArrays=deriveSpanBinArrays(ctx.poolKey,cLo,cHi);
+  const distBps=chunkRows.map(r=>({
+    binId:r.binId,
+    xAmountBpsOfTotal:new BN(chunkXRaw>0n?Math.max(0,Math.min(10000,Math.round(Number(BigInt(r.amountXRaw||'0')*10000n/chunkXRaw)))):0),
+    yAmountBpsOfTotal:new BN(chunkYRaw>0n?Math.max(0,Math.min(10000,Math.round(Number(BigInt(r.amountYRaw||'0')*10000n/chunkYRaw)))):0)
+  }));
+  if(chunkXRaw>0n&&distBps.length&&distBps.every(d=>d.xAmountBpsOfTotal.isZero()))distBps[distBps.length-1].xAmountBpsOfTotal=new BN(10000);
+  if(chunkYRaw>0n&&distBps.length&&distBps.every(d=>d.yAmountBpsOfTotal.isZero()))distBps[0].yAmountBpsOfTotal=new BN(10000);
+  let sdkWeights=[];
+  try{if(distBps.length)sdkWeights=toWeightDistribution(new BN(chunkXRaw.toString()),new BN(chunkYRaw.toString()),distBps,market.binStep).map(w=>({binId:w.binId,weight:Math.max(1,Math.min(65535,Number(w.weight)||1))}));}catch{}
+  if(!sdkWeights.length)sdkWeights=chunkRows.map(r=>({binId:r.binId,weight:1000}));
+  const addKeys=lpCommonKeys(ctx,positionKey,spanArrays,market);
+  const addData=Buffer.concat([DISC.add_liquidity_by_weight,u64Buf(chunkXRaw),u64Buf(chunkYRaw),i32Buf(market.activeId),i32Buf(maxBinSlippage),u32Buf(sdkWeights.length),...sdkWeights.map(w=>Buffer.concat([i32Buf(w.binId),u16Buf(w.weight)]))]);
+  return {
+    ix:toIx(addKeys,addData),programLabel:'Meteora DLMM',name:'add_liquidity_by_weight',discriminatorHex:DISC.add_liquidity_by_weight.toString('hex'),
+    decodedArgs:{chunk_index:chunkIndex+1,chunk_total:totalChunks,lower_bin_id:cLo,upper_bin_id:cHi,bin_count:chunkRows.length,amount_x:chunkXRaw.toString(),amount_y:chunkYRaw.toString(),active_id:market.activeId,max_active_bin_slippage:maxBinSlippage,bin_arrays:spanArrays.map(a=>a.index),weights_preview:sdkWeights.slice(0,8),batched_tx_count:totalChunks},
+    accountsMeta:metaOf(addKeys)
+  };
+}
 export function buildLpOpenXray({market,walletAddress,positionId,lowerBinId,upperBinId,amountXRaw,amountYRaw,binRows=[],slippageBps=100}){
   const ctx=poolCtx(market,walletAddress),positionKey=curvePubkey(`shadow-cockpit:position:${positionId??Date.now()}`);
-  const clipped=binRows.slice(0,24),effLo=clipped.length?clipped[0].binId:lowerBinId,effHi=clipped.length?clipped[clipped.length-1].binId:upperBinId;
-  const width=Math.max(1,effHi-effLo+1),spanArrays=deriveSpanBinArrays(ctx.poolKey,effLo,effHi); const initKeys=[
+  const sortedRows=binRows.length?[...binRows].sort((a,b)=>a.binId-b.binId).slice(0,70):[{binId:lowerBinId,amountXRaw:String(amountXRaw||'0'),amountYRaw:String(amountYRaw||'0')}];
+  const effLo=binRows.length?sortedRows[0].binId:lowerBinId,effHi=binRows.length?sortedRows[sortedRows.length-1].binId:upperBinId;
+  const width=Math.max(1,Math.min(70,effHi-effLo+1)); const initKeys=[
   {pubkey:ctx.user,isSigner:true,isWritable:true,role:'payer'}, {pubkey:positionKey,isSigner:true,isWritable:true,role:'position (ephemeral keypair)'},
   {pubkey:ctx.poolKey,isSigner:false,isWritable:false,role:'lb_pair'}, {pubkey:ctx.user,isSigner:true,isWritable:false,role:'owner'},
   {pubkey:SystemProgram.programId,isSigner:false,isWritable:false,role:'system_program'},
   {pubkey:SYSVAR_RENT_PUBKEY,isSigner:false,isWritable:false,role:'rent'},
   {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'}, {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'}
 ]; const initIx=toIx(initKeys,Buffer.concat([DISC.initialize_position,i32Buf(effLo),i32Buf(width)]));
-  const totalX=BigInt(amountXRaw||'0'),totalY=BigInt(amountYRaw||'0'); const distBps=clipped.map(r=>({
-    binId:r.binId, xAmountBpsOfTotal:new BN(totalX>0n?Math.max(0,Math.min(10000,Math.round(Number(BigInt(r.amountXRaw||'0')*10000n/totalX)))):0),
-    yAmountBpsOfTotal:new BN(totalY>0n?Math.max(0,Math.min(10000,Math.round(Number(BigInt(r.amountYRaw||'0')*10000n/totalY)))):0)
-  })); if(totalX>0n&&distBps.length&&distBps.every(d=>d.xAmountBpsOfTotal.isZero()))distBps[distBps.length-1].xAmountBpsOfTotal=new BN(10000);
-  if(totalY>0n&&distBps.length&&distBps.every(d=>d.yAmountBpsOfTotal.isZero()))distBps[0].yAmountBpsOfTotal=new BN(10000); let sdkWeights=[];
-  try{if(distBps.length)sdkWeights=toWeightDistribution(new BN(totalX.toString()),new BN(totalY.toString()),distBps,market.binStep).map(w=>({binId:w.binId,weight:Math.max(1,Math.min(65535,Number(w.weight)||1))}));}catch{}
-  if(!sdkWeights.length)sdkWeights=(clipped.length?clipped:[{binId:effLo}]).map(r=>({binId:r.binId,weight:1000}));
-  const maxBinSlippage=Math.max(1,Math.ceil(slippageBps/Math.max(1,market.binStep))); const addKeys=lpCommonKeys(ctx,positionKey,spanArrays);
-  const addData=Buffer.concat([DISC.add_liquidity_by_weight,u64Buf(totalX),u64Buf(totalY),i32Buf(market.activeId),i32Buf(maxBinSlippage),u32Buf(sdkWeights.length),...sdkWeights.map(w=>Buffer.concat([i32Buf(w.binId),u16Buf(w.weight)]))]);
-  const addIx=toIx(addKeys,addData),computeUnits=380000; const env=compileUnsignedEnvelope({
+  const totalX=BigInt(amountXRaw||'0'),totalY=BigInt(amountYRaw||'0');
+  const sumRowX=sortedRows.reduce((s,r)=>s+BigInt(r.amountXRaw||'0'),0n),sumRowY=sortedRows.reduce((s,r)=>s+BigInt(r.amountYRaw||'0'),0n);
+  const chunks=[]; for(let i=0;i<sortedRows.length;i+=MAX_BINS_PER_WEIGHT_IX)chunks.push(sortedRows.slice(i,i+MAX_BINS_PER_WEIGHT_IX));
+  const maxBinSlippage=Math.max(1,Math.ceil(slippageBps/Math.max(1,market.binStep)));
+  let remX=totalX,remY=totalY; const addIxs=chunks.map((chunkRows,idx)=>{
+    const isLast=idx===chunks.length-1;
+    const rawSumX=chunkRows.reduce((s,r)=>s+BigInt(r.amountXRaw||'0'),0n),rawSumY=chunkRows.reduce((s,r)=>s+BigInt(r.amountYRaw||'0'),0n);
+    const chunkX=isLast?remX:(sumRowX>0n?(totalX*rawSumX)/sumRowX:0n),chunkY=isLast?remY:(sumRowY>0n?(totalY*rawSumY)/sumRowY:0n);
+    remX=remX>chunkX?remX-chunkX:0n; remY=remY>chunkY?remY-chunkY:0n;
+    return buildChunkAddInstruction({ctx,market,positionKey,chunkRows,chunkXRaw:chunkX,chunkYRaw:chunkY,maxBinSlippage,chunkIndex:idx,totalChunks:chunks.length});
+  });
+  const computeUnits=Math.min(1200000,260000+chunks.length*120000); const env=compileUnsignedEnvelope({
     payer:ctx.user,blockhash:slotBlockhash(market.pool,market.slot),slot:market.slot,extraSigners:1,positionRentSol:0.05740608,computeUnits, instructions:[
     ...cuBudgetEntries(computeUnits),
-    {ix:initIx,programLabel:'Meteora DLMM',name:'initialize_position',discriminatorHex:DISC.initialize_position.toString('hex'),decodedArgs:{lower_bin_id:effLo,width,total_requested_bins:binRows.length||width},accountsMeta:metaOf(initKeys)},
-    {ix:addIx,programLabel:'Meteora DLMM',name:'add_liquidity_by_weight',discriminatorHex:DISC.add_liquidity_by_weight.toString('hex'),decodedArgs:{amount_x:totalX.toString(),amount_y:totalY.toString(),active_id:market.activeId,max_active_bin_slippage:maxBinSlippage,bin_arrays:spanArrays.map(a=>a.index),weights_preview:sdkWeights.slice(0,8),batched_tx_count:Math.max(1,Math.ceil((binRows.length||1)/24))},accountsMeta:metaOf(addKeys)}
+    {ix:initIx,programLabel:'Meteora DLMM',name:'initialize_position',discriminatorHex:DISC.initialize_position.toString('hex'),decodedArgs:{lower_bin_id:effLo,width,total_requested_bins:sortedRows.length},accountsMeta:metaOf(initKeys)},
+    ...addIxs
   ] });
   return {...env,kind:'LP_OPEN',traderPubkey:ctx.user.toBase58(),positionPubkey:positionKey.toBase58(),walletSource:ctx.walletSource,programId:DLMM_PROGRAM_ID};
 }
 export function buildLpCloseXray({market,walletAddress,positionId,lowerBinId,upperBinId,bpsToRemove=10000}){
   const ctx=poolCtx(market,walletAddress),positionKey=curvePubkey(`shadow-cockpit:position:${positionId}`);
-  const spanArrays=deriveSpanBinArrays(ctx.poolKey,lowerBinId,upperBinId),commonKeys=lpCommonKeys(ctx,positionKey,spanArrays);
+  const spanArrays=deriveSpanBinArrays(ctx.poolKey,lowerBinId,upperBinId),commonKeys=lpCommonKeys(ctx,positionKey,spanArrays,market);
+  const lowerArr=commonKeys[9],upperArr=commonKeys[10],extraArrays=commonKeys.slice(16);
   const ixs=[...cuBudgetEntries(260000)]; if(bpsToRemove>0){
     const remIx=toIx(commonKeys,Buffer.concat([DISC.remove_liquidity_by_range,i32Buf(lowerBinId),i32Buf(upperBinId),u16Buf(bpsToRemove)]));
     ixs.push({ix:remIx,programLabel:'Meteora DLMM',name:'remove_liquidity_by_range',discriminatorHex:DISC.remove_liquidity_by_range.toString('hex'),decodedArgs:{from_bin_id:lowerBinId,to_bin_id:upperBinId,bps_to_remove:bpsToRemove,bin_arrays:spanArrays.map(a=>a.index)},accountsMeta:metaOf(commonKeys)});
   }
-  const claimKeys=[commonKeys[0],commonKeys[1],commonKeys[9],commonKeys[10],commonKeys[5],commonKeys[6],commonKeys[3],commonKeys[4],commonKeys[11],commonKeys[12],commonKeys[14],commonKeys[15],...commonKeys.slice(16)];
-  ixs.push({ix:toIx(claimKeys,DISC.claim_fee),programLabel:'Meteora DLMM',name:'claim_fee',discriminatorHex:DISC.claim_fee.toString('hex'),decodedArgs:{position:positionKey.toBase58()},accountsMeta:metaOf(claimKeys)});
+  if(ctx.usesToken2022){
+    const claim2Keys=[
+      {pubkey:ctx.poolKey,isSigner:false,isWritable:true,role:'lb_pair'},{pubkey:positionKey,isSigner:false,isWritable:true,role:'position'},
+      {pubkey:ctx.user,isSigner:true,isWritable:false,role:'sender (signer)'},{pubkey:ctx.vaultX,isSigner:false,isWritable:true,role:'reserve_x'},
+      {pubkey:ctx.vaultY,isSigner:false,isWritable:true,role:'reserve_y'},{pubkey:ctx.userAtaX,isSigner:false,isWritable:true,role:'user_token_x'},
+      {pubkey:ctx.userAtaY,isSigner:false,isWritable:true,role:'user_token_y'},{pubkey:ctx.mintX,isSigner:false,isWritable:false,role:'token_x_mint'},
+      {pubkey:ctx.mintY,isSigner:false,isWritable:false,role:'token_y_mint'},{pubkey:ctx.tokenProgramX,isSigner:false,isWritable:false,role:'token_program_x'},
+      {pubkey:ctx.tokenProgramY,isSigner:false,isWritable:false,role:'token_program_y'},{pubkey:MEMO_PROGRAM_ID,isSigner:false,isWritable:false,role:'memo_program'},
+      {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'},{pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'},
+      lowerArr,upperArr,...extraArrays
+    ];
+    ixs.push({ix:toIx(claim2Keys,Buffer.concat([DISC.claim_fee2,i32Buf(lowerBinId),i32Buf(upperBinId),u32Buf(0)])),programLabel:'Meteora DLMM',name:'claim_fee2',discriminatorHex:DISC.claim_fee2.toString('hex'),decodedArgs:{position:positionKey.toBase58(),min_bin_id:lowerBinId,max_bin_id:upperBinId,token_2022:true},accountsMeta:metaOf(claim2Keys)});
+  }else{
+    const claimKeys=[
+      {pubkey:ctx.poolKey,isSigner:false,isWritable:true,role:'lb_pair'},{pubkey:positionKey,isSigner:false,isWritable:true,role:'position'},
+      lowerArr,upperArr,{pubkey:ctx.user,isSigner:true,isWritable:false,role:'sender (signer)'},
+      {pubkey:ctx.vaultX,isSigner:false,isWritable:true,role:'reserve_x'},{pubkey:ctx.vaultY,isSigner:false,isWritable:true,role:'reserve_y'},
+      {pubkey:ctx.userAtaX,isSigner:false,isWritable:true,role:'user_token_x'},{pubkey:ctx.userAtaY,isSigner:false,isWritable:true,role:'user_token_y'},
+      {pubkey:ctx.mintX,isSigner:false,isWritable:false,role:'token_x_mint'},{pubkey:ctx.mintY,isSigner:false,isWritable:false,role:'token_y_mint'},
+      {pubkey:TOKEN_PROGRAM_ID,isSigner:false,isWritable:false,role:'token_program'},
+      {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'},{pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'},
+      ...extraArrays
+    ];
+    ixs.push({ix:toIx(claimKeys,DISC.claim_fee),programLabel:'Meteora DLMM',name:'claim_fee',discriminatorHex:DISC.claim_fee.toString('hex'),decodedArgs:{position:positionKey.toBase58()},accountsMeta:metaOf(claimKeys)});
+  }
   if(bpsToRemove>=10000){
-    const closeKeys=[ {pubkey:positionKey,isSigner:false,isWritable:true,role:'position'}, {pubkey:ctx.poolKey,isSigner:false,isWritable:true,role:'lb_pair'},
-    {pubkey:ctx.user,isSigner:true,isWritable:true,role:'sender'}, {pubkey:commonKeys[9].pubkey,isSigner:false,isWritable:true,role:commonKeys[9].role},
-    {pubkey:commonKeys[10].pubkey,isSigner:false,isWritable:true,role:commonKeys[10].role},
-    {pubkey:ctx.user,isSigner:false,isWritable:true,role:'rent_receiver'}, {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'},
-    {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'}, ...commonKeys.slice(16)
-  ];
+    const closeKeys=[
+      {pubkey:positionKey,isSigner:false,isWritable:true,role:'position'}, {pubkey:ctx.poolKey,isSigner:false,isWritable:true,role:'lb_pair'},
+      lowerArr,upperArr,{pubkey:ctx.user,isSigner:true,isWritable:false,role:'sender'},
+      {pubkey:ctx.user,isSigner:false,isWritable:true,role:'rent_receiver'}, {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'},
+      {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'}, ...extraArrays
+    ];
     ixs.push({ix:toIx(closeKeys,DISC.close_position),programLabel:'Meteora DLMM',name:'close_position',discriminatorHex:DISC.close_position.toString('hex'),decodedArgs:{position:positionKey.toBase58(),rent_refund_sol:0.05740608},accountsMeta:metaOf(closeKeys)});
   }
   const env=compileUnsignedEnvelope({payer:ctx.user,blockhash:slotBlockhash(market.pool,market.slot),slot:market.slot,positionRentSol:bpsToRemove>=10000?-0.05740608:0,computeUnits:260000,instructions:ixs});
