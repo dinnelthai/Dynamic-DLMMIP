@@ -1,5 +1,3 @@
-// Node's ESM resolver rejects an extensionless directory import in SDK 1.9.15.
-// Load the unmodified upstream CJS distribution until its ESM build is fixed.
 import {createRequire} from 'node:module';
 const sdk=createRequire(import.meta.url)('@meteora-ag/dlmm');
 export default sdk;

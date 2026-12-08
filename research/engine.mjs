@@ -1,4 +1,3 @@
-/* Offline normalized-event research engine. No RPC, wallet, or protocol-exact claim. */
 import {DEFAULTS,config,requestConfig,price,binId,cvar} from './engine/numeric.mjs';
 import {newState,balances,nav,hodl,reportAt} from './engine/accounting.mjs';
 import {reference,classify,marketAdmission,referenceUncertainty} from './engine/market.mjs';
@@ -10,7 +9,6 @@ import {compareWithHold,evaluate} from './engine/evaluation.mjs';
 import {candidatePlans,decide,selectByUtility} from './engine/decision.mjs';
 import {run,compare,createSession,analyzeRequest} from './engine/session.mjs';
 import {demo,opportunities,evaluateSamples,scenarioSuite,optimizeSamples} from './engine/experiments.mjs';
-// Stateless calculation modules share frozen defaults; each factory returns a new public facade.
 function createResearchEngine(){
   return {DEFAULTS,config,requestConfig,candidatePlans,selectByUtility,compareWithHold,price,binId,cvar,newState,balances,nav,hodl,reportAt,reference,classify,marketAdmission,referenceUncertainty,risk,exitExposure,bidCap,weights,planBins,applyAction,swap,event,submit,executePending,forecast,evaluate,decide,liquidation,run,compare,demo,opportunities,createSession,analyzeRequest,evaluateSamples,scenarioSuite,optimizeSamples};
 }

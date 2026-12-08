@@ -10,12 +10,10 @@ function normalizePosition(snapshot,request,events,config={}){
   if(!Array.isArray(events)||!events.length||events.some(e=>!Number.isFinite(e.t)||e.t<=snapshot.asOf))throw Error("all replay events must be strictly after snapshot boundary");
   if(events.some(e=>e.pool&&e.pool!==snapshot.pool))throw Error("snapshot/event pool mismatch");
   if(typeof snapshot.binStep!=="string"||!/^\d+$/.test(snapshot.binStep))throw Error("snapshot bin step must be decimal integer string");
-  const binStepBps=Number(snapshot.binStep);
-  if(!Number.isInteger(binStepBps)||binStepBps<1||binStepBps>65535)throw Error("invalid bin step");
+  const binStepBps=Number(snapshot.binStep); if(!Number.isInteger(binStepBps)||binStepBps<1||binStepBps>65535)throw Error("invalid bin step");
   const anchorPrice=Number(`1e${snapshot.decimalsX-snapshot.decimalsY}`);
   if(config.binStepBps!=null&&config.binStepBps!==binStepBps||config.anchorPrice!=null&&config.anchorPrice!==anchorPrice)throw Error("snapshot price grid conflicts with config");
-  const reconciliation=K.reconcile(snapshot);
-  if(reconciliation.status==="MISMATCH")throw Error("integer position snapshot mismatch");
+  const reconciliation=K.reconcile(snapshot); if(reconciliation.status==="MISMATCH")throw Error("integer position snapshot mismatch");
   function human(v,d){if(v>BigInt(Number.MAX_SAFE_INTEGER))throw Error("raw balance exceeds safe float bridge; integer-only report required");return Number(v)/10**d;}
   const normalized={...request,positionBins:reconciliation.rows.map(b=>({id:b.binId,x:human(b.principalX,snapshot.decimalsX),y:human(b.principalY,snapshot.decimalsY)})),pendingFeeX:human(reconciliation.totals.feeX,snapshot.decimalsX),pendingFeeY:human(reconciliation.totals.feeY,snapshot.decimalsY)};
   return {request:normalized,config:{...config,binStepBps,anchorPrice},evidence:JSON.parse(K.stringify(reconciliation)),fidelity:"INTEGER_SNAPSHOT_TO_FLOATING_NORMALIZED_REPLAY_UNVERIFIED"};

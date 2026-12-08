@@ -7,10 +7,7 @@
   <link rel="stylesheet" href="./assets/cockpit.css">
 </head>
 <body>
-  <!-- 60fps Full-Screen 3D Cyber-Grid, Aurora Nebula & Photon Field -->
   <canvas id="bgHoloCanvas" class="bg-holo-canvas" aria-hidden="true"></canvas>
-
-  <!-- Global Top Holographic Command Bar (100% Zero-Config Autonomous Hosting) -->
   <header class="topbar">
     <div class="brand-cluster">
       <div class="brand-core" aria-hidden="true">
@@ -23,8 +20,6 @@
         <small>Solana Meteora DLMM · 三策略全自动并行托管 · 100%主网真实深度与计费 · 仅拦截最终下单</small>
       </div>
     </div>
-
-    <!-- View Mode Switcher -->
     <nav class="view-nav" aria-label="视图层级">
       <button type="button" id="navOverviewBtn" class="active">
         <span class="nav-icon">◈</span> 多池舰队全景大屏
@@ -33,33 +28,23 @@
         <span class="nav-icon">◎</span> 单池量子光谱详情 <b id="navDetailPair" class="mono"></b>
       </button>
     </nav>
-
-    <!-- Zero-Config Autonomous Status + 1-Click Diagnostic Dump -->
     <div class="master-controls">
       <div class="autopilot-seal" title="旗舰核心卫星组合母基金 + 4套单策略基准对照 (0合约/≤1x纯现货全自动托管)">
         <span class="live-beacon"></span>
         <span>100% 全自动托管 · 旗舰组合 + 4基准 (100 SOL)</span>
       </div>
-
       <a href="./api/cockpit/dump" id="btnDumpJson" class="btn-dump" download>
         <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v8m-3-3 3 3 3-3M2.5 11.5v2h11v-2"/></svg>
         <span>Dump 全策略诊断日志</span>
       </a>
-
       <div class="intercept-shield" title="只读 RPC 物理移除 sendTransaction，所有 AI 交易均生成真实未签名报文并在签名门前硬拦截">
         <span class="shield-dot"></span>
         <span>签名门拦截 <b id="hdrInterceptCount" class="mono">0</b> 笔 · 0 下单</span>
       </div>
     </div>
   </header>
-
-  <!-- ===================================================================== -->
-  <!-- VIEW 1 (DEFAULT): 3-STRATEGY ARENA + MULTI-POOL LP FLEET OVERVIEW     -->
-  <!-- ===================================================================== -->
   <main id="overviewScreen" class="screen-overview view-enter">
-    <!-- Top Holographic Command Deck: Rotating Radar + Total Arena Core + Photon Funnel -->
     <section class="command-hero-deck">
-      <!-- Live 60fps 360° Rotating Pool Hunter Sonar Dish -->
       <div class="holo-radar-card">
         <canvas id="radarSweepCanvas" class="radar-sweep-canvas"></canvas>
         <div class="radar-overlay-meta">
@@ -67,8 +52,6 @@
           <strong id="radarBlipCount" class="mono">80 POOLS</strong>
         </div>
       </div>
-
-      <!-- Aggregate 3-Strategy Arena Energy Core KPIs -->
       <div class="vault-kpi-cluster">
         <div class="holo-kpi primary">
           <div class="holo-scanline"></div>
@@ -79,21 +62,17 @@
           </div>
           <small id="ovPnlSub" class="mono">总净损益 +0.0000 SOL · 领跑：★核心卫星组合</small>
         </div>
-
         <div class="holo-kpi">
           <span class="kpi-label">全舰队在途真实流动性 / 并发负载</span>
           <strong id="ovDeployed" class="mono neon-violet">0.0000 SOL</strong>
           <small id="ovSlotUsage" class="mono">并行驻场 0 / 17 仓 · 备用现金 100.00 SOL</small>
         </div>
-
         <div class="holo-kpi">
           <span class="kpi-label">累计捕获真实稀释手续费 (GROSS YIELD)</span>
           <strong id="ovFeesEarned" class="mono neon-gold">+0.000000 SOL</strong>
           <small id="ovRebalanceStats" class="mono">动态移仓 0 次 · 真实滑点+Gas摩擦 0.0000 SOL</small>
         </div>
       </div>
-
-      <!-- Animated Photon Conduit 4-Stage Funnel -->
       <div class="photon-funnel-card" aria-label="全网自动选池四级光子漏斗">
         <div class="funnel-nodes">
           <div class="f-node">
@@ -122,8 +101,6 @@
         </div>
       </div>
     </section>
-
-    <!-- 3-Strategy Autonomous Comparison Arena (Side-by-Side Live Race) -->
     <section class="arena-section">
       <div class="section-bar">
         <div class="section-title-group">
@@ -139,11 +116,8 @@
           <button type="button" data-sfilter="aggressive">激进高频</button>
         </div>
       </div>
-
       <div id="strategyArenaGrid" class="strategy-arena-grid"></div>
     </section>
-
-    <!-- Centerpiece: Active Multi-Pool LP Holographic Pods -->
     <section class="fleet-section">
       <div class="section-bar">
         <div class="section-title-group">
@@ -152,7 +126,6 @@
         </div>
         <span id="ovScanTimestamp" class="mono telemetry-live-tag">● SOLANA MAINNET 100% LIVE FIDELITY</span>
       </div>
-
       <div id="fleetMatrixGrid" class="fleet-matrix-grid">
         <div class="loading-fleet-card">
           <div class="quantum-spinner"></div>
@@ -161,10 +134,7 @@
         </div>
       </div>
     </section>
-
-    <!-- Lower Overview Split: Global Candidate Radar + 3-Strategy Race Curve & Live Ticker -->
     <section class="overview-lower-grid">
-      <!-- Left: Global Candidate Pool Radar Table -->
       <div class="holo-panel">
         <div class="panel-header">
           <div>
@@ -195,8 +165,6 @@
           </table>
         </div>
       </div>
-
-      <!-- Right: 3-Strategy Multi-Line NAV Race Chart + Global Autonomous Event Ticker -->
       <div class="overview-side-stack">
         <div class="holo-panel">
           <div class="panel-header">
@@ -216,7 +184,6 @@
             <canvas id="ovEquityCanvas"></canvas>
           </div>
         </div>
-
         <div class="holo-panel">
           <div class="panel-header">
             <div>
@@ -229,27 +196,18 @@
       </div>
     </section>
   </main>
-
-  <!-- ===================================================================== -->
-  <!-- VIEW 2 (DRILL-DOWN): SINGLE-POOL QUANTUM DEEP-DIVE INSPECTOR          -->
-  <!-- ===================================================================== -->
   <main id="detailScreen" class="screen-detail" hidden>
-    <!-- Sticky Drill-Down Subbar -->
     <section class="detail-subbar">
       <button type="button" id="btnBackOverview" class="btn-back">
         <span>⟵</span> 返回多池舰队全景大屏
       </button>
-
       <div class="detail-fleet-tabs" id="detailFleetTabs" aria-label="快速切换三策略活跃做市仓位"></div>
-
       <div class="detail-pool-meta mono">
         <strong id="dtPairName">—</strong>
         <span id="dtPriceTag" class="neon-cyan">—</span>
         <span id="dtSlotTag" class="neon-gold">Slot —</span>
       </div>
     </section>
-
-    <!-- 6-Layer Neural Circuit Algorithm Strip -->
     <section class="six-layer-circuit" id="sixLayerStrip" aria-label="六层核心算法神经脉冲链路">
       <div class="circuit-pulse-line" aria-hidden="true"></div>
       <div class="layer-node"><span>L1 链上观测与深度</span><strong id="ly1" class="mono">—</strong></div>
@@ -259,10 +217,7 @@
       <div class="layer-node"><span>L5 CVaR 效用胜出形态</span><strong id="ly5" class="mono">—</strong></div>
       <div class="layer-node"><span>L6 真实稀释份额账本</span><strong id="ly6" class="mono">—</strong></div>
     </section>
-
-    <!-- Detail Main Workspace -->
     <div class="detail-grid">
-      <!-- Left: High-Res Animated Candles + 60fps Mirror-Reflection ±40 Bin Quantum Sonar -->
       <div class="detail-charts-col">
         <section class="holo-panel">
           <div class="panel-header">
@@ -288,7 +243,6 @@
             <canvas id="dtCandleCanvas"></canvas>
           </div>
         </section>
-
         <section class="holo-panel">
           <div class="panel-header">
             <div>
@@ -310,8 +264,6 @@
           </div>
         </section>
       </div>
-
-      <!-- Right: Single-Pool Bot Attribution + Laser-Scanned Unsigned Tx X-Ray -->
       <aside class="detail-side-col">
         <section class="holo-panel">
           <div class="panel-header">
@@ -322,7 +274,6 @@
           </div>
           <div id="dtPositionBody" class="dt-pos-body mono"></div>
         </section>
-
         <section class="holo-panel xray-holo-panel">
           <div class="xray-laser-sweep" aria-hidden="true"></div>
           <div class="panel-header">
@@ -337,7 +288,6 @@
       </aside>
     </div>
   </main>
-
   <script type="module" src="./assets/cockpit.js"></script>
 </body>
 </html>

@@ -1,4 +1,3 @@
-// T12 formal terminal, single configured Pool. Localhost only, no signing.
 import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -30,16 +29,13 @@ assert(values.config,'CONFIG_REQUIRED');
 const cfg=JSON.parse(await readFile(values.config,'utf8')),pool=cfg.pool,port=Number(values.port),maxAgeMs=(cfg.maxAgeSeconds??180)*1000;
 assert(poolAddress(pool)&&Number.isInteger(port)&&port>=1024&&port<=65535&&Number.isSafeInteger(maxAgeMs)&&maxAgeMs>=15000&&maxAgeMs<=600000,'INVALID_CONFIG');
 const additionalPools=cfg.researchPools??[];assert(Array.isArray(additionalPools)&&additionalPools.length<=8&&additionalPools.every(p=>poolAddress(p)&&new PublicKey(p).toBase58()===p&&p!==pool)&&new Set(additionalPools).size===additionalPools.length,'INVALID_RESEARCH_POOLS');
-const configuredPools=new Set([pool,...additionalPools]);
-const origin='http://127.0.0.1:'+port;
-const {safeDataPath,boundedRead,jsonBody,run,send}=createTerminalRuntime({ROOT,DATA});
-const html=await readFile(join(ROOT,'research/live/terminal.html'));
+const configuredPools=new Set([pool,...additionalPools]); const origin='http://127.0.0.1:'+port;
+const {safeDataPath,boundedRead,jsonBody,run,send}=createTerminalRuntime({ROOT,DATA}); const html=await readFile(join(ROOT,'research/live/terminal.html'));
 const {assets,assetHash}=await loadTerminalAssets(ROOT);verifyTerminalMarkup(html.toString('utf8'),terminalScriptSource(assets));
 const {backendHash,paperModelHash,entries:sourceHashes}=await sourceInventory(ROOT);
 const startup={apiVersion:'flow-data-v12',startedAt:Date.now(),htmlHash:sha(html),assetHash,backendHash,serverHash:sha(await readFile(fileURLToPath(import.meta.url)))};
 let stopping=false;const isStopping=()=>stopping,locks=createTerminalLocks();
-const archives=researchCatalog(DATA,async(path,limit)=>boundedRead(await safeDataPath(path),limit));
-const previewCfg=cfg.dynamicCapture??{};
+const archives=researchCatalog(DATA,async(path,limit)=>boundedRead(await safeDataPath(path),limit)); const previewCfg=cfg.dynamicCapture??{};
 const scopeService=createScopeService({ROOT,DATA,pool,configuredPools,previewCfg,maxAgeMs,safeDataPath,boundedRead,isStopping,primaryOverview:()=>review.overview()});
 const {loadState,validateScope,marketSummary,scopedOverview}=scopeService;
 const review=createReviewService({cfg,pool,maxAgeMs,loadState,safeDataPath,boundedRead,run,validateScope,marketSummary});
@@ -53,14 +49,13 @@ const {readPositionIndex,readPositionDetail,positionAccounting}=createPositionSe
 const paperEntries=paperPoolConfig(pool,additionalPools,cfg.paperReviews??{});
 assert(!cfg.review||!paperEntries.some(e=>e.review===cfg.review),'PAPER_POOL_REVIEW_REUSED');
 const paperService=createPaperPoolManager({entries:paperEntries,makeService:entry=>{
- const scope=entry.pool,scopedLoad=()=>loadState(scope);
- const scopedReview=scope===pool?review:createReviewService({cfg:{review:entry.review},pool:scope,maxAgeMs,loadState:scopedLoad,safeDataPath,boundedRead,run,validateScope,marketSummary});
- return createTerminalPaperService({ROOT,DATA,pool:scope,maxAgeMs,backendHash:paperModelHash,io:{safeDataPath,boundedRead,run,decodeMarket:decodeMarketCapture},loadState:scopedLoad,preview:scopedReview.preview,loadReview:scopedReview.loadReview,refreshFeatures:marketObservations.refreshPaperFeatures,isStopping});
-}});
+    const scope=entry.pool,scopedLoad=()=>loadState(scope);
+    const scopedReview=scope===pool?review:createReviewService({cfg:{review:entry.review},pool:scope,maxAgeMs,loadState:scopedLoad,safeDataPath,boundedRead,run,validateScope,marketSummary});
+    return createTerminalPaperService({ROOT,DATA,pool:scope,maxAgeMs,backendHash:paperModelHash,io:{safeDataPath,boundedRead,run,decodeMarket:decodeMarketCapture},loadState:scopedLoad,preview:scopedReview.preview,loadReview:scopedReview.loadReview,refreshFeatures:marketObservations.refreshPaperFeatures,isStopping});
+  }});
 const server=createServer(createTerminalHandler({paperService,pool,port,origin,html,assets,startup,isStopping,validateScope,locks,jsonBody,send,archives,researchInputs,publicMonitor:monitor.publicMonitor,loadState,maxAgeMs,indexedPool,indexedHistory,scopedOverview,positionAccounting,readPositionDetail,readPositionIndex,buildResearchCandidate,loadResearchRun,replayResearchSnapshot,saveResearchSnapshot,holderObservation,externalObservation,observeWallet,inspectWalletEvidence,inspectReview,rememberReport,preview}));
 server.requestTimeout=45000;server.headersTimeout=10000;server.keepAliveTimeout=2000;server.maxConnections=16;
-await new Promise((ok,fail)=>{server.once('error',fail);server.listen(port,'127.0.0.1',ok)});
-await monitor.start();paperService.startScheduler();
+await new Promise((ok,fail)=>{server.once('error',fail);server.listen(port,'127.0.0.1',ok)}); await monitor.start();paperService.startScheduler();
 console.log('Read-only Flow Terminal: '+origin);
 async function stop(){if(stopping)return;stopping=true;server.close();await Promise.all([scopeService.stop(),monitor.stop(),paperService.stop()])}
 process.once('SIGINT',()=>{stop().catch(()=>{process.exitCode=1})});process.once('SIGTERM',()=>{stop().catch(()=>{process.exitCode=1})});

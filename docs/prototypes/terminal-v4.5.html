@@ -1,6 +1,5 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Flow · DLMM Terminal V4.5</title>
 <style>
-
 /* Flow 4.5 — macOS-inspired controls with the approved V4.3 violet palette.
    System fonts, cool violet surfaces, semantic accents, no external assets. */
 :root{
@@ -151,12 +150,9 @@ function validateArchive(r,target){
 $('file').addEventListener('change',async()=>{const generation=++importGeneration;clearReport();try{const f=$('file').files[0];if(!f)return;if(!target)throw Error('先设置目标池');if(f.size>8*1024*1024)throw Error('报告超过 8 MB');const r=JSON.parse(await f.text());if(generation!==importGeneration)return;if(r.pool!==target||r.decisionReady!==false||r.executionReady!==false||r.schemaVersion!==1)throw Error('报告池地址或只读契约不匹配');if(!['BLOCKED','RESEARCH_DIAGNOSTIC_UNVERIFIED'].includes(r.status))throw Error('未知报告状态');validateArchive(r,target);
  report=r;$('clearArchive').disabled=false;put('insight',reasonText(r.planPreview?.reason??r.gaps?.[0]??'等待策略评估'));put('inventory',fmt(r.model?.risk?.worstRatio==null?null:r.model.risk.worstRatio*100));put('marketTime',Number.isSafeInteger(r.asOf)?new Date(r.asOf*1000).toLocaleString():'—');put('price',fmt(r.referencePriceSolPerMeme));put('activeBin',r.market?String(r.market.activeId)+' / '+String(r.market.binStep)+' bps':'—');put('slot',r.market?.slot??'—');put('regime',r.model?.regime?.regime??'—');put('quality','归档未验收');put('importStatus','已导入历史报告 · asOf '+(Number.isSafeInteger(r.asOf)?new Date(r.asOf*1000).toISOString():'未知')+' · 不代表当前草稿');put('gaps',[...(Array.isArray(r.gaps)?r.gaps:[]),r.planPreview?.reason??'无方案',...(Array.isArray(r.planPreview?.missing)?r.planPreview.missing:[])].map(String).join('；'));rows();const chosen=r.planPreview?.selected,match=(r.planPreview?.families??[]).find(f=>f.family===chosen?.family&&f.best?.feasible);if(match){select(chosen);rows();}syncShape();put('shapeStatus',match?'正在查看模型选中的归档方案':'该报告没有选中的方案');put('decision',chosen?(chosen.family==='NO_LP'?'归档结论：No LP · 不部署':'归档模型选中：'+(names[chosen.family]??'未知')+' · 不可执行'):'归档未选中方案 · 查看阻塞原因');$('step3').classList.add('active')}catch(err){if(generation!==importGeneration)return;clearReport();put('importStatus','导入失败：'+err.message)}});
 rows();
-
-
 $('diagnostics').addEventListener('toggle',()=>{$('diagnosticToggle').setAttribute('aria-expanded',String($('diagnostics').open))});
 $('showBins').addEventListener('click',()=>{const d=$('binDetails');d.open=!d.open;$('showBins').setAttribute('aria-expanded',String(d.open))});
 $('binDetails').addEventListener('toggle',()=>{$('showBins').setAttribute('aria-expanded',String($('binDetails').open))});
-
 function syncShape(){
  for(const b of document.querySelectorAll('[data-shape]'))b.setAttribute('aria-pressed',String(b.dataset.shape===shapeView));
  const desc={dynamic:'对比所有候选方案，也允许 No LP。',spot:'均匀形状。仅查看对应归档候选，不重新计算。',curve:'集中形状。仅查看对应归档候选，不重新计算。',bid_ask:'区间边缘形状。仅查看对应归档候选，不重新计算。'};
@@ -169,7 +165,6 @@ for(const b of document.querySelectorAll('[data-shape]'))b.addEventListener('cli
  put('shapeStatus',row?.feasible?'正在查看归档方案':'该策略暂无可查看的归档方案');
 });
 syncShape();
-
 let page='terminal',positionGeneration=0,positions=new Map(),positionSelected=null,managementSelected=null,shadow=null,shadowGeneration=0;
 const screens=['terminal','positions','performance'];
 function navigate(p){if(!screens.includes(p))return;page=p;if(p==='performance')put('performanceScope',positionSelected?'Position '+positionSelected.slice(0,8)+'…'+positionSelected.slice(-5):target?'当前 Pool '+target.slice(0,8)+'…':'当前 Pool 未选择');for(const el of document.querySelectorAll('[data-screen]'))el.hidden=el.dataset.screen!==p;for(const b of document.querySelectorAll('[data-page]')){if(b.dataset.page===p)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')}$('diagnosticToggle').setAttribute('aria-controls',p==='positions'?'positionDiagnostics':p==='performance'?'shadowDiagnostics':'diagnostics');$('diagnosticToggle').setAttribute('aria-expanded',String(p==='positions'?$('positionDiagnostics').open:p==='performance'?(!$('shadowPerformance').hidden&&$('shadowDiagnostics').open):$('diagnostics').open));window.scrollTo(0,0)}

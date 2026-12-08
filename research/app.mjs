@@ -3,8 +3,7 @@ import {normalizePosition} from './position-input.mjs';
 function mountApp(doc, E){
   const $=id=>doc.getElementById(id);
   const el=(tag,txt,cls)=>{const n=doc.createElement(tag);if(txt!==undefined)n.textContent=String(txt);if(cls)n.className=cls;return n};
-  const clear=id=>{const n=$(id);n.replaceChildren();return n};
-  const fmt=(x,d=6)=>typeof x==="number"&&Number.isFinite(x)?x.toFixed(d):"—";
+  const clear=id=>{const n=$(id);n.replaceChildren();return n}; const fmt=(x,d=6)=>typeof x==="number"&&Number.isFinite(x)?x.toFixed(d):"—";
   const add=(n,tag,text,cls)=>{const v=el(tag,text,cls);n.append(v);return v};
   const table=(n,heads,rows)=>{const wrap=add(n,"div",undefined,"scroll"),tb=add(wrap,"table"),thead=add(tb,"thead"),tr=add(thead,"tr");heads.forEach(x=>add(tr,"th",x));const body=add(tb,"tbody");for(const row of rows){const r=add(body,"tr");row.forEach(x=>add(r,"td",x??"—"));}return tb};
   const metrics=(n,items)=>{const a=add(n,"div",undefined,"metrics");for(const [label,value] of items){const b=add(a,"div",undefined,"metric");add(b,"small",label);add(b,"strong",value)}};
@@ -12,7 +11,6 @@ function mountApp(doc, E){
   const chart=(n,curve)=>{if(!curve?.length)return;const ns="http://www.w3.org/2000/svg",svg=doc.createElementNS(ns,"svg");svg.setAttribute("viewBox","0 0 600 150");svg.setAttribute("role","img");svg.setAttribute("aria-label","模拟 NAV 曲线");const vals=curve.map(x=>x.nav),lo=Math.min(...vals),hi=Math.max(...vals);const p=doc.createElementNS(ns,"polyline");p.setAttribute("points",vals.map((v,i)=>`${15+570*i/Math.max(1,vals.length-1)},${135-120*(v-lo)/Math.max(1e-9,hi-lo)}`).join(" "));p.setAttribute("fill","none");p.setAttribute("stroke","#6fdfbe");p.setAttribute("stroke-width","2");svg.append(p);n.append(svg);add(n,"small","NAV 范围 "+fmt(lo)+" – "+fmt(hi)+" SOL")};
   let dataset=[],source="",session=null,cursor=0,last=null,sessionRequest=null,sessionConfig=null,sessionEvents=[];
   function tab(id){for(const key of ["opportunity","plan","position","lab","review"])$(key).hidden=key!==id;for(const b of doc.querySelectorAll("[data-tab]"))b.classList.toggle("active",b.dataset.tab===id)}
-  // The DOM id 'position' is reserved for the tab; existing position text has its own id.
   function rawRequest(){const entry=$("entry").value;return {entry,pool:$("pool").value.trim()||null,meme:entry==="sol"?0:Number($("meme").value),sol:Number($("sol").value),initialPrice:Number($("initialPrice").value),goal:$("goal").value,horizonSeconds:Number($("horizon").value),allowDispose:$("dispose").checked}}
   function positionInput(){if($("entry").value!=="position")return null;return JSON.parse($("positionBins").value)}
   function bridge(){const p=positionInput();return p&&!Array.isArray(p)?normalizePosition(p,rawRequest(),dataset,riskConfig()):null}
@@ -35,15 +33,12 @@ function mountApp(doc, E){
   const on=(id,f)=>$(id).addEventListener("click",guard(f));
   for(const b of doc.querySelectorAll("[data-tab]"))b.addEventListener("click",()=>tab(b.dataset.tab));
   $("entry").addEventListener("change",()=>{$("meme").disabled=$("entry").value==="sol";$("positionLabel").hidden=$("entry").value!=="position"});
-  $("positionLabel").hidden=true;
-  on("demo",()=>load(E.demo($("scenario").value),"SYNTHETIC DEMO"));
+  $("positionLabel").hidden=true; on("demo",()=>load(E.demo($("scenario").value),"SYNTHETIC DEMO"));
   $("file").addEventListener("change",guard(async e=>{const f=e.target.files[0];if(!f)return;const v=JSON.parse(await f.text());load(Array.isArray(v)?v:v.events,"IMPORTED / UNVERIFIED");}));
   on("analyze",plan);on("compare",compare);on("labRun",compare);on("screen",screen);
   on("suite",()=>{const r=request();r.pool="DEMO_POOL";const out=E.scenarioSuite(r,cfg()),n=clear("labResult");tab("lab");table(n,["情景","Adaptive vs Bid-Ask SOL","风险事件","Adaptive 决策"],out.rows.map(x=>[x.id,fmt(x.delta),x.adaptiveRiskBreaches,x.adaptiveActions.join(", ")]));json(n,out.summaries);add(n,"p","四个合成场景仅验证计算路径，不代表独立真实市场样本。","sectionnote")});
   on("startAdaptive",()=>start("adaptive"));on("startManual",()=>start("manual"));on("next",()=>advance(1));on("remaining",()=>advance(sessionEvents.length-cursor));on("submit",submit);
   on("save",()=>{if(!last)throw Error("没有账本");const blob=new Blob([JSON.stringify({source,request:sessionRequest,report:last},null,2)],{type:"application/json"}),url=URL.createObjectURL(blob),a=el("a");a.href=url;a.download="logearn-simulation.json";a.click();URL.revokeObjectURL(url)});
-  load(E.demo("range"),"SYNTHETIC DEMO");
-  return {plan,compare,start,advance,submit,screen,getSnapshot:()=>last};
-}
+  load(E.demo("range"),"SYNTHETIC DEMO"); return {plan,compare,start,advance,submit,screen,getSnapshot:()=>last}; }
 export {mountApp};
 if(typeof document!=='undefined')mountApp(document,Engine);
