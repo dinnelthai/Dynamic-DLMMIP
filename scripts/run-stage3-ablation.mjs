@@ -83,7 +83,7 @@ function generatePoolSeries({name, regime, binStep, depthPerBinSol, feeRateScale
     let delta = 0;
     if (regime === 'CHOPPY') {
       // Mean-reverting choppy range around -500
-      const pull = (activeId > -496 ? -0.18 : activeId < -504 ? 0.18 : 0);
+      const pull = (activeId > -496 ? 0.18 : activeId < -504 ? -0.18 : 0);
       if (u < 0.34 + pull) delta = -1;
       else if (u > 0.66 + pull) delta = 1;
     } else if (regime === 'UPTREND') {
@@ -103,14 +103,18 @@ function generatePoolSeries({name, regime, binStep, depthPerBinSol, feeRateScale
     }
     const prevId = activeId;
     activeId += delta;
-    // Simulate organic swap fee growth proportional to crossed bins + ambient volume
+    // Simulate organic swap fee growth proportional to crossed bins + ambient volume (exact Q128 per-unit-liquidity)
     const crossed = Math.abs(delta);
-    const feeBump = BigInt(Math.round((crossed * 1.4 + 0.35) * feeRateScale * 1e14));
-    if (feeBump > 0n) {
+    const feeRate = (binStep / 10000) * (1 - 500 / 10000);
+    const baseUnits = (crossed + 0.25) * feeRate * feeRateScale;
+    const feeBumpY = BigInt(Math.round(baseUnits * Number(K.Q)));
+    if (feeBumpY > 0n) {
       const lo = Math.min(prevId, activeId), hi = Math.max(prevId, activeId);
       for (let bid = lo; bid <= hi; bid++) {
-        if (delta >= 0) fgY.set(bid, (fgY.get(bid) ?? 0n) + feeBump);
-        if (delta <= 0) fgX.set(bid, (fgX.get(bid) ?? 0n) + feeBump);
+        const pqFloat = Number(K.qPrice(bid, BigInt(binStep))) / Number(K.Q);
+        const feeBumpX = BigInt(Math.round((baseUnits / Math.max(1e-12, pqFloat)) * Number(K.Q)));
+        if (delta >= 0) fgY.set(bid, (fgY.get(bid) ?? 0n) + feeBumpY);
+        if (delta <= 0) fgX.set(bid, (fgX.get(bid) ?? 0n) + feeBumpX);
       }
     }
     snaps.push(buildMarketSnapshot({

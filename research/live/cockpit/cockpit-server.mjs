@@ -108,12 +108,36 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
     return {pool,timeframe:tf,source:'MAINNET_RPC_SLOT_OBSERVED',unitAligned:true,candles:[...bucketMap.values()].sort((a,b)=>a.timestamp-b.timestamp)}; }
   function stitchLiveCandle(payload,market,stepSec){
     if(!payload.candles.length)return buildObservedSlotCandles(payload.pool,payload.timeframe,stepSec,market);
-    let candles=payload.candles.map(c=>({...c})),unitScale=1; if(market&&market.activePrice>0){
-      const lastClose=candles[candles.length-1].close,ratio=lastClose/market.activePrice;
-      if(ratio>5||ratio<0.2){unitScale=market.activePrice/lastClose;candles=candles.map(c=>({...c,open:c.open*unitScale,high:c.high*unitScale,low:c.low*unitScale,close:c.close*unitScale}));}
-      const nowBucket=Math.floor(Date.now()/1000/stepSec)*stepSec,tail=candles[candles.length-1];
-      if(nowBucket>tail.timestamp)candles.push({timestamp:nowBucket,open:tail.close,high:Math.max(tail.close,market.activePrice),low:Math.min(tail.close,market.activePrice),close:market.activePrice,volume:0});
-      else{tail.close=market.activePrice;tail.high=Math.max(tail.high,market.activePrice);tail.low=Math.min(tail.low,market.activePrice);}
+    let unitScale=payload.frozenUnitScale;
+    const rawLast=payload.candles[payload.candles.length-1];
+    if(unitScale==null&&market&&market.activePrice>0&&rawLast?.close>0){
+      const ticks=liveSlotTicks.get(payload.pool)??[];
+      let matchedTick=null,bestDt=Infinity;
+      for(const t of ticks){
+        const dt=Math.abs(t.sec-rawLast.timestamp);
+        if(dt<=stepSec&&dt<bestDt&&t.price>0){bestDt=dt;matchedTick=t;}
+      }
+      const refPrice=matchedTick?.price??market.activePrice;
+      const ratio=rawLast.close/refPrice;
+      unitScale=(ratio>5||ratio<0.2)?(refPrice/rawLast.close):1;
+      payload.frozenUnitScale=unitScale;
+    }
+    if(!(unitScale>0))unitScale=1;
+    let candles=payload.candles.map(c=>({...c,open:c.open*unitScale,high:c.high*unitScale,low:c.low*unitScale,close:c.close*unitScale}));
+    if(market&&market.activePrice>0){
+      const mergePrice=(sec,px)=>{
+        if(!(px>0))return;
+        const b=Math.floor(sec/stepSec)*stepSec,tail=candles[candles.length-1];
+        if(!tail||b>tail.timestamp){
+          const prevClose=tail?.close??px;
+          candles.push({timestamp:b,open:prevClose,high:Math.max(prevClose,px),low:Math.min(prevClose,px),close:px,volume:0});
+        }else if(b===tail.timestamp){
+          tail.close=px;tail.high=Math.max(tail.high,px);tail.low=Math.min(tail.low,px);
+        }
+      };
+      const tailTs=candles[candles.length-1]?.timestamp??0;
+      for(const t of liveSlotTicks.get(payload.pool)??[])if(t.sec>=tailTs)mergePrice(t.sec,t.price);
+      mergePrice(Math.floor((market.receivedAt||Date.now())/1000),market.activePrice);
     }
     return {...payload,unitAligned:true,unitScale,candles:candles.slice(-96)}; }
   function refreshCandleInBackground(pool,tf,stepSec){
@@ -247,7 +271,7 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       sendJson(res,404,{error:'ROUTE_NOT_FOUND',path}); }catch(err){
       logger.recordError(err.message||'HTTP_HANDLER_ERR'); sendJson(res,500,{error:err.message||'INTERNAL_SERVER_ERROR'}); }
   }
-  return {handler,startWatcher,stopWatcher}; }
+  return {handler,startWatcher,stopWatcher,stitchLiveCandle}; }
 const isMain=process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]; if(isMain){
   const {values}=parseArgs({options:{port:{type:'string',default:process.env.COCKPIT_PORT||'8791'},host:{type:'string',default:process.env.COCKPIT_HOST||'127.0.0.1'}}});
   const port=Number(values.port),host=values.host,app=createCockpitApp(); app.startWatcher();

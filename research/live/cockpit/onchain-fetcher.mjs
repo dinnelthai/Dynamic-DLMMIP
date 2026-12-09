@@ -6,7 +6,7 @@ import {createReadRpc} from '../rpc-read.mjs';
 import sdk,{binIdToBinArrayIndex,deriveBinArray,deriveBinArrayBitmapExtension,getBinArrayLowerUpperBinId} from '../sdk-runtime.mjs';
 import {PROGRAM} from '../inspect-pool.mjs';
 import {IntegerKernel as K} from '../../integer.mjs';
-import {q64ToHumanPrice,rawToHuman,resolveQuoteSymbol} from './simulator-core.mjs';
+import {computeEffectiveVolatilityAccumulator,q64ToHumanPrice,rawToHuman,resolveQuoteSymbol} from './simulator-core.mjs';
 const BN=anchor.BN,CLASSIC_TOKEN_STR=TOKEN_PROGRAM_ID.toBase58(),TOKEN_2022_STR=TOKEN_2022_PROGRAM_ID.toBase58();
 const MAX_MULTI_ACCOUNTS=100,INTERNAL_BITMAP_MIN=-512,INTERNAL_BITMAP_MAX=511;
 const toUintStr=v=>{if(v==null)return '0';const s=v.toString();return /^\d+$/.test(s)?s:'0';};
@@ -48,7 +48,7 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
     if(!rec||!Array.isArray(rec.data)||rec.data[1]!=='base64'||!rec.data[0])return null;
     return {data:Buffer.from(rec.data[0],'base64'),owner:new PublicKey(rec.owner),executable:Boolean(rec.executable),lamports:rec.lamports??0};
   }
-  function parseLbPair(pairRec){
+  function parseLbPair(pairRec,nowSec=Math.floor(Date.now()/1000)){
     if(!pairRec||!pairRec.owner.equals(PROGRAM))throw new Error('POOL_ACCOUNT_MISSING_OR_NOT_DLMM');
     const pair=coder.decode('LbPair',pairRec.data),p=pair.parameters??{},vp=pair.v_parameters??{};
     const activeId=Number(pair.active_id),binStep=Number(pair.bin_step);
@@ -56,9 +56,10 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
     const vaultX=new PublicKey(pair.reserve_x).toBase58(),vaultY=new PublicKey(pair.reserve_y).toBase58();
     const oracle=pair.oracle?new PublicKey(pair.oracle).toBase58():null;
     const baseFactor=Number(p.base_factor??10000),baseFeePowerFactor=Number(p.base_fee_power_factor??0);
-    const variableFeeControl=Number(p.variable_fee_control??0),volatilityAccumulator=Number(vp.volatility_accumulator??0),protocolShare=Number(p.protocol_share??500);
+    const variableFeeControl=Number(p.variable_fee_control??0),rawVolatilityAccumulator=Number(vp.volatility_accumulator??0),protocolShare=Number(p.protocol_share??500);
+    const volatilityAccumulator=computeEffectiveVolatilityAccumulator(p,vp,activeId,nowSec);
     const rate=K.feeRate({binStep:BigInt(binStep),baseFactor:BigInt(baseFactor),baseFeePowerFactor:BigInt(baseFeePowerFactor),variableFeeControl:BigInt(variableFeeControl),volatilityAccumulator:BigInt(volatilityAccumulator)});
-    return {activeId,binStep,mintX,mintY,vaultX,vaultY,oracle,feeParams:{baseFactor,baseFeePowerFactor,variableFeeControl,volatilityAccumulator,protocolShare,oracle,baseFeeBps:Number(rate.base)/1e5,variableFeeBps:Number(rate.variable)/1e5,totalFeeBps:Number(rate.total)/1e5,feeRateRaw:rate.total.toString()}};
+    return {activeId,binStep,mintX,mintY,vaultX,vaultY,oracle,feeParams:{baseFactor,baseFeePowerFactor,variableFeeControl,volatilityAccumulator,rawVolatilityAccumulator,protocolShare,oracle,baseFeeBps:Number(rate.base)/1e5,variableFeeBps:Number(rate.variable)/1e5,totalFeeBps:Number(rate.total)/1e5,feeRateRaw:rate.total.toString()}};
   }
   function deriveNearbyArrays(poolKey,centerIdx){
     const out=[]; for(let off=-2;off<=2;off++)out.push({index:centerIdx+off,address:deriveBinArray(poolKey,new BN(centerIdx+off),PROGRAM)[0].toBase58()});
@@ -204,7 +205,7 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
       for(const pool of toFetch){
         const plan=poolPlans.get(pool);
         let parsed;
-        try{parsed=parseLbPair(accountMap.get(pool));}catch(err){
+        try{parsed=parseLbPair(accountMap.get(pool),Math.floor(Date.now()/1000));}catch(err){
           onDiagnostic({type:'RPC_SNAPSHOT_ERR',pool,durationMs:Date.now()-t0,error:err.message||'POOL_DECODE_FAILED'});
           const stale=cache.get(pool)?.market??null;
           if(stale)batchResults.set(pool,stale);

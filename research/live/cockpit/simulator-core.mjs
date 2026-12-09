@@ -31,6 +31,19 @@ async function getIdlCoder(idlPath){
     cachedIdlCoder=new anchor.BorshAccountsCoder(idlObj||sdk.IDL);
   }
   return cachedIdlCoder; }
+export function computeEffectiveVolatilityAccumulator(parameters={},vParameters={},activeId=0,nowSec=Math.floor(Date.now()/1000)){
+  const rawVolAcc=Math.max(0,Number(vParameters.volatility_accumulator??0)||0);
+  const filterPeriod=Math.max(0,Number(parameters.filter_period??0)||0);
+  const decayPeriod=Math.max(0,Number(parameters.decay_period??0)||0);
+  const reductionFactor=Math.max(0,Number(parameters.reduction_factor??0)||0);
+  const maxVolAcc=Math.max(0,Number(parameters.max_volatility_accumulator??0)||0);
+  const lastUpdateTs=Number(vParameters.last_update_timestamp?.toString?.()??vParameters.last_update_timestamp??0)||0;
+  if(!(lastUpdateTs>0)||!(decayPeriod>0))return rawVolAcc;
+  const elapsed=Math.max(0,Math.floor(nowSec)-lastUpdateTs);
+  if(elapsed<filterPeriod)return rawVolAcc;
+  const volRef=elapsed<decayPeriod?Math.floor((rawVolAcc*reductionFactor)/10000):0;
+  return maxVolAcc>0?Math.min(volRef,maxVolAcc):volRef;
+}
 export async function decodeLiveMarketState(stateObj,{rootDir,idlPath}={}){
   const mStream=stateObj?.streams?.market,ev=mStream?.evidence??mStream?.previousEvidence,id=ev?.identity,binsEv=ev?.bins;
   if(!ev||!id||!binsEv||!Array.isArray(binsEv.arrays))return null;
@@ -44,10 +57,12 @@ export async function decodeLiveMarketState(stateObj,{rootDir,idlPath}={}){
       if(firstVal?.data?.[0]){
         const pair=(await getIdlCoder(idlPath)).decode('LbPair',Buffer.from(firstVal.data[0],'base64')); const p=pair.parameters??{},vp=pair.v_parameters??{};
         const baseFactor=Number(p.base_factor??10000),baseFeePowerFactor=Number(p.base_fee_power_factor??0);
-        const variableFeeControl=Number(p.variable_fee_control??0),volatilityAccumulator=Number(vp.volatility_accumulator??0),protocolShare=Number(p.protocol_share??500);
+        const variableFeeControl=Number(p.variable_fee_control??0),rawVolatilityAccumulator=Number(vp.volatility_accumulator??0),protocolShare=Number(p.protocol_share??500);
+        const captureSec=Math.floor((mStream.receivedAt??Date.now())/1000);
+        const volatilityAccumulator=computeEffectiveVolatilityAccumulator(p,vp,activeId,captureSec);
         const oracle=pair.oracle?new PublicKey(pair.oracle).toBase58():null;
         const rate=K.feeRate({binStep:BigInt(binStep),baseFactor:BigInt(baseFactor),baseFeePowerFactor:BigInt(baseFeePowerFactor),variableFeeControl:BigInt(variableFeeControl),volatilityAccumulator:BigInt(volatilityAccumulator)});
-        feeParams={baseFactor,baseFeePowerFactor,variableFeeControl,volatilityAccumulator,protocolShare,oracle,baseFeeBps:Number(rate.base)/1e5,variableFeeBps:Number(rate.variable)/1e5,totalFeeBps:Number(rate.total)/1e5,feeRateRaw:rate.total.toString()};
+        feeParams={baseFactor,baseFeePowerFactor,variableFeeControl,volatilityAccumulator,rawVolatilityAccumulator,protocolShare,oracle,baseFeeBps:Number(rate.base)/1e5,variableFeeBps:Number(rate.variable)/1e5,totalFeeBps:Number(rate.total)/1e5,feeRateRaw:rate.total.toString()};
         lbPairFeeCache.set(id.rawHash,feeParams); if(lbPairFeeCache.size>64)lbPairFeeCache.delete(lbPairFeeCache.keys().next().value); }
     }catch{}
   }
@@ -130,13 +145,15 @@ export function quoteLpDeposit(market,{lowerBinId,upperBinId,shape='curve',solAm
   const binCapSol=id=>{
     if(capRatio==null)return Infinity;
     const pb=market.binMap.get(id);
-    if(!pb||BigInt(pb.liquiditySupplyRaw||'0')<=0n)return Infinity;
+    if(!pb||BigInt(pb.liquiditySupplyRaw||'0')<=0n||!(pb.valueInQuote>0))return 0;
     return Math.max(0,(pb.valueInQuote||0)*capRatio);
   };
   let autoSwapQuote=null; if(autoBalance&&market.activePrice>0){
     const totalNotionalSol=budgetY+budgetX*market.activePrice; if(totalNotionalSol<=0)return {feasible:false,reason:'可用净本金不足以配平建仓',bins:[]};
     const targetAskRatio=askIds.length===0?0:bidIds.length===0?1:askIds.length/(bidIds.length+askIds.length);
     const askCapTotal=capRatio!=null?askIds.reduce((s,id)=>s+binCapSol(id),0):Infinity;
+    const bidCapTotal=capRatio!=null?bidIds.reduce((s,id)=>s+binCapSol(id),0):Infinity;
+    if(capRatio!=null&&askCapTotal<=1e-9&&bidCapTotal<=1e-9)return {feasible:false,reason:'目标区间缺乏外部流动性支撑',bins:[]};
     const desiredAskSol=Math.min(totalNotionalSol*targetAskRatio,askCapTotal);
     const deltaTokenValSol=desiredAskSol-budgetX*market.activePrice; if(deltaTokenValSol>0.015&&budgetY>0.01&&askIds.length>0){
       const sq=quoteSpotSwap(market,{side:'BUY',amountIn:Math.min(budgetY*0.96,deltaTokenValSol),slippageBps});
@@ -168,7 +185,7 @@ export function quoteLpDeposit(market,{lowerBinId,upperBinId,shape='curve',solAm
     }
     const headroomOf=id=>{
       const cap=capByBin.get(id),item=allocMap.get(id),px=pxByBin.get(id);
-      if(!Number.isFinite(cap))return 0;
+      if(!Number.isFinite(cap)||cap<=0)return 0;
       return Math.max(0,cap-(item.yHuman+item.xHuman*px));
     };
     if(excessY>1e-9&&bidOrdered.length){
@@ -206,7 +223,7 @@ export function quoteLpDeposit(market,{lowerBinId,upperBinId,shape='curve',solAm
     const depositValQ64=dyRaw*K.Q+dxRaw*priceQ64,extValQ64=extY*K.Q+extX*priceQ64; let shareRaw=0n,poolSharePct=100;
     if(extSupply>0n&&extValQ64>0n){shareRaw=(extSupply*depositValQ64)/extValQ64;poolSharePct=(Number(shareRaw)/Number(extSupply+shareRaw))*100;}
     const xH=rawToHuman(dxRaw,market.decimalsX),yH=rawToHuman(dyRaw,market.decimalsY);
-    rows.push({binId:id,price:poolBin.price,priceQ64Raw:poolBin.priceQ64Raw,amountXRaw:dxRaw.toString(),amountYRaw:dyRaw.toString(),xHuman:xH,yHuman:yH,valueInQuote:yH+xH*poolBin.price,shareRaw:shareRaw.toString(),virtualLiquidityQ64:depositValQ64.toString(),checkpointFeeXRaw:poolBin.feeXPerTokenRaw,checkpointFeeYRaw:poolBin.feeYPerTokenRaw,lastActiveSide:id<market.activeId?'BID':id>market.activeId?'ASK':'ACTIVE',poolSharePct:Math.min(100,poolSharePct)});
+    rows.push({binId:id,price:poolBin.price,priceQ64Raw:poolBin.priceQ64Raw,amountXRaw:dxRaw.toString(),amountYRaw:dyRaw.toString(),xHuman:xH,yHuman:yH,valueInQuote:yH+xH*poolBin.price,shareRaw:shareRaw.toString(),lastExtSupplyRaw:extSupply.toString(),virtualLiquidityQ64:depositValQ64.toString(),checkpointFeeXRaw:poolBin.feeXPerTokenRaw,checkpointFeeYRaw:poolBin.feeYPerTokenRaw,lastActiveSide:id<market.activeId?'BID':id>market.activeId?'ASK':'ACTIVE',poolSharePct:Math.min(100,poolSharePct)});
   }
   if(!rows.length)return {feasible:false,reason:'所选方向与区间无法分配有效流动性',bins:[]};
   const deployedX=rawToHuman(totalXRaw,market.decimalsX),deployedY=rawToHuman(totalYRaw,market.decimalsY),deployedValueQuote=deployedY+deployedX*market.activePrice;
@@ -279,13 +296,21 @@ export function createCockpitSession({initialQuoteCapital=10,walletAddress=null}
             const yValQ64=extValQ64>0n?(liqQ64*(BigInt(mb.amountYRaw||'0')*K.Q))/extValQ64:liqQ64/2n;
             b.currentY=rawToHuman(yValQ64/K.Q,market.decimalsY);b.currentX=rawToHuman((liqQ64-yValQ64)/priceQ64,market.decimalsX); }
         }
-        if(share>0n&&mb&&extSupply>0n){
-          const totalSupply=extSupply+share;
+        if(mb&&extSupply===0n){
+          b.checkpointFeeXRaw=mb.feeXPerTokenRaw;
+          b.checkpointFeeYRaw=mb.feeYPerTokenRaw;
+          b.lastExtSupplyRaw='0';
+        }else if(share>0n&&mb&&extSupply>0n){
+          const prevExtSupply=BigInt(b.lastExtSupplyRaw||'0');
+          const effExtSupply=prevExtSupply>0n&&prevExtSupply<extSupply?prevExtSupply:extSupply;
+          const totalSupply=effExtSupply+share;
           const dGx=BigInt(mb.feeXPerTokenRaw)-BigInt(b.checkpointFeeXRaw),dGy=BigInt(mb.feeYPerTokenRaw)-BigInt(b.checkpointFeeYRaw);
-          if(dGx>0n){const rawFx=(extSupply*dGx*share)/(totalSupply<<128n);pos.unclaimedFeeX+=rawToHuman(rawFx,market.decimalsX);b.checkpointFeeXRaw=mb.feeXPerTokenRaw;}
+          if(dGx>0n){const rawFx=(effExtSupply*dGx*share)/(totalSupply<<128n);pos.unclaimedFeeX+=rawToHuman(rawFx,market.decimalsX);b.checkpointFeeXRaw=mb.feeXPerTokenRaw;}
           else if(dGx<0n)b.checkpointFeeXRaw=mb.feeYPerTokenRaw?mb.feeXPerTokenRaw:'0';
-          if(dGy>0n){const rawFy=(extSupply*dGy*share)/(totalSupply<<128n);pos.unclaimedFeeY+=rawToHuman(rawFy,market.decimalsY);b.checkpointFeeYRaw=mb.feeYPerTokenRaw;}
-          else if(dGy<0n)b.checkpointFeeYRaw=mb.feeYPerTokenRaw; }
+          if(dGy>0n){const rawFy=(effExtSupply*dGy*share)/(totalSupply<<128n);pos.unclaimedFeeY+=rawToHuman(rawFy,market.decimalsY);b.checkpointFeeYRaw=mb.feeYPerTokenRaw;}
+          else if(dGy<0n)b.checkpointFeeYRaw=mb.feeYPerTokenRaw;
+          b.lastExtSupplyRaw=extSupply.toString();
+        }
         const nowSide=b.binId<market.activeId?'BID':b.binId>market.activeId?'ASK':'ACTIVE'; if(b.lastActiveSide&&b.lastActiveSide!==nowSide){
           const binNotional=b.currentY+b.currentX*market.activePrice;
           passiveFills.unshift({id:`fill-${market.slot}-${pos.id.slice(0,6)}-${b.binId}`,time:market.receivedAt,slot:market.slot,positionId:pos.id,binId:b.binId,direction:nowSide==='ASK'?'BID_FILLED_TO_TOKEN':'ASK_FILLED_TO_SOL',price:b.price,notionalQuote:binNotional});

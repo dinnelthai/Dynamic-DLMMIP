@@ -37,3 +37,35 @@
     - `auto-hunter.mjs` 在 `scorePoolCandidate` 与 `autonomousOpenBot` 建立基于策略自身止损预算的总执行成本可行性门禁（`conservative`/`balanced` 冻结对照组保持零改动）：单边纯 SOL 校验 `exitTotalCostBps <= |stopLossPct| * 100 * 0.45`，双边非冻结策略按精确来回换汇系数校验 `1.5 * totalFeeBps + 0.5 * entryImpact <= |stopLossPct| * 100 * 0.50`（自动拦截 5% 高税自爆池，放行 1.0%～1.5% 正常高费新狗）；
     - 新增 60s 有界节流器 `logThrottledReject`，消除 `POOL_EXIT_IMPACT_REJECTED` / `POOL_IMPACT_REJECTED` / `POOL_FEE_EXCEEDS_STOP_BUDGET` 高频刷屏。
   - 验证：新增 `Audit Task 6` 单测，全量 `65/65` 单测（含 `cockpit.test.mjs` 22/22）+ `research/test.mjs` 全部通过。
+
+- [x] **Task 7 (P0 模拟器保真修复：动态费惰性衰减与止损解耦)**
+  - 已完成：
+    - `simulator-core.mjs` 与 `onchain-fetcher.mjs` 按 Meteora 链上 `lb_pair.rs` 精确逻辑实现 `computeEffectiveVolatilityAccumulator`（遵循 `filter_period` / `decay_period` / `reduction_factor` / `last_update_timestamp` 惰性时间衰减），消除安静池卡死在 300–1000 bps 幽灵费率的问题；
+    - `auto-hunter.mjs` 的 `markBotToMarket` 将 `riskPnlPct` 止损线与瞬时 `variableFeeBps` 动态费尖峰及单 Tick `!sq.feasible` 买盘空档解耦（1–2 Tick 暂用保守估值，连续 `>=3` Tick 才按全额搁浅折价，同时严格保持 `currentValueSol` 与金库 NAV 账本守恒）。
+  - 验证：新增 `Audit Task 7` 单测通过。
+
+- [x] **Task 8 (P0 行情单位对齐与扫描器基础费率完整解析)**
+  - 已完成：
+    - `cockpit-server.mjs` 的 `stitchLiveCandle` 首次锚定 `frozenUnitScale` 后固定比例，不再每轮拿当前 `activePrice` 重算缩放，彻底解决 USD/SOL 缓存期间实盘暴跌被抹成 `0.00%` 致盲 `STRESS_DUMP` 的问题；
+    - `auto-hunter.mjs` 的 `scorePoolCandidate` 修正 `dynFeePct = min(100, base_fee_pct + dynamic_fee_pct)`（修复 `dynamic_fee_pct: 0` 时漏加 5% 基础税导致陷阱池绕过扫描器准入的 Bug）。
+  - 验证：新增 `Audit Task 8` 单测通过。
+
+- [x] **Task 9 (P1 微观结构上限、供给跳变手续费上限与状态机修复)**
+  - 已完成：
+    - `simulator-core.mjs` 的 `quoteLpDeposit` 将开启 `maxBinSharePct` 时的空 Bin 容量上限由 `Infinity` 改为 `0`（根除 `askCapTotal` 被污染及裸露 `carryoverX`），且在 `autonomousRebalanceBot` / `autonomousAskRecoveryRebalance` 补全 `maxBinSharePct` 传入；
+    - `simulator-core.mjs`（`settleLpPositions`）与 `auto-hunter.mjs`（`markBotToMarket`）对空 Bin 推进 fee checkpoint 并按 `min(prevExtSupply, extSupply)` 与单 Tick 安全上限抑制供给跳变造成的 Phantom Fee 放大；
+    - 修正 `getMemoizedTrendFeatures` 的 `volScale` 上限（`4` → `12`）与 `TIGHT_RANGE`（仅限真实 5m K 线），修正 `scoreDecayed`（`_fallback` 池按 `0` 分淘汰）、`deadRotate`（取消只平盈利仓偏差）、`upTrail`/`bounceHarvest` 成本锚延续，以及 `breadthState` 中 `TOXIC_BID_DEFENSE` / `SLOW_BLEED_STRESS` 检测。
+  - 验证：新增 `Audit Task 9` 单测通过。
+
+- [x] **Task 10 (P0/P1 Class A 负期望策略改造与 Class C 正期望准入地基)**
+  - 已完成：
+    - **Class A 改造**：`alpha_portfolio` 反转 `DEFENSIVE_SHIELD` 修复为严格只许 `TIER_1_ANCHOR` `CORE_ARB` 并保留 `>=50%` 纯 SOL 现金，在默认 `enableAskRecovery=false` 时关闭短打接针 `PULSE_SNIPER` 负期望卖 Put；`aggressive` 关闭 `allowDowntrend`、收回 `freezeAuthority` 豁免、提升流动性底线并移除追逐动态费尖峰加分；同步修复 `scripts/run-stage3-ablation.mjs` 中 `CHOPPY` 均值回归 `pull` 符号反转与 Q128 手续费标定错误；
+    - **Class C 地基**：对 `LST/SOL`（`JITOSOL`/`MSOL`/`BSOL`/`JUPSOL` 等）在 `conservative` 与 `alpha_portfolio` 放开 `1–2bps` 低 LVR 池；平滑 `baseHalf` 公式消除 `binStep<=10` 宽度断崖；对所有非冻结策略落地第一性原理 `Fee_hat > LVR_hat + C_reb`（`NO_LP_NEGATIVE_EV`）及 `ENGINE_NO_LP_VETO`，默认空仓持纯 SOL；
+  - 验证：新增 `Audit Task 10` 单测，全量 `69/69` 单测（含 `cockpit.test.mjs` 26/26）+ `research/test.mjs` + `scripts/run-stage3-ablation.mjs` 全部通过。
+
+- [x] **Task 11 (P0 纯 Meme `v3.0-meme` 五金库赛马场落地：老狗偏斜 / 新狗缩量即撤 / 动态波动费收割)**
+  - 已完成：
+    - **资产域净化（纯 Meme）**：在 `auto-hunter.mjs` 导出 `STRATEGY_VERSION = 'v3.0-meme'`，通过 `NON_MEME_SYMBOLS` 硬剔除 `BTC/ETH/JLP/LST/USDC/USDT` 等非 Meme 资产，划分为老狗 `MEME_VETERAN` 与新狗 `MEME_FRESH`；
+    - **五大策略重构**：`conservative`（`controlGroupFrozen` 老狗宽幅被动对照）、`balanced`（老狗 `W_target` 波动率定宽 + 出界零 Swap 换汇 Bid↔Ask 库存偏斜切换）、`aggressive`（新狗 0 开门税纯 SOL 波峰入场 + 30m 流速衰减 >70% 即撤 + 60m 硬 TTL）、`sol_sniper`（静态税 <=1.2% 硬控 + 仅在 Meteora `variableFeeBps` 飙升窗口 0 税切入、费率衰减即撤）、`alpha_portfolio`（统筹三大子策略，`DEFENSIVE_SHIELD` 限最多 2 个老狗 `CORE_ARB` 并保留 >=50% 纯 SOL 现金）；排除冻结对照组占 `MAX_VAULTS_PER_ASSET` 名额；
+    - **看板 UI 同步**：更新 `public/index.html` 与 `public/cockpit.js` 策略标签、雷达表头（`组/对/偏/新/波`）与实时状态文案；
+  - 验证：更新与新增 `Audit Task 10–11`，全量 `70/70` 单测（`cockpit.test.mjs` 27/27）+ `research/test.mjs` + `scripts/run-stage3-ablation.mjs` 全部通过。

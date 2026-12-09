@@ -41,7 +41,7 @@ function updateOverviewDom(d){
   const badge=$('ovPnlBadge');badge.textContent=`${sign}${(Number(s.netPnlPct)||0).toFixed(2)}%`;badge.classList.toggle('neg',pnlSol<0);
   const netFeeSol=(Number(s.totalFeesEarnedSol)||0)-(Number(s.totalGasSimulatedSol)||0)-(Number(s.totalSwapSlippageSol)||0);
   const feeSign=netFeeSol>=0?'+':'';
-  $('ovPnlSub').textContent=`${s.strategyVersion||'v2.5-sol'} · 纯 SOL 本位净损益 ${sign}${pnlSol.toFixed(4)} SOL（扣摩擦净费效 ${feeSign}${netFeeSol.toFixed(4)} SOL）· 领跑：${s.leaderStrategyLabel||'均衡自适应'} · 巡航 ${(d.uptimeHours||0).toFixed(2)}h`;
+  $('ovPnlSub').textContent=`${s.strategyVersion||'v3.0-meme'} · 纯 SOL 本位净损益 ${sign}${pnlSol.toFixed(4)} SOL（扣摩擦净费效 ${feeSign}${netFeeSol.toFixed(4)} SOL）· 领跑：${s.leaderStrategyLabel||'老狗零滑点偏斜'} · 巡航 ${(d.uptimeHours||0).toFixed(2)}h`;
   $('ovSlotUsage').textContent=`并行驻场 ${s.activeBotCount} / ${s.maxConcurrentBots} 仓 (${rs.distinctActivePools||0} 独立池) · 备用金 ${s.cashSol.toFixed(2)} SOL`;
   $('ovRebalanceStats').textContent=`动态移仓 ${s.totalRebalances||0} 次 · 真实滑点+Gas摩擦 ${((s.totalGasSimulatedSol||0)+(s.totalSwapSlippageSol||0)).toFixed(4)} SOL`;
   const probedCount=rs.rpcProbedCount||(d.radarPools||[]).filter(p=>p.onChainSlot!=null).length,scannedTotal=rs.totalScanned||d.radarPools?.length||0;
@@ -82,10 +82,17 @@ function reconcileStrategyArena(strategies,leaderId){
     el.querySelector('.js-st-dd').textContent=`${(strat.maxDrawdownPct||0).toFixed(2)}% / ${strat.realizedPnlSol>=0?'+':''}${strat.realizedPnlSol.toFixed(3)}`;
   }
 }
+function podStatusText(bot){
+  if(bot.askRecoveryMode)return '● 零滑点Ask卖墙反抽回血中';
+  if(bot.volumeDecayExit&&bot.singleSidedSol)return bot.inRange?(bot.currentX>0?'● 新狗接针中·监控缩量即撤':'● 纯SOL追波峰待插针'):'⚡ 波峰偏移/缩量检测中';
+  if(bot.dynamicFeeHarvest)return bot.inRange?'● 收割Meteora动态波动费窗口':'⚡ 动态费率与区间检测中';
+  if(bot.zeroSwapSkew&&!bot.singleSidedSol)return bot.inRange?'● 老狗双边收息·零滑点偏斜待命':'⚡ 出界确认·准备零滑点Ask/Bid切换';
+  return bot.singleSidedSol?(bot.inRange?(bot.currentX>0?'● 阶梯接针中·等反抽兑SOL':'● 100%纯SOL守株待插针'):'⚡ 偏离买盘墙·跟单确认中'):(bot.inRange?'● 区间内高频收息':'⚡ 越界移仓确认中');
+}
 function reconcileFleetPods(allBots){
   const grid=$('fleetMatrixGrid'),bots=state.strategyFilter==='all'?allBots:allBots.filter(b=>b.strategyId===state.strategyFilter); if(!bots.length){
     for(const rec of state.podRegistry.values())rec.el.remove(); state.podRegistry.clear();
-    if(!grid.querySelector('.loading-fleet-card'))grid.innerHTML='<div class="loading-fleet-card"><div class="quantum-spinner"></div><strong>五大纯 SOL 策略正在并行直采 Solana 主网 */SOL 池 LbPair + BinArray…</strong><span>满足真实 SOL 买盘深度与 6 层因果毒流门禁的池子将自动部署影子做市战舰</span></div>';
+    if(!grid.querySelector('.loading-fleet-card'))grid.innerHTML='<div class="loading-fleet-card"><div class="quantum-spinner"></div><strong>五大纯 Meme (*/SOL) 策略正在并行直采 Solana 主网 LbPair + BinArray…</strong><span>满足真实 SOL 买盘深度与 6 层因果毒流门禁的纯 Meme 池将自动部署影子做市战舰</span></div>';
     return; }
   grid.querySelector('.loading-fleet-card')?.remove(); const activeKeys=new Set(bots.map(b=>b.botKey||b.pool));
   for(const [k,rec] of state.podRegistry.entries())if(!activeKeys.has(k)){rec.el.remove();state.podRegistry.delete(k);}
@@ -99,10 +106,10 @@ function reconcileFleetPods(allBots){
       grid.append(pod);rec={el:pod,canvas:pod.querySelector('canvas'),bot,barsLerp:[],particles:[]};state.podRegistry.set(bKey,rec); }
     rec.bot=bot;const el=rec.el,pnlSign=bot.pnlSol>=0?'+':'',solPct=Math.max(0,Math.min(100,bot.solRatioPct??50));
     el.querySelector('.pod-avatar').textContent=String(bot.symbolX||'T').slice(0,2).toUpperCase();
-    el.querySelector('.js-pair').innerHTML=`<span class="strat-badge ${esc(bot.strategyId||'balanced')}">${esc(bot.strategyLabel||'均衡自适应')}${bot.sleeveLabel?'·'+esc(bot.sleeveLabel):''}</span> ${esc(bot.symbolX)}/SOL <span class="step-chip">${Number(bot.binStep)||0}bps</span>`;
+    el.querySelector('.js-pair').innerHTML=`<span class="strat-badge ${esc(bot.strategyId||'balanced')}">${esc(bot.strategyLabel||'老狗零滑点偏斜')}${bot.sleeveLabel?'·'+esc(bot.sleeveLabel):''}</span> ${esc(bot.symbolX)}/SOL <span class="step-chip">${Number(bot.binStep)||0}bps</span>`;
     el.querySelector('.js-sub').textContent=`${bot.regime} · Slot #${Number(bot.lastSlot||0).toLocaleString()}`;
     const stEl=el.querySelector('.js-status');stEl.className='pod-status js-status'+(bot.inRange?'':' out');
-    stEl.textContent=bot.singleSidedSol?(bot.inRange?(bot.currentX>0?'● 阶梯接针中·等反抽兑SOL':'● 100%纯SOL守株待插针'):'⚡ 偏离买盘墙·跟单确认中'):(bot.inRange?'● 区间内高频收息':'⚡ 越界移仓确认中');
+    stEl.textContent=podStatusText(bot);
     el.querySelector('.js-score').textContent=`评分 ${(bot.poolScore||0).toFixed(1)} · 费效 ${(bot.poolFeeTvl24hPct||0).toFixed(2)}%/日`;
     el.querySelector('.js-inv-l').textContent=`买盘 SOL ${solPct.toFixed(0)}% (${bot.currentY.toFixed(3)})`;
     el.querySelector('.js-inv-r').textContent=`卖盘 ${bot.symbolX} ${(100-solPct).toFixed(0)}% (${fmtNum(bot.currentX,0)})`;
@@ -117,9 +124,9 @@ function renderOverviewRadarTable(pools){
   const filtered=pools.filter(p=>state.radarFilter==='active'?p.botActive:state.radarFilter==='qualified'?!p.botActive&&p.stage==='QUALIFIED':state.radarFilter==='gated'?['REJECTED','GATED_OUT','WATCHLIST'].includes(p.stage):true);
   tbody.replaceChildren();
   if(!filtered.length){tbody.innerHTML='<tr><td colspan="7" style="text-align:center;color:#5a6e8f;padding:24px">当前筛选条件下暂无 */SOL 池记录</td></tr>';return;}
-  const tagMap={alpha_portfolio:'★组',conservative:'稳',balanced:'均',aggressive:'激',sol_sniper:'针'}; for(const p of filtered.slice(0,26)){
+  const tagMap={alpha_portfolio:'★组',conservative:'对',balanced:'偏',aggressive:'新',sol_sniper:'波'}; for(const p of filtered.slice(0,26)){
     const tr=document.createElement('tr'),sc=p.scoresByStrategy||{},f=k=>sc[k]?sc[k].toFixed(0):'—';
-    const activeTags=(p.activeStrategies||[]).map(sid=>tagMap[sid]||'针').join('+');
+    const activeTags=(p.activeStrategies||[]).map(sid=>tagMap[sid]||'波').join('+');
     const statusColor=p.botActive?'var(--cyan)':p.stage==='QUALIFIED'?'#d8b4fe':'var(--text-dim)';
     const prefix=p.botActive?`★ [${activeTags}] 驻场中 · `:p.stage==='QUALIFIED'?'✓ 候选待命 · ':'✕ ';
     tr.innerHTML=`<td><strong>${esc(p.symbolX)}/SOL</strong> <span style="color:var(--text-dim)">${Number(p.binStep)||0}bps</span></td><td><b style="color:#34d399">${f('alpha_portfolio')}</b>/<span style="color:var(--cyan)">${f('conservative')}</span>/<span style="color:#e9d5ff">${f('balanced')}</span>/<span style="color:var(--gold)">${f('aggressive')}</span>/<span style="color:#ff85c0">${f('sol_sniper')}</span></td><td>${p.feeTvl24hPct.toFixed(1)}% / <span style="color:#ff85c0">${(p.pulseDailyYieldPct??p.feeTvl24hPct).toFixed(1)}%</span></td><td>${fmtUsd(p.tvl)} / ${fmtUsd(p.vol24h)}</td><td>${p.exitDepthSol!=null?p.exitDepthSol.toFixed(2)+' SOL':'排队直采'}</td><td style="color:${statusColor};max-width:250px;overflow:hidden;text-overflow:ellipsis">${esc(prefix+(p.gateNote||p.rejectReason||'监控中'))}</td><td><button type="button" class="btn-row-inspect">透视</button></td>`;
