@@ -11,8 +11,8 @@ const MAX_BINS_PER_WEIGHT_IX=24,INTERNAL_BITMAP_MIN=-512,INTERNAL_BITMAP_MAX=511
 export const DLMM_PROGRAM_ID=PROGRAM.toBase58();
 const ixDisc=name=>createHash('sha256').update(`global:${name}`).digest().subarray(0,8); const DISC=Object.freeze({
   swap:ixDisc('swap'),swap2:ixDisc('swap2'),initialize_position:ixDisc('initialize_position'),
-  add_liquidity_by_weight:ixDisc('add_liquidity_by_weight'),add_liquidity_one_side:ixDisc('add_liquidity_one_side'),
-  remove_liquidity_by_range:ixDisc('remove_liquidity_by_range'),claim_fee:ixDisc('claim_fee'),claim_fee2:ixDisc('claim_fee2'),close_position:ixDisc('close_position') });
+  add_liquidity_by_weight:ixDisc('add_liquidity_by_weight'),add_liquidity_by_weight2:ixDisc('add_liquidity_by_weight2'),add_liquidity_one_side:ixDisc('add_liquidity_one_side'),
+  remove_liquidity_by_range:ixDisc('remove_liquidity_by_range'),remove_liquidity_by_range2:ixDisc('remove_liquidity_by_range2'),claim_fee:ixDisc('claim_fee'),claim_fee2:ixDisc('claim_fee2'),close_position:ixDisc('close_position') });
 const sha256Hex=b=>createHash('sha256').update(b).digest('hex');
 const curvePubkey=s=>Keypair.fromSeed(createHash('sha256').update(s).digest().subarray(0,32)).publicKey;
 const DEFAULT_DRY_RUN_WALLET=curvePubkey('shadow-cockpit:dry-run-trader:v1');
@@ -44,7 +44,7 @@ function bitmapExtensionMeta(poolKey,arrayIndexes,market){
   return {pubkey:extPk,isSigner:false,isWritable:true,role:'bin_array_bitmap_extension'};
 }
 function deriveSpanBinArrays(poolKey,loBin,hiBin){
-  const loIdx=binIdToBinArrayIndex(new BN(loBin)).toNumber(); const hiIdx=Math.max(loIdx+1,binIdToBinArrayIndex(new BN(hiBin)).toNumber()); const out=[];
+  const loIdx=binIdToBinArrayIndex(new BN(loBin)).toNumber(),hiIdx=binIdToBinArrayIndex(new BN(hiBin)).toNumber(),out=[];
   for(let idx=loIdx;idx<=hiIdx;idx++)out.push({index:idx,pubkey:deriveBinArray(poolKey,new BN(idx),PROGRAM)[0]}); return out; }
 function cuBudgetEntries(computeUnits,microLamports=25000){
   return [
@@ -113,6 +113,21 @@ function lpCommonKeys(ctx,positionKey,spanArrays,market){
   {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'}, {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'},
   ...extra.map(a=>({pubkey:a.pubkey,isSigner:false,isWritable:true,role:`bin_array_mid[${a.index}]`}))
 ]; }
+function lpV2BaseKeys(ctx,positionKey,spanArrays,market,{withMemo=false}={}){
+  const bitmapMeta=bitmapExtensionMeta(ctx.poolKey,spanArrays.map(a=>a.index),market);
+  return [
+    {pubkey:positionKey,isSigner:false,isWritable:true,role:'position'}, {pubkey:ctx.poolKey,isSigner:false,isWritable:true,role:'lb_pair'},
+    bitmapMeta,
+    {pubkey:ctx.userAtaX,isSigner:false,isWritable:true,role:'user_token_x'}, {pubkey:ctx.userAtaY,isSigner:false,isWritable:true,role:'user_token_y'},
+    {pubkey:ctx.vaultX,isSigner:false,isWritable:true,role:'reserve_x'}, {pubkey:ctx.vaultY,isSigner:false,isWritable:true,role:'reserve_y'},
+    {pubkey:ctx.mintX,isSigner:false,isWritable:false,role:'token_x_mint'}, {pubkey:ctx.mintY,isSigner:false,isWritable:false,role:'token_y_mint'},
+    {pubkey:ctx.user,isSigner:true,isWritable:false,role:'sender (signer)'}, {pubkey:ctx.tokenProgramX,isSigner:false,isWritable:false,role:'token_x_program'},
+    {pubkey:ctx.tokenProgramY,isSigner:false,isWritable:false,role:'token_y_program'},
+    ...(withMemo?[{pubkey:MEMO_PROGRAM_ID,isSigner:false,isWritable:false,role:'memo_program'}]:[]),
+    {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'}, {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'},
+    ...spanArrays.map(a=>({pubkey:a.pubkey,isSigner:false,isWritable:true,role:`bin_array[${a.index}]`}))
+  ];
+}
 function buildChunkAddInstruction({ctx,market,positionKey,chunkRows,chunkXRaw,chunkYRaw,maxBinSlippage,chunkIndex,totalChunks}){
   const cLo=chunkRows[0].binId,cHi=chunkRows[chunkRows.length-1].binId,spanArrays=deriveSpanBinArrays(ctx.poolKey,cLo,cHi);
   const distBps=chunkRows.map(r=>({
@@ -125,11 +140,13 @@ function buildChunkAddInstruction({ctx,market,positionKey,chunkRows,chunkXRaw,ch
   let sdkWeights=[];
   try{if(distBps.length)sdkWeights=toWeightDistribution(new BN(chunkXRaw.toString()),new BN(chunkYRaw.toString()),distBps,market.binStep).map(w=>({binId:w.binId,weight:Math.max(1,Math.min(65535,Number(w.weight)||1))}));}catch{}
   if(!sdkWeights.length)sdkWeights=chunkRows.map(r=>({binId:r.binId,weight:1000}));
-  const addKeys=lpCommonKeys(ctx,positionKey,spanArrays,market);
-  const addData=Buffer.concat([DISC.add_liquidity_by_weight,u64Buf(chunkXRaw),u64Buf(chunkYRaw),i32Buf(market.activeId),i32Buf(maxBinSlippage),u32Buf(sdkWeights.length),...sdkWeights.map(w=>Buffer.concat([i32Buf(w.binId),u16Buf(w.weight)]))]);
+  const useV2=ctx.usesToken2022,ixName=useV2?'add_liquidity_by_weight2':'add_liquidity_by_weight',disc=useV2?DISC.add_liquidity_by_weight2:DISC.add_liquidity_by_weight;
+  const addKeys=useV2?lpV2BaseKeys(ctx,positionKey,spanArrays,market):lpCommonKeys(ctx,positionKey,spanArrays,market);
+  const baseData=Buffer.concat([disc,u64Buf(chunkXRaw),u64Buf(chunkYRaw),i32Buf(market.activeId),i32Buf(maxBinSlippage),u32Buf(sdkWeights.length),...sdkWeights.map(w=>Buffer.concat([i32Buf(w.binId),u16Buf(w.weight)]))]);
+  const addData=useV2?Buffer.concat([baseData,u32Buf(0)]):baseData;
   return {
-    ix:toIx(addKeys,addData),programLabel:'Meteora DLMM',name:'add_liquidity_by_weight',discriminatorHex:DISC.add_liquidity_by_weight.toString('hex'),
-    decodedArgs:{chunk_index:chunkIndex+1,chunk_total:totalChunks,lower_bin_id:cLo,upper_bin_id:cHi,bin_count:chunkRows.length,amount_x:chunkXRaw.toString(),amount_y:chunkYRaw.toString(),active_id:market.activeId,max_active_bin_slippage:maxBinSlippage,bin_arrays:spanArrays.map(a=>a.index),weights_preview:sdkWeights.slice(0,8),batched_tx_count:totalChunks},
+    ix:toIx(addKeys,addData),programLabel:'Meteora DLMM',name:ixName,discriminatorHex:disc.toString('hex'),
+    decodedArgs:{chunk_index:chunkIndex+1,chunk_total:totalChunks,lower_bin_id:cLo,upper_bin_id:cHi,bin_count:chunkRows.length,amount_x:chunkXRaw.toString(),amount_y:chunkYRaw.toString(),active_id:market.activeId,max_active_bin_slippage:maxBinSlippage,bin_arrays:spanArrays.map(a=>a.index),weights_preview:sdkWeights.slice(0,8),batched_tx_count:totalChunks,token_2022:useV2},
     accountsMeta:metaOf(addKeys)
   };
 }
@@ -144,6 +161,7 @@ export function buildLpOpenXray({market,walletAddress,positionId,lowerBinId,uppe
   {pubkey:SYSVAR_RENT_PUBKEY,isSigner:false,isWritable:false,role:'rent'},
   {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'}, {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'}
 ]; const initIx=toIx(initKeys,Buffer.concat([DISC.initialize_position,i32Buf(effLo),i32Buf(width)]));
+  const initEntry={ix:initIx,programLabel:'Meteora DLMM',name:'initialize_position',discriminatorHex:DISC.initialize_position.toString('hex'),decodedArgs:{lower_bin_id:effLo,width,total_requested_bins:sortedRows.length},accountsMeta:metaOf(initKeys)};
   const totalX=BigInt(amountXRaw||'0'),totalY=BigInt(amountYRaw||'0');
   const sumRowX=sortedRows.reduce((s,r)=>s+BigInt(r.amountXRaw||'0'),0n),sumRowY=sortedRows.reduce((s,r)=>s+BigInt(r.amountYRaw||'0'),0n);
   const chunks=[]; for(let i=0;i<sortedRows.length;i+=MAX_BINS_PER_WEIGHT_IX)chunks.push(sortedRows.slice(i,i+MAX_BINS_PER_WEIGHT_IX));
@@ -155,21 +173,40 @@ export function buildLpOpenXray({market,walletAddress,positionId,lowerBinId,uppe
     remX=remX>chunkX?remX-chunkX:0n; remY=remY>chunkY?remY-chunkY:0n;
     return buildChunkAddInstruction({ctx,market,positionKey,chunkRows,chunkXRaw:chunkX,chunkYRaw:chunkY,maxBinSlippage,chunkIndex:idx,totalChunks:chunks.length});
   });
-  const computeUnits=Math.min(1200000,260000+chunks.length*120000); const env=compileUnsignedEnvelope({
-    payer:ctx.user,blockhash:slotBlockhash(market.pool,market.slot),slot:market.slot,extraSigners:1,positionRentSol:0.05740608,computeUnits, instructions:[
-    ...cuBudgetEntries(computeUnits),
-    {ix:initIx,programLabel:'Meteora DLMM',name:'initialize_position',discriminatorHex:DISC.initialize_position.toString('hex'),decodedArgs:{lower_bin_id:effLo,width,total_requested_bins:sortedRows.length},accountsMeta:metaOf(initKeys)},
-    ...addIxs
-  ] });
-  return {...env,kind:'LP_OPEN',traderPubkey:ctx.user.toBase58(),positionPubkey:positionKey.toBase58(),walletSource:ctx.walletSource,programId:DLMM_PROGRAM_ID};
+  const bh=slotBlockhash(market.pool,market.slot),computeUnits=Math.min(1200000,260000+chunks.length*120000);
+  let primaryAdds=[...addIxs],overflowAdds=[];
+  let env=compileUnsignedEnvelope({payer:ctx.user,blockhash:bh,slot:market.slot,extraSigners:1,positionRentSol:0.05740608,computeUnits,instructions:[...cuBudgetEntries(computeUnits),initEntry,...primaryAdds]});
+  while(!env.withinPacketLimit&&primaryAdds.length>1){
+    overflowAdds.unshift(primaryAdds.pop());
+    const pCu=Math.min(1200000,260000+primaryAdds.length*120000);
+    env=compileUnsignedEnvelope({payer:ctx.user,blockhash:bh,slot:market.slot,extraSigners:1,positionRentSol:0.05740608,computeUnits:pCu,instructions:[...cuBudgetEntries(pCu),initEntry,...primaryAdds]});
+  }
+  const batchedTransactions=[env],followUpAdds=[];
+  let idxOverflow=0;
+  while(idxOverflow<overflowAdds.length){
+    const batch=[overflowAdds[idxOverflow++]];
+    while(idxOverflow<overflowAdds.length){
+      const cand=[...batch,overflowAdds[idxOverflow]],cCu=Math.min(1200000,180000+cand.length*120000);
+      const testEnv=compileUnsignedEnvelope({payer:ctx.user,blockhash:bh,slot:market.slot,extraSigners:0,positionRentSol:0,computeUnits:cCu,instructions:[...cuBudgetEntries(cCu),...cand]});
+      if(testEnv.withinPacketLimit){batch.push(overflowAdds[idxOverflow++]);}else break;
+    }
+    const fCu=Math.min(1200000,180000+batch.length*120000);
+    batchedTransactions.push(compileUnsignedEnvelope({payer:ctx.user,blockhash:bh,slot:market.slot,extraSigners:0,positionRentSol:0,computeUnits:fCu,instructions:[...cuBudgetEntries(fCu),...batch]}));
+    followUpAdds.push(...batch);
+  }
+  const totalFeeSol=batchedTransactions.reduce((s,tx)=>s+(tx.estimatedNetworkFeeSol||0),0);
+  return {...env,estimatedNetworkFeeSol:totalFeeSol,batchedTransactions,batchedTxCount:batchedTransactions.length,withinPacketLimit:batchedTransactions.every(tx=>tx.withinPacketLimit),kind:'LP_OPEN',traderPubkey:ctx.user.toBase58(),positionPubkey:positionKey.toBase58(),walletSource:ctx.walletSource,programId:DLMM_PROGRAM_ID};
 }
 export function buildLpCloseXray({market,walletAddress,positionId,lowerBinId,upperBinId,bpsToRemove=10000}){
   const ctx=poolCtx(market,walletAddress),positionKey=curvePubkey(`shadow-cockpit:position:${positionId}`);
   const spanArrays=deriveSpanBinArrays(ctx.poolKey,lowerBinId,upperBinId),commonKeys=lpCommonKeys(ctx,positionKey,spanArrays,market);
   const lowerArr=commonKeys[9],upperArr=commonKeys[10],extraArrays=commonKeys.slice(16);
+  const binRemaining=spanArrays.map(a=>({pubkey:a.pubkey,isSigner:false,isWritable:true,role:`bin_array[${a.index}]`}));
   const ixs=[...cuBudgetEntries(260000)]; if(bpsToRemove>0){
-    const remIx=toIx(commonKeys,Buffer.concat([DISC.remove_liquidity_by_range,i32Buf(lowerBinId),i32Buf(upperBinId),u16Buf(bpsToRemove)]));
-    ixs.push({ix:remIx,programLabel:'Meteora DLMM',name:'remove_liquidity_by_range',discriminatorHex:DISC.remove_liquidity_by_range.toString('hex'),decodedArgs:{from_bin_id:lowerBinId,to_bin_id:upperBinId,bps_to_remove:bpsToRemove,bin_arrays:spanArrays.map(a=>a.index)},accountsMeta:metaOf(commonKeys)});
+    const useV2=ctx.usesToken2022,remName=useV2?'remove_liquidity_by_range2':'remove_liquidity_by_range',remDisc=useV2?DISC.remove_liquidity_by_range2:DISC.remove_liquidity_by_range;
+    const remKeys=useV2?lpV2BaseKeys(ctx,positionKey,spanArrays,market,{withMemo:true}):commonKeys;
+    const remData=useV2?Buffer.concat([remDisc,i32Buf(lowerBinId),i32Buf(upperBinId),u16Buf(bpsToRemove),u32Buf(0)]):Buffer.concat([remDisc,i32Buf(lowerBinId),i32Buf(upperBinId),u16Buf(bpsToRemove)]);
+    ixs.push({ix:toIx(remKeys,remData),programLabel:'Meteora DLMM',name:remName,discriminatorHex:remDisc.toString('hex'),decodedArgs:{from_bin_id:lowerBinId,to_bin_id:upperBinId,bps_to_remove:bpsToRemove,bin_arrays:spanArrays.map(a=>a.index),token_2022:useV2},accountsMeta:metaOf(remKeys)});
   }
   if(ctx.usesToken2022){
     const claim2Keys=[
@@ -180,7 +217,7 @@ export function buildLpCloseXray({market,walletAddress,positionId,lowerBinId,upp
       {pubkey:ctx.mintY,isSigner:false,isWritable:false,role:'token_y_mint'},{pubkey:ctx.tokenProgramX,isSigner:false,isWritable:false,role:'token_program_x'},
       {pubkey:ctx.tokenProgramY,isSigner:false,isWritable:false,role:'token_program_y'},{pubkey:MEMO_PROGRAM_ID,isSigner:false,isWritable:false,role:'memo_program'},
       {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'},{pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'},
-      lowerArr,upperArr,...extraArrays
+      ...binRemaining
     ];
     ixs.push({ix:toIx(claim2Keys,Buffer.concat([DISC.claim_fee2,i32Buf(lowerBinId),i32Buf(upperBinId),u32Buf(0)])),programLabel:'Meteora DLMM',name:'claim_fee2',discriminatorHex:DISC.claim_fee2.toString('hex'),decodedArgs:{position:positionKey.toBase58(),min_bin_id:lowerBinId,max_bin_id:upperBinId,token_2022:true},accountsMeta:metaOf(claim2Keys)});
   }else{

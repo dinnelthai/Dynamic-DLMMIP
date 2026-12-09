@@ -10,7 +10,6 @@ LIVE_PORT="${LIVE_PORT:-8788}"
 LIVE_CONFIG="${LIVE_CONFIG:-data/live-config-basket.json}"
 
 mkdir -p data/run-logs
-LOG_FILE="data/run-logs/cockpit-${COCKPIT_PORT}.log"
 
 port_listening() {
   "$NODE_BIN" -e 'const net=require("net");const s=net.connect(Number(process.argv[1]),"127.0.0.1",()=>{s.end();process.exit(0)});s.on("error",()=>process.exit(1))' "$1"
@@ -32,7 +31,7 @@ if ! port_listening "$LIVE_PORT" && [ -r "$LIVE_CONFIG" ]; then
   "$NODE_BIN" research/live/state-service.mjs --config "$LIVE_CONFIG" --port "$LIVE_PORT" >"data/run-logs/cockpit-collector.log" 2>&1 &
   started_collector_pid=$!
 else
-  echo "Detected existing live market snapshots / collector."
+  echo "Using Cockpit direct RPC / local snapshot mode."
 fi
 
 echo "Launching Shadow Cockpit on http://127.0.0.1:$COCKPIT_PORT ..."

@@ -17,7 +17,14 @@ function fitCanvas(canvas){
   if(!canvas)return null; const dpr=Math.min(2,window.devicePixelRatio||1),w=canvas.clientWidth,h=canvas.clientHeight; if(w<=0||h<=0)return null;
   const pw=Math.round(w*dpr),ph=Math.round(h*dpr); if(canvas.width!==pw||canvas.height!==ph){canvas.width=pw;canvas.height=ph;}
   const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);return {ctx,w,h}; }
-async function apiReq(url,opts){const res=await fetch(url,opts),json=await res.json();if(!res.ok)throw new Error(json.error||`HTTP ${res.status}`);return json;}
+const COCKPIT_TOKEN=(()=>{try{const sp=new URLSearchParams(location.search),u=sp.get('token');if(u){sessionStorage.setItem('cockpitAuthToken',u);sp.delete('token');const qs=sp.toString();history.replaceState(null,'',location.pathname+(qs?'?'+qs:'')+location.hash);return u;}return sessionStorage.getItem('cockpitAuthToken')||'';}catch{return '';}})();
+async function apiReq(url,opts={}){
+  const hdrs={...(opts.headers||{})};
+  if(COCKPIT_TOKEN)hdrs['X-Cockpit-Token']=COCKPIT_TOKEN;
+  const res=await fetch(url,{...opts,headers:hdrs}),json=await res.json();
+  if(!res.ok)throw new Error(json.error||`HTTP ${res.status}`);
+  return json;
+}
 const apiGet=url=>apiReq(url),apiPost=(url,body)=>apiReq(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 function connectStream(){
   if(state.sse)state.sse.close(); const fp=state.detailPool?`?focus=${encodeURIComponent(state.detailPool)}`:'';
@@ -68,7 +75,7 @@ function reconcileStrategyArena(strategies,leaderId){
     el.querySelector('.js-st-crown').hidden=strat.id!==leaderId; const slBar=el.querySelector('.js-st-sleeves');
     if(strat.isPortfolioCombo&&strat.sleeveBreakdown){
       const sb=strat.sleeveBreakdown;slBar.hidden=false;
-      slBar.innerHTML=`<span class="sleeve-pill">对SOL蓝筹核 ${Number(sb.coreArb)||0}/2</span><span class="sleeve-pill">纯SOL脉冲翼 ${Number(sb.pulseSniper)||0}/2</span><span class="sleeve-pill">机动增强仓 ${Number(sb.alphaBoost)||0}/1</span><span class="sleeve-pill">全市场宽度: ${sb.breadthState==='RISK_ON'?'🟢 积极做市':'🛡️ 36% SOL护盾'}</span>`;
+      slBar.innerHTML=`<span class="sleeve-pill">老狗偏斜核 ${Number(sb.coreArb)||0}/2</span><span class="sleeve-pill">新狗波峰翼 ${Number(sb.pulseSniper)||0}/2</span><span class="sleeve-pill">动态波动费翼 ${Number(sb.alphaBoost)||0}/1</span><span class="sleeve-pill">全市场宽度: ${sb.breadthState==='RISK_ON'?'🟢 积极做市':'🛡️ 50% SOL护盾'}</span>`;
     }else slBar.hidden=true;
     const pnlSol=Number(strat.netPnlSol)||0,sign=pnlSol>=0?'+':'';
     const navEl=el.querySelector('.js-st-nav');
@@ -139,17 +146,26 @@ function renderOverviewFeed(feed){
     host.append(item); }
 }
 async function openPoolDetail(poolAddr){
-  if(!poolAddr)return; state.detailPool=poolAddr;state.view='detail';state.selectedReceiptId=null;state.sonarBarsLerp=[];
+  if(!poolAddr)return; state.detailPool=poolAddr;state.view='detail';state.selectedReceiptId=null;state.sonarBarsLerp=[];state.detailCandles=[];
   $('overviewScreen').hidden=true;const dt=$('detailScreen');dt.hidden=false;dt.classList.remove('view-enter');void dt.offsetWidth;dt.classList.add('view-enter');
   $('navOverviewBtn').classList.remove('active');$('navDetailBtn').classList.add('active');window.scrollTo({top:0,behavior:'smooth'});
-  try{applyWarRoomPayload(await apiPost('./api/cockpit/autopilot-config',{focusPool:poolAddr}));connectStream();await loadDetailCandles();}catch{}
+  try{
+    let payload;
+    try{payload=await apiPost('./api/cockpit/autopilot-config',{focusPool:poolAddr});}
+    catch{payload=await apiGet(`./api/cockpit/autopilot?focus=${encodeURIComponent(poolAddr)}`);}
+    if(state.detailPool!==poolAddr)return;
+    applyWarRoomPayload(payload);connectStream();await loadDetailCandles();
+  }catch{}
 }
 function backToOverview(){
   state.view='overview';$('detailScreen').hidden=true;const ov=$('overviewScreen');ov.hidden=false;ov.classList.remove('view-enter');void ov.offsetWidth;ov.classList.add('view-enter');
   $('navDetailBtn').classList.remove('active');$('navOverviewBtn').classList.add('active');if(state.data)updateOverviewDom(state.data); }
 async function loadDetailCandles(){
   const poolAddr=rawPoolOf(state.detailPool);if(!poolAddr)return;
-  try{state.detailCandles=(await apiGet(`./api/cockpit/candles?pool=${encodeURIComponent(poolAddr)}&tf=${state.detailTimeframe}`)).candles||[];}catch{}
+  try{
+    const res=await apiGet(`./api/cockpit/candles?pool=${encodeURIComponent(poolAddr)}&tf=${state.detailTimeframe}`);
+    if(rawPoolOf(state.detailPool)===poolAddr)state.detailCandles=res.candles||[];
+  }catch{}
 }
 function updateDetailDom(d){
   const focus=d.focus||{},m=focus.market,bot=focus.bot,cand=focus.candidate,tabsHost=$('detailFleetTabs'); tabsHost.replaceChildren();
@@ -391,6 +407,17 @@ $('radarFilterTabs').addEventListener('click',ev=>{
   if(state.data)renderOverviewRadarTable(state.data.radarPools||[]); }); $('dtTfGroup').addEventListener('click',ev=>{
   const b=ev.target.closest('button[data-tf]');if(!b)return; state.detailTimeframe=b.dataset.tf;
   for(const btn of $('dtTfGroup').querySelectorAll('button[data-tf]'))btn.classList.toggle('active',btn===b); void loadDetailCandles(); });
+$('btnDumpJson')?.addEventListener('click',async ev=>{
+  if(!COCKPIT_TOKEN)return;
+  ev.preventDefault();
+  try{
+    const res=await fetch('./api/cockpit/dump',{headers:{'X-Cockpit-Token':COCKPIT_TOKEN}});
+    if(!res.ok)throw new Error(`HTTP ${res.status}`);
+    const blob=await res.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');
+    a.href=url;a.download=`dlmm-cockpit-dump-${Date.now()}.json`;document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }catch(err){console.error('dump failed',err);}
+});
 async function boot(){
   try{applyWarRoomPayload(await apiGet('./api/cockpit/autopilot'));}catch{}
   connectStream();requestAnimationFrame(masterLoop); setInterval(()=>{if(state.view==='detail')void loadDetailCandles();},15000); }

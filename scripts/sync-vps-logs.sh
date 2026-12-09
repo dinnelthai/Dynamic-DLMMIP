@@ -66,8 +66,9 @@ done
 command -v ssh >/dev/null || { echo "ssh is required" >&2; exit 1; }
 command -v rsync >/dev/null || { echo "rsync is required" >&2; exit 1; }
 
-SSH_OPTS=(-p "$VPS_PORT" -o BatchMode=yes -o ConnectTimeout=15)
-SSH_CMD="ssh -p $VPS_PORT -o BatchMode=yes -o ConnectTimeout=15"
+SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
+SSH_OPTS=(-i "$SSH_KEY" -p "$VPS_PORT" -o BatchMode=yes -o ConnectTimeout=15)
+SSH_CMD="ssh -i $SSH_KEY -p $VPS_PORT -o BatchMode=yes -o ConnectTimeout=15"
 
 mkdir -p "$LOCAL_DUMP_DIR/autopilot" "$LOCAL_DUMP_DIR/journal"
 
@@ -87,6 +88,7 @@ if [ "$SKIP_JOURNAL" -eq 0 ]; then
   else
     echo "==> Dumping systemd journal ($VPS_SERVICE) -> $JOURNAL_OUT"
     TMP_JOURNAL="${JOURNAL_OUT}.tmp.$$"
+    trap 'rm -f "$TMP_JOURNAL"' EXIT
     if [ -n "$JOURNAL_SINCE" ]; then
       ssh "${SSH_OPTS[@]}" "$VPS_HOST" \
         journalctl -u "$VPS_SERVICE" --no-pager -o short-iso --since "$JOURNAL_SINCE" \
@@ -97,6 +99,7 @@ if [ "$SKIP_JOURNAL" -eq 0 ]; then
         > "$TMP_JOURNAL"
     fi
     mv "$TMP_JOURNAL" "$JOURNAL_OUT"
+    trap - EXIT
   fi
 fi
 

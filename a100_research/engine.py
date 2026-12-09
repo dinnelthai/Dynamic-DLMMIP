@@ -722,7 +722,11 @@ def forecast(s: dict[str, Any], c: dict[str, Any], *, pre_regime: dict[str, Any]
             k1 = (compiled[0][1], compiled[0][2]); s1_regime = step1_regime_cache.get(k1)
             if s1_regime is None:
                 m1_full = {**compiled[0][5], 'ref': compiled[0][6]}
-                s1_regime = classify({**s, 'market': m1_full, 'lastTime': compiled[0][1], 'history': [*s['history'][-max(c['regimeLookback'], 64):], m1_full]}, c)
+                t1_v = float(compiled[0][1]); min_hn = max(c['regimeLookback'], 64)
+                h_1800 = [h for h in s['history'] if (t1_v - float(h.get('t', t1_v))) <= 1800.0]
+                if len(h_1800) < min_hn:
+                    h_1800 = s['history'][-min_hn:]
+                s1_regime = classify({**s, 'market': m1_full, 'lastTime': compiled[0][1], 'history': [*h_1800, m1_full]}, c)
                 step1_regime_cache[k1] = s1_regime
         out.append({'name': name, 'weight': weight, 'events': events_list, '_compiled': compiled, '_step1Regime': s1_regime, 'volumeDiagnostic': {'flowWindowSeconds': fw, 'projectedVolumeSol': step_vol * steps, 'modeledVolumeSol': modeled_vol, 'missingLiquiditySteps': missing_liq, 'crossedBins': crossed, 'missingCrossedBins': missing_crossed, 'missingBinIds': sorted(missing_ids)}})
     return out
@@ -750,7 +754,11 @@ def empirical_forecast(s: dict[str, Any], c: dict[str, Any], empirical_bin_paths
             k1 = (compiled[0][1], compiled[0][2]); s1_regime = step1_regime_cache.get(k1)
             if s1_regime is None:
                 m1_full = {**compiled[0][5], 'ref': compiled[0][6]}
-                s1_regime = classify({**s, 'market': m1_full, 'lastTime': compiled[0][1], 'history': [*s['history'][-max(c['regimeLookback'], 64):], m1_full]}, c)
+                t1_v = float(compiled[0][1]); min_hn = max(c['regimeLookback'], 64)
+                h_1800 = [h for h in s['history'] if (t1_v - float(h.get('t', t1_v))) <= 1800.0]
+                if len(h_1800) < min_hn:
+                    h_1800 = s['history'][-min_hn:]
+                s1_regime = classify({**s, 'market': m1_full, 'lastTime': compiled[0][1], 'history': [*h_1800, m1_full]}, c)
                 step1_regime_cache[k1] = s1_regime
         out.append({'name': f'emp_{j}', 'weight': weights_override[j] if weights_override else 1.0 / len(empirical_bin_paths), 'events': evs, '_compiled': compiled, '_step1Regime': s1_regime, 'volumeDiagnostic': {'flowWindowSeconds': fw, 'modeledVolumeSol': mv}})
     return out
@@ -957,15 +965,15 @@ def _canonical_plan_key(a: dict[str, Any]) -> tuple[Any, ...] | None:
     return (a['type'], float(a.get('acquireSol') or 0.0), sp['shape'], int(sp['width']), bf, af, float(sp.get('active', 0.0)), float(sp.get('alphaBid', 0.5)) if hb else 0.0, float(sp.get('alphaAsk', 0.5)) if ha else 0.0, float(sp.get('skewBid', 0.0)) if hb else 0.0, float(sp.get('skewAsk', 0.0)) if ha else 0.0)
 def decide(s: dict[str, Any], c: dict[str, Any], mode: str='adaptive', allow_acquire_sol: bool=True, forecast_fn: Callable[[dict[str, Any], dict[str, Any]], list[dict[str, Any]]] | None=None, allocation_filter: Callable[[dict[str, Any]], str | None] | None=None, skip_reposition_on_cooldown: bool=False, *, precomputed_regime: dict[str, Any] | None=None, precomputed_risk: dict[str, Any] | None=None, _use_c: bool=True, _c_alloc_ctx: dict[str, Any] | None=None, _compact_candidates: bool=False, _forecast_cache: tuple[dict[Any, Any], Any] | None=None) -> dict[str, Any]:
     if not fresh(s, c):
-        return {'action': {'type': 'REMOVE_AND_HOLD' if s['bins'] else 'NO_LP'}, 'reason': 'UNKNOWN_REFERENCE', 'candidates': [], 'regime': 'UNKNOWN'}
+        return {'action': {'type': 'REMOVE_AND_HOLD' if s['bins'] else 'NO_LP'}, 'reason': 'UNKNOWN_REFERENCE', 'candidates': [], 'regime': 'UNKNOWN', 'flags': ['REFERENCE_UNAVAILABLE']}
     g = precomputed_regime or classify(s, c); p = s['market']['ref']['price']; r = precomputed_risk or risk(s, c, p); prev_regime = s.get('lastRegime')
     s['lastRegime'] = g['regime']
     if g['regime'] == 'UNKNOWN' and (not r['violations']) and ('HOLDER_CONCENTRATION' not in g['flags']):
-        return {'action': {'type': 'HOLD' if s['bins'] else 'NO_LP'}, 'reason': 'WARMUP_OR_INSUFFICIENT_FEATURES', 'regime': g['regime'], 'risk': r, 'candidates': []}
+        return {'action': {'type': 'HOLD' if s['bins'] else 'NO_LP'}, 'reason': 'WARMUP_OR_INSUFFICIENT_FEATURES', 'regime': g['regime'], 'flags': g['flags'], 'risk': r, 'candidates': []}
     if g['regime'] == 'DEAD_RANGE' and (not r['violations']) and ('HOLDER_CONCENTRATION' not in g['flags']):
-        return {'action': {'type': 'HOLD' if s['bins'] else 'NO_LP'}, 'reason': 'DEAD_RANGE_HOLD_OR_WAIT', 'regime': g['regime'], 'risk': r, 'candidates': []}
+        return {'action': {'type': 'HOLD' if s['bins'] else 'NO_LP'}, 'reason': 'DEAD_RANGE_HOLD_OR_WAIT', 'regime': g['regime'], 'flags': g['flags'], 'risk': r, 'candidates': []}
     if not market_admission(g):
-        return {'action': {'type': 'REMOVE_AND_HOLD' if s['bins'] else 'NO_LP'}, 'reason': 'MARKET_GATE', 'regime': g['regime'], 'risk': r, 'candidates': []}
+        return {'action': {'type': 'REMOVE_AND_HOLD' if s['bins'] else 'NO_LP'}, 'reason': 'MARKET_GATE', 'regime': g['regime'], 'flags': g['flags'], 'risk': r, 'candidates': []}
     is_paper = s['market'].get('paperTargetMode') is True
     step_scale = _clip(c['binStepBps'] / 100.0, 0.12, 1.0) if is_paper and c['binStepBps'] <= 50 else 1.0
     healthy_open = is_paper and (not s['bins']) and (g['regime'] == 'HEALTHY_RANGE') and ('TOXIC_BID' not in g['flags']) and ('TOXIC_ASK' not in g['flags'])
@@ -1022,9 +1030,9 @@ def decide(s: dict[str, Any], c: dict[str, Any], mode: str='adaptive', allow_acq
                 row['feasible'], row['reason'] = (False, 'REPOSITION_NET_ADVANTAGE_NOT_ESTABLISHED')
     feasible = sorted([a for a in results if a.get('feasible')], key=lambda x: x['utility'], reverse=True)
     if not s['bins'] and (not (base and base.get('feasible'))):
-        return {'action': {'type': 'NO_LP'}, 'reason': 'BASELINE_UNAVAILABLE_NO_DEPLOYMENT', 'regime': g['regime'], 'risk': r, 'candidates': results}
+        return {'action': {'type': 'NO_LP'}, 'reason': 'BASELINE_UNAVAILABLE_NO_DEPLOYMENT', 'regime': g['regime'], 'flags': g['flags'], 'risk': r, 'candidates': results}
     if not feasible:
-        return {'action': {'type': 'REMOVE_AND_HOLD' if s['bins'] else 'NO_LP'}, 'reason': 'RISK_BLOCKED', 'regime': g['regime'], 'risk': r, 'candidates': results}
+        return {'action': {'type': 'REMOVE_AND_HOLD' if s['bins'] else 'NO_LP'}, 'reason': 'RISK_BLOCKED', 'regime': g['regime'], 'flags': g['flags'], 'risk': r, 'candidates': results}
     best = select_by_utility(results, base, eff_c, require_baseline=not s['bins'])
     assert best is not None
     if best['action']['type'] == 'REPOSITION' and rep_blocked:
@@ -1038,8 +1046,8 @@ def decide(s: dict[str, Any], c: dict[str, Any], mode: str='adaptive', allow_acq
         tot_l = sum((b['liquidity'] for b in s['bins']))
         if tot_l > EPS and sum((b['y'] for b in s['bins'])) / tot_l > 0.15:
             if (rem_cand := next((v for v in feasible if v['action']['type'] == 'REMOVE_AND_HOLD'), None)) is not None:
-                return {'action': rem_cand['action'], 'reason': 'DOWNTREND_BID_PROTECTION', 'regime': g['regime'], 'risk': r, 'selected': _mat(rem_cand), 'candidates': results}
-    return {'action': best['action'], 'reason': 'BASELINE_WINS_OR_MARGIN' if best is base else 'MAX_FEASIBLE_UTILITY', 'regime': g['regime'], 'risk': r, 'selected': _mat(best), 'candidates': results, 'effectiveHorizonSeconds': eval_c['forecastHorizonSeconds']}
+                return {'action': rem_cand['action'], 'reason': 'DOWNTREND_BID_PROTECTION', 'regime': g['regime'], 'flags': g['flags'], 'risk': r, 'selected': _mat(rem_cand), 'candidates': results}
+    return {'action': best['action'], 'reason': 'BASELINE_WINS_OR_MARGIN' if best is base else 'MAX_FEASIBLE_UTILITY', 'regime': g['regime'], 'flags': g['flags'], 'risk': r, 'selected': _mat(best), 'candidates': results, 'effectiveHorizonSeconds': eval_c['forecastHorizonSeconds']}
 @dataclass
 class ReplayResult:
     mode: str

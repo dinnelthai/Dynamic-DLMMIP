@@ -1,4 +1,5 @@
 import {createServer} from 'node:http';
+import {timingSafeEqual} from 'node:crypto';
 import {readdir,readFile,stat} from 'node:fs/promises';
 import {join,extname} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -17,9 +18,37 @@ function isValidBase58Pool(addr){
   if(typeof addr!=='string'||!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr.trim()))return false;
   try{return new PublicKey(addr.trim()).toBase58()===addr.trim();}catch{return false;}
 }
-export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',enableNetworkRpc=true,fetcher:optionsFetcher=fetch}={}){
-  const sessions=new Map(),marketCache=new Map(),poolMetaCache=new Map(),candleCache=new Map(),candleInFlight=new Map(),liveSlotTicks=new Map(),externalCache=new Map(),autoSseClients=new Set();
+function extractFocusPoolPart(raw){
+  if(typeof raw!=='string'||!raw.trim())return null;
+  const s=raw.trim(),idx=s.indexOf(':');
+  return idx>=0?s.slice(idx+1):s;
+}
+function isLoopbackHost(hostHeader){
+  const h=String(hostHeader||'').trim().toLowerCase().replace(/^\[([^\]]+)\](?::\d+)?$/,'$1').replace(/:\d+$/,'');
+  return h==='127.0.0.1'||h==='localhost'||h==='::1';
+}
+function safeTokenEquals(a,b){
+  if(typeof a!=='string'||typeof b!=='string'||!a||!b)return false;
+  const ba=Buffer.from(a,'utf8'),bb=Buffer.from(b,'utf8');
+  return ba.length===bb.length&&timingSafeEqual(ba,bb);
+}
+export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',enableNetworkRpc=true,authToken=process.env.COCKPIT_AUTH_TOKEN||'',fetcher:optionsFetcher=fetch}={}){
+  const sessions=new Map(),marketCache=new Map(),poolMetaCache=new Map(),candleCache=new Map(),candleInFlight=new Map(),liveSlotTicks=new Map(),externalCache=new Map(),autoSseClients=new Set(),rpcIpLimits=new Map();
+  const MAX_SSE_CLIENTS=32,SEC_HEADERS={'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'};
   const setBounded=(map,key,val,limit)=>{if(map.has(key))map.delete(key);map.set(key,val);while(map.size>limit)map.delete(map.keys().next().value);};
+  function allowRpcByIp(req){
+    const ip=String(req.headers?.['x-forwarded-for']||req.socket?.remoteAddress||'local').split(',')[0].trim();
+    const now=Date.now(),cur=rpcIpLimits.get(ip);
+    if(!cur||now-cur.winStart>60000){setBounded(rpcIpLimits,ip,{winStart:now,count:1},256);return true;}
+    if(cur.count>=20)return false;
+    cur.count++;return true;
+  }
+  function isAuthorized(req,url){
+    if(!authToken)return true;
+    const authHdr=String(req.headers?.authorization||''),bearer=authHdr.startsWith('Bearer ')?authHdr.slice(7).trim():'';
+    const hdrTok=String(req.headers?.['x-cockpit-token']||'').trim(),qTok=String(url.searchParams.get('token')||'').trim();
+    return safeTokenEquals(bearer,authToken)||safeTokenEquals(hdrTok,authToken)||safeTokenEquals(qTok,authToken);
+  }
   const logger=createAutopilotLogger({dataDir});
   const directFetcher=createDirectOnChainFetcher({idlPath,rpcUrl,fetcher:optionsFetcher,onDiagnostic:ev=>logger.logEvent(ev.type,ev)});
   function getSession(pool){
@@ -108,8 +137,8 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
     return {pool,timeframe:tf,source:'MAINNET_RPC_SLOT_OBSERVED',unitAligned:true,candles:[...bucketMap.values()].sort((a,b)=>a.timestamp-b.timestamp)}; }
   function stitchLiveCandle(payload,market,stepSec){
     if(!payload.candles.length)return buildObservedSlotCandles(payload.pool,payload.timeframe,stepSec,market);
-    let unitScale=payload.frozenUnitScale;
-    const rawLast=payload.candles[payload.candles.length-1];
+    let unitScale=payload.frozenUnitScale,inverted=Boolean(payload.frozenInverted);
+    const rawLast=payload.candles[payload.candles.length-1],nowSec=Math.floor(Date.now()/1000);
     if(unitScale==null&&market&&market.activePrice>0&&rawLast?.close>0){
       const ticks=liveSlotTicks.get(payload.pool)??[];
       let matchedTick=null,bestDt=Infinity;
@@ -118,12 +147,25 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
         if(dt<=stepSec&&dt<bestDt&&t.price>0){bestDt=dt;matchedTick=t;}
       }
       const refPrice=matchedTick?.price??market.activePrice;
-      const ratio=rawLast.close/refPrice;
-      unitScale=(ratio>5||ratio<0.2)?(refPrice/rawLast.close):1;
-      payload.frozenUnitScale=unitScale;
+      const ratio=rawLast.close/refPrice,invProd=rawLast.close*refPrice;
+      if((ratio>5||ratio<0.2)&&Math.abs(invProd-1)<0.25){
+        inverted=true;unitScale=1;
+      }else{
+        unitScale=(ratio>5||ratio<0.2)?(refPrice/rawLast.close):1;
+      }
+      if(matchedTick||Math.abs(nowSec-rawLast.timestamp)<=Math.max(stepSec*6,3600)){
+        payload.frozenUnitScale=unitScale;
+        payload.frozenInverted=inverted;
+      }
     }
     if(!(unitScale>0))unitScale=1;
-    let candles=payload.candles.map(c=>({...c,open:c.open*unitScale,high:c.high*unitScale,low:c.low*unitScale,close:c.close*unitScale}));
+    let candles=payload.candles.map(c=>{
+      if(inverted){
+        const o=1/c.open,cl=1/c.close,hi=1/c.low,lo=1/c.high;
+        return {...c,open:o*unitScale,high:hi*unitScale,low:lo*unitScale,close:cl*unitScale};
+      }
+      return {...c,open:c.open*unitScale,high:c.high*unitScale,low:c.low*unitScale,close:c.close*unitScale};
+    });
     if(market&&market.activePrice>0){
       const mergePrice=(sec,px)=>{
         if(!(px>0))return;
@@ -146,7 +188,10 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
     const job=(async()=>{
       try{
         const raw=await fetchIndexedJson(`/pools/${pool}/ohlcv?timeframe=${tf}&start_time=${start}&end_time=${end}`,{fetcher:optionsFetcher});
-        const rows=Array.isArray(raw?.data)?raw.data.filter(c=>Number.isFinite(c?.open)&&Number.isFinite(c?.close)&&c?.low>0).sort((a,b)=>a.timestamp-b.timestamp):[];
+        const rows=Array.isArray(raw?.data)?raw.data
+          .map(c=>({...c,timestamp:c?.timestamp>1e12?Math.floor(c.timestamp/1000):c?.timestamp}))
+          .filter(c=>Number.isFinite(c?.timestamp)&&c.timestamp>0&&Number.isFinite(c?.open)&&c.open>0&&Number.isFinite(c?.high)&&c.high>0&&Number.isFinite(c?.low)&&c.low>0&&Number.isFinite(c?.close)&&c.close>0)
+          .sort((a,b)=>a.timestamp-b.timestamp):[];
         const payload={pool,timeframe:tf,source:'METEORA_DATAPI',candles:rows};
         setBounded(candleCache,key,{at:Date.now(),payload},128);
         return payload;
@@ -180,29 +225,61 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
     }; }
   const hunter=createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch,primePoolHint:directFetcher.primePoolHint,listLocalPools:listAvailablePools,fetchCandles,enableNetworkRpc,enableEconomicRebalanceGate:process.env.ENABLE_ECONOMIC_REBALANCE_GATE!=='0',enableAskRecovery:process.env.ENABLE_ASK_RECOVERY==='1',logger,fetcher:optionsFetcher});
   let watcherTimer=null;
+  function dropSseClient(c){
+    if(c.hb){clearInterval(c.hb);c.hb=null;}
+    autoSseClients.delete(c);
+  }
   function broadcastAutoSse(){
     if(!autoSseClients.size)return;
+    const byFocus=new Map();
     for(const c of autoSseClients){
-      hunter.getDashboardPayload(c.focusPool,{allowNetworkFetch:false}).then(p=>c.res.write(`event: warroom\ndata: ${JSON.stringify(p)}\n\n`)).catch(()=>autoSseClients.delete(c)); }
+      if(c.res.destroyed||c.res.writableEnded){dropSseClient(c);continue;}
+      const fk=c.focusPool||'';
+      let pPromise=byFocus.get(fk);
+      if(!pPromise){
+        pPromise=hunter.getDashboardPayload(c.focusPool,{allowNetworkFetch:false}).then(p=>`event: warroom\ndata: ${JSON.stringify(p)}\n\n`);
+        byFocus.set(fk,pPromise);
+      }
+      pPromise.then(msg=>{
+        if(c.res.destroyed||c.res.writableEnded){dropSseClient(c);return;}
+        const ok=c.res.write(msg);
+        if(ok===false&&c.res.writableLength>2*1024*1024){try{c.res.end();}catch{}dropSseClient(c);}
+      }).catch(()=>{dropSseClient(c);});
+    }
   }
   function startWatcher(){if(!watcherTimer){void hunter.startLoop();watcherTimer=setInterval(broadcastAutoSse,2500);}}
   function stopWatcher(){
     hunter.stopLoop(); if(watcherTimer){clearInterval(watcherTimer);watcherTimer=null;}
-    for(const c of autoSseClients){try{c.res.end();}catch{}}
+    for(const c of [...autoSseClients]){if(c.hb){clearInterval(c.hb);c.hb=null;}try{c.res.end();}catch{}}
     autoSseClients.clear(); }
+  async function shutdown(){
+    stopWatcher();
+    await hunter.flushShutdown();
+    await logger.flush();
+  }
   async function readJsonBody(req){
-    const chunks=[];let total=0; for await(const chunk of req){total+=chunk.length;if(total>256*1024)throw new Error('PAYLOAD_TOO_LARGE');chunks.push(chunk);}
-    return chunks.length?JSON.parse(Buffer.concat(chunks).toString('utf8')):{}; }
+    const chunks=[];let total=0; for await(const chunk of req){total+=chunk.length;if(total>256*1024){const e=new Error('PAYLOAD_TOO_LARGE');e.statusCode=413;e.code='PAYLOAD_TOO_LARGE';throw e;}chunks.push(chunk);}
+    if(!chunks.length)return {};
+    let parsed;
+    try{parsed=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{const e=new Error('INVALID_JSON');e.statusCode=400;e.code='INVALID_JSON';throw e;}
+    if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)){const e=new Error('INVALID_JSON_OBJECT');e.statusCode=400;e.code='INVALID_JSON_OBJECT';throw e;}
+    return parsed; }
   function sendJson(res,status,payload,extraHeaders={}){
-    res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...extraHeaders});
+    res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...SEC_HEADERS,...extraHeaders});
     res.end(JSON.stringify(payload)); }
   async function handler(req,res){
     try{
-      if(req.method==='POST'&&req.headers?.origin){
-        try{if(new URL(req.headers.origin).host!==req.headers.host){sendJson(res,403,{error:'CROSS_ORIGIN_FORBIDDEN'});return;}}
-        catch{sendJson(res,403,{error:'CROSS_ORIGIN_FORBIDDEN'});return;}
+      const url=new URL(req.url||'/','http://127.0.0.1'),path=url.pathname.replace(/^\/dlmm(?=\/|$)/,'')||'/';
+      const authorized=isAuthorized(req,url);
+      if(req.method==='POST'){
+        if(req.headers?.origin){
+          try{if(new URL(req.headers.origin).host!==req.headers.host){sendJson(res,403,{error:'CROSS_ORIGIN_FORBIDDEN'});return;}}
+          catch{sendJson(res,403,{error:'CROSS_ORIGIN_FORBIDDEN'});return;}
+        }else if(!isLoopbackHost(req.headers?.host)&&!authorized){
+          sendJson(res,403,{error:'ORIGIN_REQUIRED'});return;
+        }
       }
-      const url=new URL(req.url||'/','http://127.0.0.1'),path=url.pathname.replace(/^\/dlmm(?=\/|$)/,'')||'/'; if(req.method==='GET'&&path==='/health'){
+      if(req.method==='GET'&&path==='/health'){
         const d=await hunter.getDashboardPayload(null,{allowNetworkFetch:false});
         sendJson(res,200,{
           ok:true,service:'autoresearch-dlmm-cockpit',mode:d.summary.mode,
@@ -223,32 +300,51 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
         return; }
       if(req.method==='GET'&&(path==='/'||path==='/index.html')){
         const html=await readFile(join(COCKPIT_DIR,'public','index.html'));
-        res.writeHead(200,{'Content-Type':MIME['.html'],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(html);return; }
+        res.writeHead(200,{'Content-Type':MIME['.html'],'Cache-Control':'no-store',...SEC_HEADERS,'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"});res.end(html);return; }
       if(req.method==='GET'&&path.startsWith('/assets/')){
         const name=path.slice(8);if(!/^[a-zA-Z0-9._-]+$/.test(name)){sendJson(res,404,{error:'ASSET_NOT_FOUND'});return;}
-        const bytes=await readFile(join(COCKPIT_DIR,'public',name));
-        res.writeHead(200,{'Content-Type':MIME[extname(name)]||'application/octet-stream','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(bytes);return;
+        try{
+          const bytes=await readFile(join(COCKPIT_DIR,'public',name));
+          res.writeHead(200,{'Content-Type':MIME[extname(name)]||'application/octet-stream','Cache-Control':'no-store',...SEC_HEADERS});res.end(bytes);return;
+        }catch(e){if(e?.code==='ENOENT'||e?.code==='EISDIR'){sendJson(res,404,{error:'ASSET_NOT_FOUND'});return;}throw e;}
       }
       if(req.method==='GET'&&path==='/api/cockpit/autopilot'){
-        const focusArg=url.searchParams.get('focus')||null;
-        sendJson(res,200,await hunter.getDashboardPayload(focusArg,{allowNetworkFetch:Boolean(focusArg)}));return; }
+        const rawFocus=url.searchParams.get('focus')||null,focusPoolPart=extractFocusPoolPart(rawFocus);
+        if(rawFocus&&!isValidBase58Pool(focusPoolPart)){sendJson(res,400,{error:'INVALID_FOCUS_POOL'});return;}
+        const allowRpc=Boolean(focusPoolPart)&&allowRpcByIp(req);
+        sendJson(res,200,await hunter.getDashboardPayload(rawFocus,{allowNetworkFetch:allowRpc}));return; }
       if(req.method==='GET'&&path==='/api/cockpit/autopilot-stream'){
-        const focusPool=url.searchParams.get('focus')||null;
-        res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store, no-transform',Connection:'keep-alive','X-Accel-Buffering':'no'});
-        const client={res,focusPool};autoSseClients.add(client);
-        res.write(`event: warroom\ndata: ${JSON.stringify(await hunter.getDashboardPayload(focusPool,{allowNetworkFetch:false}))}\n\n`);
-        const hb=setInterval(()=>{try{res.write(': heartbeat\n\n');}catch{clearInterval(hb);autoSseClients.delete(client);}},15000);
-        req.on?.('close',()=>{clearInterval(hb);autoSseClients.delete(client);}); return; }
+        if(autoSseClients.size>=MAX_SSE_CLIENTS){sendJson(res,503,{error:'TOO_MANY_SSE_CLIENTS'});return;}
+        const rawFocus=url.searchParams.get('focus')||null,focusPoolPart=extractFocusPoolPart(rawFocus);
+        if(rawFocus&&!isValidBase58Pool(focusPoolPart)){sendJson(res,400,{error:'INVALID_FOCUS_POOL'});return;}
+        const payload=await hunter.getDashboardPayload(rawFocus,{allowNetworkFetch:false});
+        if(res.destroyed||res.writableEnded)return;
+        res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store, no-transform',Connection:'keep-alive','X-Accel-Buffering':'no',...SEC_HEADERS});
+        const client={res,focusPool:rawFocus,hb:null};autoSseClients.add(client);
+        res.write(`event: warroom\ndata: ${JSON.stringify(payload)}\n\n`);
+        client.hb=setInterval(()=>{if(res.destroyed||res.writableEnded){dropSseClient(client);return;}try{res.write(': heartbeat\n\n');}catch{dropSseClient(client);}},15000);
+        req.on?.('close',()=>dropSseClient(client));
+        res.on?.('close',()=>dropSseClient(client));
+        res.on?.('error',()=>dropSseClient(client));
+        return; }
       if(req.method==='POST'&&path==='/api/cockpit/autopilot-config'){
-        const body=await readJsonBody(req); if(body.focusPool)hunter.setFocusPool(String(body.focusPool));
+        if(!authorized){sendJson(res,401,{error:'UNAUTHORIZED'});return;}
+        const body=await readJsonBody(req);
+        if(body.focusPool!=null){
+          const fp=String(body.focusPool),part=extractFocusPoolPart(fp);
+          if(!isValidBase58Pool(part)){sendJson(res,400,{error:'INVALID_FOCUS_POOL'});return;}
+          hunter.setFocusPool(fp);
+        }
         if(body.forceRescan){await hunter.scanGlobalPools(true);await hunter.autonomousTick();}
         const dash=await hunter.getDashboardPayload(body.focusPool||null,{allowNetworkFetch:Boolean(body.focusPool)});broadcastAutoSse();sendJson(res,200,dash);return; }
       if(req.method==='GET'&&path==='/api/cockpit/dump'){
+        if(!authorized){sendJson(res,401,{error:'UNAUTHORIZED'});return;}
         const dump=await logger.buildDiagnosticDump(await hunter.getDashboardPayload(null,{allowNetworkFetch:false})),stamp=new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
         sendJson(res,200,dump,{'Content-Disposition':`attachment; filename="autoresearch-dlmm-sol-dump-${stamp}.json"`});return; }
       if(req.method==='GET'&&path==='/api/cockpit/dump-jsonl'){
+        if(!authorized){sendJson(res,401,{error:'UNAUTHORIZED'});return;}
         const raw=await logger.readRawEventsJsonl(),stamp=new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
-        res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-store','Content-Disposition':`attachment; filename="autoresearch-events-${stamp}.jsonl"`});res.end(raw);return;
+        res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-store',...SEC_HEADERS,'Content-Disposition':`attachment; filename="autoresearch-events-${stamp}.jsonl"`});res.end(raw);return;
       }
       if(req.method==='GET'&&path==='/api/cockpit/pools'){const pools=await listAvailablePools();sendJson(res,200,{pools,defaultPool:pools[0]?.pool??null});return;}
       if(req.method==='GET'&&path==='/api/cockpit/state'){
@@ -265,16 +361,28 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
         if(!isValidBase58Pool(pool)){sendJson(res,400,{error:'INVALID_POOL_ADDRESS'});return;}
         sendJson(res,200,await fetchCandles(pool,tf,await loadPoolMarket(pool)));return; }
       if(req.method==='POST'&&(path==='/api/cockpit/quote-spot'||path==='/api/cockpit/quote-lp')){
+        if(!authorized){sendJson(res,401,{error:'UNAUTHORIZED'});return;}
         const body=await readJsonBody(req);if(!isValidBase58Pool(body.pool)){sendJson(res,400,{error:'INVALID_POOL_ADDRESS'});return;}
         const market=await loadPoolMarket(body.pool);if(!market){sendJson(res,404,{error:'POOL_STATE_NOT_FOUND'});return;}
         sendJson(res,200,path.endsWith('-spot')?quoteSpotSwap(market,body):quoteLpDeposit(market,body));return; }
       sendJson(res,404,{error:'ROUTE_NOT_FOUND',path}); }catch(err){
-      logger.recordError(err.message||'HTTP_HANDLER_ERR'); sendJson(res,500,{error:err.message||'INTERNAL_SERVER_ERROR'}); }
+      if(err?.statusCode&&err?.code){sendJson(res,err.statusCode,{error:err.code});return;}
+      const errCode=err?.code||'INTERNAL_SERVER_ERROR';
+      logger.recordError(`HTTP_${errCode}`,null,err?.message?.slice(0,120)||null);
+      sendJson(res,500,{error:'INTERNAL_SERVER_ERROR'}); }
   }
-  return {handler,startWatcher,stopWatcher,stitchLiveCandle}; }
+  return {handler,startWatcher,stopWatcher,shutdown,stitchLiveCandle}; }
 const isMain=process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]; if(isMain){
   const {values}=parseArgs({options:{port:{type:'string',default:process.env.COCKPIT_PORT||'8791'},host:{type:'string',default:process.env.COCKPIT_HOST||'127.0.0.1'}}});
   const port=Number(values.port),host=values.host,app=createCockpitApp(); app.startWatcher();
   const server=createServer((req,res)=>{void app.handler(req,res);});
   server.listen(port,host,()=>console.log(`AutoResearch Pure-SOL Autonomous LP Arena: http://${host}:${port}`));
-  const shutdown=()=>{app.stopWatcher();server.close(()=>process.exit(0));}; process.on('SIGINT',shutdown);process.on('SIGTERM',shutdown); }
+  let closing=false;
+  const shutdown=async()=>{
+    if(closing)return;closing=true;
+    const forceTimer=setTimeout(()=>process.exit(1),8000);
+    forceTimer.unref?.();
+    try{await app.shutdown();}catch{}
+    server.close(()=>process.exit(0));
+  };
+  process.on('SIGINT',()=>{void shutdown();});process.on('SIGTERM',()=>{void shutdown();}); }

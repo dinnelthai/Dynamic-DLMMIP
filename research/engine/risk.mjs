@@ -26,6 +26,7 @@ function bidCap(s,c,p,unitBins=null){
   const r=risk(s,c,p),v=nav(s,p); if(r.violations.length||!(v>EPS))return 0; const stressP=p*(1-c.stressDrop),units=unitBins??[{id:null,y:1}];
   let quantity=0,stress=0; for(let i=0;i<units.length;i++){
     const u=units[i],up=u.id===null?p:price(c,u.id); quantity+=u.y/up;if(stressP<up)stress+=u.y*(1-stressP/up); }
+  if(!(quantity>0))return Math.max(0,s.wallet.y-c.minSolReserve);
   const ratioSlope=(1-c.maxInventoryRatio)*quantity*p+c.maxInventoryRatio;
   let cap=Math.min(s.wallet.y-c.minSolReserve,(c.maxInventoryTokens-r.postX)/quantity,(c.maxInventoryRatio*(r.postX*p+r.postY)-r.postX*p)/ratioSlope);
   if(r.exitExposure.status==="PROXY_ONLY")cap=Math.min(cap,r.exitExposure.prospectiveHeadroomSol/(quantity*p)); else if(s.market?.ref.valid)return 0;

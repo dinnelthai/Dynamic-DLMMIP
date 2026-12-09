@@ -12,6 +12,15 @@ function createSession(request,overrides={},mode="adaptive",options={}){
   assert(["adaptive","spot","curve","bid_ask","hybrid","asymmetric","hodl","sol_hold","manual"].includes(mode),"invalid mode");
   const staticMode=!["adaptive","hodl","sol_hold","manual"].includes(mode),streaming=options?.streaming===true; let lastDecision=-Infinity,staticAttempted=false;
   const maxHist=Math.max(c.regimeLookback+16,Number(options?.maxHistory)||600),maxLog=Math.max(32,Number(options?.maxLog)||64);
+  function recordBleedBucket(){
+    const m=s.market;if(!m?.ref?.valid||!Number.isFinite(m.t)||!(m.ref.price>0))return;
+    const min=Math.floor(m.t/60),p=m.ref.price;
+    if(!s._bleedBuckets)Object.defineProperty(s,"_bleedBuckets",{value:[],enumerable:false,writable:true,configurable:true});
+    const arr=s._bleedBuckets,last=arr[arr.length-1];
+    if(!last||last.min!==min)arr.push({min,maxP:p});
+    else if(p>last.maxP)last.maxP=p;
+    while(arr.length&&min-arr[0].min>31)arr.shift();
+  }
   function trimStreamingState(){
     if(!streaming)return;
     if(s.history.length>maxHist)s.history.splice(0,s.history.length-maxHist);
@@ -23,12 +32,27 @@ function createSession(request,overrides={},mode="adaptive",options={}){
     const f=syncFast(s);
     if(s.seen.length>512){s.seen.splice(0,s.seen.length-256);f.seenSet=new Set(s.seen);}
     const safeFillDrop=Math.min(f.markCursor,f.fillsTracked)-64;
-    if(safeFillDrop>128){s.fills.splice(0,safeFillDrop);f.markCursor-=safeFillDrop;f.fillsTracked-=safeFillDrop;}
-    if(s.marks.length>256&&f.marksTracked===s.marks.length){const drop=s.marks.length-128;s.marks.splice(0,drop);f.marksTracked-=drop;}
+    if(safeFillDrop>128){
+      const ev=s._evictedFills;
+      if(ev){
+        for(let i=0;i<safeFillDrop;i++){
+          const x=s.fills[i];ev.qSum+=x.q;ev.qpSum+=x.q*x.price;
+          if(x.reference!==null){ev.refQSum+=x.q;ev.refQRSum+=x.q*x.reference;ev.advSum+=x.q*(x.price-x.reference);}
+          else{ev.unQSum+=x.q;ev.unQPSum+=x.q*x.price;}
+          if(x.kind==="LP")ev.lpCnt++;
+        }
+      }
+      s.fills.splice(0,safeFillDrop);f.markCursor-=safeFillDrop;f.fillsTracked-=safeFillDrop;
+    }
+    if(s.marks.length>256&&f.marksTracked===s.marks.length){
+      const drop=s.marks.length-128;s.marks.splice(0,drop);f.marksTracked=s.marks.length;
+      f.bidCnt=0;f.bidNot=0;f.bidNet=0;f.askCnt=0;f.askNot=0;f.askNet=0;
+      for(const m of s.marks){if(m.side==="bid"){f.bidCnt++;f.bidNot+=m.notional;f.bidNet+=m.net;}else{f.askCnt++;f.askNot+=m.notional;f.askNet+=m.net;}}
+    }
   }
   if(mode==="hodl"||mode==="sol_hold"){release(s);claim(s);}
   function push(e){
-    event(s,c,e); const g=classify(s,c),rr=fresh(s,c)?risk(s,c,s.market.ref.price):null;
+    event(s,c,e); if(streaming)recordBleedBucket(); const g=classify(s,c),rr=fresh(s,c)?risk(s,c,s.market.ref.price):null;
     const emergency=mode==="adaptive"&&(!fresh(s,c)||g.regime==="STRESS"||g.flags.includes("HOLDER_CONCENTRATION")||!!rr?.violations.length);
     if(emergency&&s.pending&&["OPEN","ADD","REPOSITION"].includes(s.pending.action.type)){const op=s.pending;s.pending=null;s.receipts.push({id:op.id,t:e.t,action:op.action.type,status:"CANCELLED",reason:"RISK_OVERRIDE"});}
     executePending(s,c,e.t);
@@ -56,7 +80,7 @@ function createSession(request,overrides={},mode="adaptive",options={}){
     for(let i=0;i<curve.length;i++){
       if(i>0)capitalSeconds+=curve[i-1].nav*(curve[i].t-curve[i-1].t); if(curve[i].drawdown>maxDD)maxDD=curve[i].drawdown;
       if(curve[i].x>maxX)maxX=curve[i].x;if(curve[i].y<minY)minY=curve[i].y; }
-    const duration=curve.length?curve.at(-1).t-curve[0].t:0,timeWeightedNav=duration>0?capitalSeconds/duration:null; if(!copy)delete s._fast;
+    const duration=curve.length?curve.at(-1).t-curve[0].t:0,timeWeightedNav=duration>0?capitalSeconds/duration:null; if(!copy&&!streaming)delete s._fast;
     const res={source:"SYNTHETIC_OR_UNVERIFIED_NORMALIZED_EVENTS",calibrated:false,protocolExact:false,status,mode,entry:request.entry,report,liquidation:valid?liquidation(s,c):{status:"UNAVAILABLE",value:null},risk:valid?risk(s,c,m.ref.price):null,maxDrawdown:maxDD,avgObservedNav:avgCapital,timeWeightedNav,capitalSeconds,netPerSolHour:report&&capitalSeconds>0?report.pnl*3600/capitalSeconds:null,maxInventoryX:maxX,minObservedSol:minY,riskBreaches:s.riskLog.length,durationSeconds:duration,state:s,config:c};
     return copy?clone(res):res; }
   return {push,action,analyze,snapshot}; }

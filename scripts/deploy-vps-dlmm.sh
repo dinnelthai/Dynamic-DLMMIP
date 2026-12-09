@@ -11,16 +11,19 @@ fi
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VPS_HOST="root@198.84.126.51"
 REMOTE_DIR="/opt/autoresearch-dlmm"
-SSH_CMD="ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes"
+SSH_CMD="ssh -i $HOME/.ssh/id_ed25519 -o BatchMode=yes"
 RSYNC_SSH="ssh -i $HOME/.ssh/id_ed25519 -o BatchMode=yes"
 
 echo "==> [1/5] Preparing remote directory structure on $VPS_HOST:$REMOTE_DIR ..."
 $SSH_CMD "$VPS_HOST" "mkdir -p $REMOTE_DIR/data/raw $REMOTE_DIR/data/vendor $REMOTE_DIR/data/autopilot $REMOTE_DIR/scripts"
 
+echo "==> Stopping existing service before syncing & dependency install ..."
+$SSH_CMD "$VPS_HOST" "systemctl stop autoresearch-cockpit.service || true"
+
 if [[ "$RESET_ARENA" == "1" ]]; then
   STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-  echo "==> [Reset] Stopping service & archiving previous autopilot logs to archive-$STAMP ..."
-  $SSH_CMD "$VPS_HOST" "systemctl stop autoresearch-cockpit.service || true; mkdir -p $REMOTE_DIR/data/autopilot/archive-$STAMP; mv $REMOTE_DIR/data/autopilot/*.json* $REMOTE_DIR/data/autopilot/archive-$STAMP/ 2>/dev/null || true"
+  echo "==> [Reset] Archiving previous autopilot logs to archive-$STAMP ..."
+  $SSH_CMD "$VPS_HOST" "mkdir -p $REMOTE_DIR/data/autopilot/archive-$STAMP; mv $REMOTE_DIR/data/autopilot/*.json* $REMOTE_DIR/data/autopilot/archive-$STAMP/ 2>/dev/null || true"
 fi
 
 echo "==> [2/5] Syncing research engine, cockpit UI, pinned IDL & SDK tarball ..."
@@ -49,6 +52,8 @@ echo "==> [4/5] Configuring systemd service (autoresearch-cockpit.service) & Cad
 $SSH_CMD "$VPS_HOST" 'bash -s' <<'EOF'
 set -euo pipefail
 
+id -u dlmm >/dev/null 2>&1 || useradd --system --home-dir /opt/autoresearch-dlmm --shell /usr/sbin/nologin dlmm
+
 cat >/etc/systemd/system/autoresearch-cockpit.service <<'UNIT'
 [Unit]
 Description=AutoResearch DLMM Pure-SOL Autonomous Shadow Arena
@@ -57,6 +62,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=dlmm
+Group=dlmm
 WorkingDirectory=/opt/autoresearch-dlmm
 Environment=NODE_ENV=production
 Environment=NODE_OPTIONS=--max-old-space-size=384
@@ -67,10 +74,22 @@ ExecStart=/usr/bin/node /opt/autoresearch-dlmm/research/live/cockpit/cockpit-ser
 Restart=always
 RestartSec=4
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/autoresearch-dlmm/data
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+
+if [ ! -f /opt/autoresearch-dlmm/.env ] || ! grep -q '^COCKPIT_AUTH_TOKEN=' /opt/autoresearch-dlmm/.env; then
+  touch /opt/autoresearch-dlmm/.env
+  printf '\nCOCKPIT_AUTH_TOKEN=%s\n' "$(openssl rand -hex 24)" >> /opt/autoresearch-dlmm/.env
+fi
+chown root:dlmm /opt/autoresearch-dlmm/.env
+chmod 640 /opt/autoresearch-dlmm/.env
+chown -R dlmm:dlmm /opt/autoresearch-dlmm/data/autopilot
 
 systemctl daemon-reload
 systemctl enable autoresearch-cockpit.service
@@ -86,6 +105,8 @@ dlmm.flowgateai.com {
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
 		-Server
 	}
 

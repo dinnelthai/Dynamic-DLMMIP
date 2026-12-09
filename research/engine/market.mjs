@@ -67,6 +67,7 @@ function classify(s,c){
     const tNowH=fullH[hlen-1]?.t,pNowH=fullH[hlen-1]?.ref?.price; if(Number.isFinite(tNowH)&&Number.isFinite(pNowH)&&pNowH>0){
       let peakP=pNowH; for(let k=hlen-2;k>=0;k--){
         const tk=fullH[k]?.t;if(Number.isFinite(tk)&&tNowH-tk>1800)break; const pk=fullH[k]?.ref?.price;if(Number.isFinite(pk)&&pk>peakP)peakP=pk; }
+      if(Array.isArray(s._bleedBuckets)){for(const b of s._bleedBuckets)if(tNowH-b.min*60<=1800&&b.maxP>peakP)peakP=b.maxP;}
       const bleedTh=Math.max(0.065,Math.min(0.14,Math.max(2.6*c.trendLogReturnThreshold,8.0*(c.binStepBps/10000))));
       if(peakP>pNowH&&Math.log(pNowH/peakP) < -bleedTh){bleedStress=true;flags.push("SLOW_BLEED_STRESS");}
     }

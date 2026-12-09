@@ -21,15 +21,22 @@ function weights(n,shape,alpha,skew=0){
     const u=(i+1)/n,base=shape==="spot"?1/n:shape==="curve"?Math.exp(-3*u*u):shape==="bid_ask"?edge[i]/edgeSum:alpha/n+(1-alpha)*edge[i]/edgeSum;
     raw[i]=base*Math.exp(skew*u);total+=raw[i]; }
   const out=Object.freeze(raw.map(x=>x/total)); if(weightCache.size<2048)weightCache.set(ck,out); return out; }
+const _f64=new Float64Array(1),_u64=new BigUint64Array(_f64.buffer);
+function exactHuman(rawInt,scale){
+  if(rawInt<=0n)return 0;
+  let v=Number(rawInt)/scale;
+  if(BigInt(Math.floor(v*scale))<rawInt){_f64[0]=v;_u64[0]+=1n;v=_f64[0];}
+  return v;
+}
 function snapActiveBinInteger(actX,actY,raw){
   const xRaw=BigInt(raw.xRaw),yRaw=BigInt(raw.yRaw),sx=10**Number(raw.decimalsX),sy=10**Number(raw.decimalsY); if(xRaw<=0n&&yRaw<=0n)return [0,0];
-  if(xRaw===0n){const dy=BigInt(Math.floor(Math.max(0,actY)*sy));return [0,dy>0n?Number(dy)/sy:0];}
-  if(yRaw===0n){const dx=BigInt(Math.floor(Math.max(0,actX)*sx));return [dx>0n?Number(dx)/sx:0,0];}
+  if(xRaw===0n){const dy=BigInt(Math.floor(Math.max(0,actY)*sy));return [0,dy>0n?exactHuman(dy,sy):0];}
+  if(yRaw===0n){const dx=BigInt(Math.floor(Math.max(0,actX)*sx));return [dx>0n?exactHuman(dx,sx):0,0];}
   const dxLim=BigInt(Math.floor(Math.max(0,actX)*sx)),dyLim=BigInt(Math.floor(Math.max(0,actY)*sy)); if(dxLim<=0n||dyLim<=0n)return [0,0]; let dx,dy;
   if(dxLim*yRaw<=dyLim*xRaw){dx=dxLim;dy=(dx*yRaw+xRaw/2n)/xRaw;if(dy>dyLim)dy=dyLim;}
   else{dy=dyLim;dx=(dy*xRaw+yRaw/2n)/yRaw;if(dx>dxLim)dx=dxLim;}
   const diff=dx*yRaw>=dy*xRaw?dx*yRaw-dy*xRaw:dy*xRaw-dx*yRaw,tol=xRaw>=yRaw?xRaw:yRaw; if(dx<=0n||dy<=0n||diff>tol)return [0,0];
-  return [Number(dx)/sx,Number(dy)/sy]; }
+  return [exactHuman(dx,sx),exactHuman(dy,sy)]; }
 function capBinsToPoolLiquidity(bins,poolBins,c,mid,activeBinRaw=null,blockedBins=null){
   if(!bins.length||!poolBins)return bins; let hasPool=false;for(const _ in poolBins){hasPool=true;break;}
   if(!hasPool)return bins; const blocked=blockedBins?new Set(blockedBins):null,maxRatio=Math.min(c.maxBinShare,.10);

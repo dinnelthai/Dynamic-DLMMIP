@@ -18,7 +18,14 @@ const target = process.argv[2] ? resolve(process.argv[2]) : defaultTarget;
 const FAST_IMPL = `'use strict';
 Object.defineProperty(exports, "__esModule", { value: true });
 
-function toBigIntLE(buf) {
+function asBuf(buf) {
+  if (Buffer.isBuffer(buf)) return buf;
+  if (ArrayBuffer.isView(buf)) return Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
+  throw new TypeError('Expected Buffer or Uint8Array');
+}
+
+function toBigIntLE(rawBuf) {
+  const buf = asBuf(rawBuf);
   const len = buf.length;
   if (len === 0) return 0n;
   if (len === 8) return buf.readBigUInt64LE(0);
@@ -36,7 +43,8 @@ function toBigIntLE(buf) {
 }
 exports.toBigIntLE = toBigIntLE;
 
-function toBigIntBE(buf) {
+function toBigIntBE(rawBuf) {
+  const buf = asBuf(rawBuf);
   const len = buf.length;
   if (len === 0) return 0n;
   if (len === 8) return buf.readBigUInt64BE(0);
@@ -54,7 +62,15 @@ function toBigIntBE(buf) {
 }
 exports.toBigIntBE = toBigIntBE;
 
+function checkWidthAndSign(num, width) {
+  if (!Number.isInteger(width) || width < 0) throw new RangeError('Invalid byte width');
+  if (typeof num !== 'bigint') num = BigInt(num);
+  if (num < 0n) throw new RangeError('Negative BigInt not supported for unsigned buffer');
+  return num;
+}
+
 function toBufferLE(num, width) {
+  num = checkWidthAndSign(num, width);
   if (width === 8) {
     const out = Buffer.allocUnsafe(8);
     out.writeBigUInt64LE(BigInt.asUintN(64, num), 0);
@@ -77,6 +93,7 @@ function toBufferLE(num, width) {
 exports.toBufferLE = toBufferLE;
 
 function toBufferBE(num, width) {
+  num = checkWidthAndSign(num, width);
   if (width === 8) {
     const out = Buffer.allocUnsafe(8);
     out.writeBigUInt64BE(BigInt.asUintN(64, num), 0);

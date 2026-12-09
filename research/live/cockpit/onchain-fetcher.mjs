@@ -1,7 +1,7 @@
 import {readFile} from 'node:fs/promises';
 import anchor from '@coral-xyz/anchor';
 import {PublicKey} from '@solana/web3.js';
-import {TOKEN_PROGRAM_ID,TOKEN_2022_PROGRAM_ID,unpackMint} from '@solana/spl-token';
+import {TOKEN_PROGRAM_ID,TOKEN_2022_PROGRAM_ID,unpackMint,getTransferFeeConfig,getTransferHook,getPermanentDelegate,getNonTransferable} from '@solana/spl-token';
 import {createReadRpc} from '../rpc-read.mjs';
 import sdk,{binIdToBinArrayIndex,deriveBinArray,deriveBinArrayBitmapExtension,getBinArrayLowerUpperBinId} from '../sdk-runtime.mjs';
 import {PROGRAM} from '../inspect-pool.mjs';
@@ -25,7 +25,8 @@ function estimateCenterArrayIndex({currentPrice,binStep,decimalsX=6,decimalsY=9}
 }
 export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',fetcher=fetch,concurrency=3,spacingMs=150,timeoutMs=7500,onDiagnostic=()=>{}}={}){
   let coder=null,rpcLanes=null,laneCursor=0,reqId=1,totalRpcCalls=0,totalBatchCalls=0;
-  const cache=new Map(),inFlight=new Map(),metaHints=new Map(),mintMetaCache=new Map(CANONICAL_MINTS);
+  const cache=new Map(),inFlight=new Map(),metaHints=new Map(),mintMetaCache=new Map(CANONICAL_MINTS),badPoolCache=new Map();
+  const setBounded=(map,key,val,limit)=>{if(map.has(key))map.delete(key);map.set(key,val);while(map.size>limit)map.delete(map.keys().next().value);};
   async function ensureInit(){
     if(!coder){
       let idlObj=null;
@@ -57,9 +58,12 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
     const oracle=pair.oracle?new PublicKey(pair.oracle).toBase58():null;
     const baseFactor=Number(p.base_factor??10000),baseFeePowerFactor=Number(p.base_fee_power_factor??0);
     const variableFeeControl=Number(p.variable_fee_control??0),rawVolatilityAccumulator=Number(vp.volatility_accumulator??0),protocolShare=Number(p.protocol_share??500);
+    const collectFeeMode=Number(p.collect_fee_mode??0),filterPeriod=Number(p.filter_period??0),decayPeriod=Number(p.decay_period??0),reductionFactor=Number(p.reduction_factor??0),maxVolatilityAccumulator=Number(p.max_volatility_accumulator??0);
+    const volatilityReference=Number(vp.volatility_reference??0),indexReference=Number(vp.index_reference??activeId);
     const volatilityAccumulator=computeEffectiveVolatilityAccumulator(p,vp,activeId,nowSec);
     const rate=K.feeRate({binStep:BigInt(binStep),baseFactor:BigInt(baseFactor),baseFeePowerFactor:BigInt(baseFeePowerFactor),variableFeeControl:BigInt(variableFeeControl),volatilityAccumulator:BigInt(volatilityAccumulator)});
-    return {activeId,binStep,mintX,mintY,vaultX,vaultY,oracle,feeParams:{baseFactor,baseFeePowerFactor,variableFeeControl,volatilityAccumulator,rawVolatilityAccumulator,protocolShare,oracle,baseFeeBps:Number(rate.base)/1e5,variableFeeBps:Number(rate.variable)/1e5,totalFeeBps:Number(rate.total)/1e5,feeRateRaw:rate.total.toString()}};
+    const totalFeeBps=Number(rate.total)/1e5,baseFeeBps=Math.min(totalFeeBps,Number(rate.base)/1e5),variableFeeBps=Math.max(0,totalFeeBps-baseFeeBps);
+    return {activeId,binStep,mintX,mintY,vaultX,vaultY,oracle,feeParams:{baseFactor,baseFeePowerFactor,variableFeeControl,volatilityAccumulator,rawVolatilityAccumulator,volatilityReference,indexReference,filterPeriod,decayPeriod,reductionFactor,maxVolatilityAccumulator,collectFeeMode,protocolShare,oracle,baseFeeBps,variableFeeBps,totalFeeBps,feeRateRaw:rate.total.toString()}};
   }
   function deriveNearbyArrays(poolKey,centerIdx){
     const out=[]; for(let off=-2;off<=2;off++)out.push({index:centerIdx+off,address:deriveBinArray(poolKey,new BN(centerIdx+off),PROGRAM)[0].toBase58()});
@@ -68,24 +72,34 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
   function cacheMintAccount(mintStr,rec,fallbackDecimals){
     const hit=mintMetaCache.get(mintStr);
     if(hit)return hit;
-    if(!rec)return {decimals:fallbackDecimals,tokenProgramId:CLASSIC_TOKEN_STR,provisional:true};
+    if(!rec)return {decimals:fallbackDecimals,tokenProgramId:CLASSIC_TOKEN_STR,transferFeeBps:0,hasTransferHook:false,hasPermanentDelegate:false,isNonTransferable:false,provisional:true};
     const is2022=rec.owner.equals(TOKEN_2022_PROGRAM_ID);
     const prog=is2022?TOKEN_2022_PROGRAM_ID:TOKEN_PROGRAM_ID;
     try{
-      const dec=unpackMint(new PublicKey(mintStr),rec,prog).decimals;
-      const meta={decimals:dec,tokenProgramId:is2022?TOKEN_2022_STR:CLASSIC_TOKEN_STR};
-      mintMetaCache.set(mintStr,meta);
-      if(mintMetaCache.size>512)mintMetaCache.delete(mintMetaCache.keys().next().value);
+      const unpacked=unpackMint(new PublicKey(mintStr),rec,prog);
+      let transferFeeBps=0,hasTransferHook=false,hasPermanentDelegate=false,isNonTransferable=false;
+      if(is2022){
+        try{
+          const tfc=getTransferFeeConfig(unpacked);
+          const feeObj=tfc?.newerTransferFee??tfc?.olderTransferFee;
+          if(feeObj&&Number.isFinite(Number(feeObj.transferFeeBasisPoints)))transferFeeBps=Math.max(0,Number(feeObj.transferFeeBasisPoints));
+        }catch{}
+        try{hasTransferHook=Boolean(getTransferHook(unpacked)?.programId&&!getTransferHook(unpacked).programId.equals(PublicKey.default));}catch{}
+        try{hasPermanentDelegate=Boolean(getPermanentDelegate(unpacked)?.delegate&&!getPermanentDelegate(unpacked).delegate.equals(PublicKey.default));}catch{}
+        try{isNonTransferable=Boolean(getNonTransferable(unpacked));}catch{}
+      }
+      const meta={decimals:unpacked.decimals,tokenProgramId:is2022?TOKEN_2022_STR:CLASSIC_TOKEN_STR,transferFeeBps,hasTransferHook,hasPermanentDelegate,isNonTransferable};
+      setBounded(mintMetaCache,mintStr,meta,512);
       return meta;
     }catch{
-      return {decimals:fallbackDecimals,tokenProgramId:is2022?TOKEN_2022_STR:CLASSIC_TOKEN_STR,provisional:true};
+      return {decimals:fallbackDecimals,tokenProgramId:is2022?TOKEN_2022_STR:CLASSIC_TOKEN_STR,transferFeeBps:0,hasTransferHook:false,hasPermanentDelegate:false,isNonTransferable:false,provisional:true};
     }
   }
   function primePoolHint(pool,info={}){
     if(!pool||metaHints.has(pool))return;
     const centerIdx=estimateCenterArrayIndex({currentPrice:Number(info.currentPrice),binStep:Number(info.binStep),decimalsX:info.decimalsX??6,decimalsY:info.decimalsY??9});
     if(info.mintX&&info.mintY&&centerIdx!=null){
-      metaHints.set(pool,{mintX:info.mintX,mintY:info.mintY,decimalsXHint:info.decimalsX??6,decimalsYHint:info.decimalsY??9,centerIdx,provisional:true});
+      setBounded(metaHints,pool,{mintX:info.mintX,mintY:info.mintY,decimalsXHint:info.decimalsX??6,decimalsYHint:info.decimalsY??9,centerIdx,provisional:true},256);
     }
   }
   async function fetchMultiAccountMap(addresses){
@@ -142,6 +156,8 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
       pool,sequence:(prevHit?.market?.sequence??0)+1,slot,rawHash:`rpc-slot-${slot}`,receivedAt:now,ageSeconds:0,captureSource:'mainnet-rpc-direct',
       mintX:parsed.mintX,mintY:parsed.mintY,vaultX:parsed.vaultX,vaultY:parsed.vaultY,
       tokenProgramX:metaX.tokenProgramId,tokenProgramY:metaY.tokenProgramId,
+      transferFeeBpsX:metaX.transferFeeBps||0,transferFeeBpsY:metaY.transferFeeBps||0,
+      hasTransferHookX:Boolean(metaX.hasTransferHook),hasPermanentDelegateX:Boolean(metaX.hasPermanentDelegate),isNonTransferableX:Boolean(metaX.isNonTransferable),
       bitmapExtensionAddress:bitmapExtAddr,bitmapExtensionExists,
       decimalsX,decimalsY,quoteSymbol,binStep,activeId,activePrice:activeBin.price,activePriceQ64Raw:activeBin.priceQ64Raw,oracle:parsed.oracle,feeParams,
       totalPoolX:rawToHuman(totalPoolXRaw,decimalsX),totalPoolY:rawToHuman(totalPoolYRaw,decimalsY),exitDepthQuote,nearbyBins,binMap,recentChainTxs:[]
@@ -163,6 +179,8 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
         out.set(pool,hit.market);
         continue;
       }
+      const badAt=badPoolCache.get(pool);
+      if(badAt&&now0-badAt<30000)continue;
       if(inFlight.has(pool)){
         waitJobs.push(inFlight.get(pool).then(m=>{if(m)out.set(pool,m);}));
         continue;
@@ -207,19 +225,22 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
         let parsed;
         try{parsed=parseLbPair(accountMap.get(pool),Math.floor(Date.now()/1000));}catch(err){
           onDiagnostic({type:'RPC_SNAPSHOT_ERR',pool,durationMs:Date.now()-t0,error:err.message||'POOL_DECODE_FAILED'});
+          if(err?.message==='POOL_ACCOUNT_MISSING_OR_NOT_DLMM')setBounded(badPoolCache,pool,Date.now(),256);
           const stale=cache.get(pool)?.market??null;
-          if(stale)batchResults.set(pool,stale);
+          if(stale){batchResults.set(pool,stale);out.set(pool,stale);}
           continue;
         }
         parsedByPool.set(pool,parsed);
         const trueCenter=binIdToBinArrayIndex(new BN(parsed.activeId)).toNumber();
         const prevHint=metaHints.get(pool);
-        metaHints.set(pool,{mintX:parsed.mintX,mintY:parsed.mintY,vaultX:parsed.vaultX,vaultY:parsed.vaultY,decimalsXHint:prevHint?.decimalsXHint??6,decimalsYHint:prevHint?.decimalsYHint??9,centerIdx:trueCenter});
+        setBounded(metaHints,pool,{mintX:parsed.mintX,mintY:parsed.mintY,vaultX:parsed.vaultX,vaultY:parsed.vaultY,decimalsXHint:prevHint?.decimalsXHint??6,decimalsYHint:prevHint?.decimalsYHint??9,centerIdx:trueCenter},256);
         if(!mintMetaCache.has(parsed.mintX)&&!accountMap.has(parsed.mintX))secondPassAddrs.push(parsed.mintX);
         if(!mintMetaCache.has(parsed.mintY)&&!accountMap.has(parsed.mintY))secondPassAddrs.push(parsed.mintY);
         const needReshift=!plan.arraySpecs||Math.abs(trueCenter-plan.arraySpecs[2].index)>1;
         if(needReshift){
           plan.arraySpecs=deriveNearbyArrays(plan.poolKey,trueCenter);
+          secondPassAddrs.push(pool);
+          plan.refetchPairInPass2=true;
           for(const a of plan.arraySpecs)if(!accountMap.has(a.address))secondPassAddrs.push(a.address);
         }
         const checkExt=plan.arraySpecs.some(a=>a.index<INTERNAL_BITMAP_MIN||a.index>INTERNAL_BITMAP_MAX);
@@ -233,6 +254,12 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
         rpcCallsUsed+=pass2.calls;
         if(pass2.slot>latestSlot)latestSlot=pass2.slot;
         for(const [k,v] of pass2.map.entries())accountMap.set(k,v);
+        const pass2Sec=Math.floor(Date.now()/1000);
+        for(const [pool,plan] of poolPlans.entries()){
+          if(plan.refetchPairInPass2&&pass2.map.has(pool)){
+            try{parsedByPool.set(pool,parseLbPair(pass2.map.get(pool),pass2Sec));}catch{}
+          }
+        }
       }
       const nowDone=Date.now();
       for(const [pool,parsed] of parsedByPool.entries()){

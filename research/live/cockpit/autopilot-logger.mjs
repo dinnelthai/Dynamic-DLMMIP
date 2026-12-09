@@ -4,19 +4,22 @@ const MAX_LOG_BYTES=20*1024*1024,TAIL_READ_BYTES=512*1024;
 export function createAutopilotLogger({dataDir}){
   const baseDir=join(dataDir,'autopilot'); const eventsPath=join(baseDir,'events.jsonl'),eventsPrevPath=join(baseDir,'events.prev.jsonl');
   const tradesPath=join(baseDir,'trades.jsonl'),tradesPrevPath=join(baseDir,'trades.prev.jsonl'); const checkpointPath=join(baseDir,'checkpoint.json');
-  const errorStats=new Map(); let initialized=false,writeChain=Promise.resolve(),writesSinceCheck=0;
+  const errorStats=new Map(),writeCounts=new Map(); let initialized=false,writeChain=Promise.resolve();
   async function ensureDir(){if(!initialized){await mkdir(baseDir,{recursive:true,mode:0o700});initialized=true;}}
   async function rotateIfNeeded(path,prevPath){
     try{if((await stat(path)).size>MAX_LOG_BYTES)await rename(path,prevPath);}catch{}
   }
   function recordError(code,samplePool=null,detail=null){
     const key=String(code||'UNKNOWN_ERROR').slice(0,120),cur=errorStats.get(key),now=new Date().toISOString();
-    if(!cur)errorStats.set(key,{count:1,firstAt:now,lastAt:now,samplePool,detail});
-    else{cur.count++;cur.lastAt=now;if(samplePool)cur.samplePool=samplePool;if(detail)cur.detail=detail;}
+    if(!cur){
+      if(errorStats.size>=128)errorStats.delete(errorStats.keys().next().value);
+      errorStats.set(key,{count:1,firstAt:now,lastAt:now,samplePool,detail});
+    }else{cur.count++;cur.lastAt=now;if(samplePool)cur.samplePool=samplePool;if(detail)cur.detail=detail;}
   }
   function enqueueAppend(targetPath,prevPath,obj){
     const line=JSON.stringify({ts:new Date().toISOString(),epochMs:Date.now(),...obj})+'\n'; writeChain=writeChain.then(async()=>{
-      await ensureDir(); if(++writesSinceCheck>=150){writesSinceCheck=0;await rotateIfNeeded(targetPath,prevPath);}
+      await ensureDir(); const cnt=(writeCounts.get(targetPath)||0)+1; writeCounts.set(targetPath,cnt);
+      if(cnt>=150){writeCounts.set(targetPath,0);await rotateIfNeeded(targetPath,prevPath);}
       await appendFile(targetPath,line,{mode:0o600}); }).catch(()=>{}); }
   function logEvent(type,payload={}){
     if(type.endsWith('_ERR')||type==='ERROR'||payload.error)recordError(payload.error||type,payload.pool||null,payload.detail||null);
@@ -77,5 +80,6 @@ export function createAutopilotLogger({dataDir}){
   }
   async function readRawEventsJsonl(){
     await writeChain; const tail=await tailJsonl(eventsPath,5000); return tail.records.map(r=>JSON.stringify(r)).join('\n')+(tail.records.length?'\n':''); }
-  return {logEvent,logTrade,recordError,saveCheckpoint,loadCheckpoint,buildDiagnosticDump,readRawEventsJsonl};
+  async function flush(){await writeChain;}
+  return {logEvent,logTrade,recordError,saveCheckpoint,loadCheckpoint,buildDiagnosticDump,readRawEventsJsonl,flush};
 }

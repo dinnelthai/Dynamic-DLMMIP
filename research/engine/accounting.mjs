@@ -1,9 +1,11 @@
 import {EPS,assert,finite,price} from './numeric.mjs';
 function attachFast(s,init=null,nonEnum=true){
+  const ev=s._evictedFills;
   const f=init??{
     seenSet:new Set(s.seen),peakAdj:s.initialNav,markCursor:0,evalFast:false,sharedPoolBins:false,
-    qSum:0,qpSum:0,refQSum:0,refQRSum:0,advSum:0,unQSum:0,unQPSum:0,fillsTracked:0,
-    bidCnt:0,bidNot:0,bidNet:0,askCnt:0,askNot:0,askNet:0,lpCnt:0,marksTracked:0 };
+    qSum:ev?.qSum||0,qpSum:ev?.qpSum||0,refQSum:ev?.refQSum||0,refQRSum:ev?.refQRSum||0,advSum:ev?.advSum||0,
+    unQSum:ev?.unQSum||0,unQPSum:ev?.unQPSum||0,fillsTracked:0,
+    bidCnt:0,bidNot:0,bidNet:0,askCnt:0,askNot:0,askNet:0,lpCnt:ev?.lpCnt||0,marksTracked:0 };
   if(nonEnum)Object.defineProperty(s,"_fast",{value:f,enumerable:false,writable:true,configurable:true}); else s._fast=f; return f; }
 function syncFast(s){
   let f=s._fast;if(!f)f=attachFast(s); if(s.fills.length<f.fillsTracked||s.marks.length<f.marksTracked)f=attachFast(s,null,!f.evalFast);
@@ -29,6 +31,7 @@ function cloneForSim(s,{evalFast=false}={}){
     quality:evalFast?[]:s.quality.slice(), status:s.status, decisions:evalFast?[]:s.decisions.slice(), allowDispose:s.allowDispose,pool:s.pool,goal:s.goal,
     riskLog:evalFast?[]:s.riskLog.slice(), rebalanceTurnover:s.rebalanceTurnover }; if(s.lastRegime!==undefined)out.lastRegime=s.lastRegime;
   if(s.proxyMarkout!==undefined)out.proxyMarkout=s.proxyMarkout;
+  if(s._bleedBuckets)Object.defineProperty(out,"_bleedBuckets",{value:s._bleedBuckets,enumerable:false,writable:true,configurable:true});
   let qS=sf.qSum,qpS=sf.qpSum,rqS=sf.refQSum,rqrS=sf.refQRSum,advS=sf.advSum,uqS=sf.unQSum,uqpS=sf.unQPSum,lpC=sf.lpCnt; if(evalFast){
     for(let i=0;i<tailFills.length;i++){
       const x=tailFills[i];qS-=x.q;qpS-=x.q*x.price; if(x.reference!==null){rqS-=x.q;rqrS-=x.q*x.reference;advS-=x.q*(x.price-x.reference);}
@@ -68,7 +71,9 @@ function newState(request,c){
   const pendingFees={x:finite(request.pendingFeeX??0,"pendingFeeX"),y:finite(request.pendingFeeY??0,"pendingFeeY")};
   assert(request.entry==="position"||pendingFees.x+pendingFees.y===0,"pending fees require position");
   const s={wallet:{x,y},bins,pendingFees,feesEarned:{x:0,y:0},rewardsEarned:{x:0,y:0},poolBins:{},claimed:{x:0,y:0},fills:[],marks:[],market:null,history:[],baseline:{x:0,y:0},initialNav:0,externalFlows:0,cost:0,turnover:0,rebalances:0,receipts:[],pending:null,lastActionTime:-1e12,curve:[],seen:[],lastTime:-1,quality:[],status:bins.length?"OPEN":"FLAT",decisions:[],allowDispose:request.allowDispose===true,pool:request.pool??null,goal:request.goal??"balanced",riskLog:[],rebalanceTurnover:0};
-  s.baseline=balances(s);s.initialNav=nav(s,p);assert(s.initialNav>0,"initial capital must be positive"); attachFast(s);return s; }
+  s.baseline=balances(s);s.initialNav=nav(s,p);assert(s.initialNav>0,"initial capital must be positive");
+  Object.defineProperty(s,"_evictedFills",{value:{qSum:0,qpSum:0,refQSum:0,refQRSum:0,advSum:0,unQSum:0,unQPSum:0,lpCnt:0},enumerable:false,writable:true,configurable:true});
+  attachFast(s);return s; }
 function mature(s,c,m){
   if(!m.ref.valid)return; const f=syncFast(s); while(f.markCursor<s.fills.length){
     const x=s.fills[f.markCursor]; if(x.kind==="LP"&&!x.marked&&x.reference!==null)break; f.markCursor++; }
