@@ -119,16 +119,26 @@ export function quoteSpotSwap(market,{side='BUY',amountIn=0,slippageBps=50,walle
     amountOut:outHuman,minAmountOut:rawToHuman(minOutRaw,outDec),amountInRaw:totalInUsed.toString(),amountOutRaw:totalOut.toString(),minAmountOutRaw:minOutRaw.toString(),
     spotPrice,executionPrice:execPrice,priceImpactBps,totalExecutionCostBps,feeInHuman,feeInQuote,dynamicFeeBps:market.feeParams.totalFeeBps,
     binsCrossed:sweptBins.length,endBinId:sweptBins[sweptBins.length-1]?.binId??market.activeId,sweptBins,xray }; }
-export function quoteLpDeposit(market,{lowerBinId,upperBinId,shape='curve',solAmount=0,tokenAmount=0,autoBalance=true,slippageBps=100,walletAddress=null}){
+export function quoteLpDeposit(market,{lowerBinId,upperBinId,shape='curve',solAmount=0,tokenAmount=0,autoBalance=true,slippageBps=100,walletAddress=null,maxBinSharePct=null}){
   const lo=Math.trunc(Number(lowerBinId)),hi=Math.trunc(Number(upperBinId));
   if(!Number.isInteger(lo)||!Number.isInteger(hi)||hi<lo||hi-lo>69)return {feasible:false,reason:'单个 DLMM 仓位区间宽度需在 1–70 个 Bin 以内',bins:[]};
   let budgetY=Number(solAmount)||0,budgetX=Math.max(0,Number(tokenAmount)||0);
   if(budgetY<=0&&budgetX<=0)return {feasible:false,reason:'请输入拟投入的虚拟本金数量',bins:[]}; const bidIds=[],askIds=[];
   for(let id=lo;id<=hi;id++){if(id<=market.activeId)bidIds.push(id);if(id>=market.activeId)askIds.push(id);}
+  const capShareFrac=Number.isFinite(maxBinSharePct)&&maxBinSharePct>0&&maxBinSharePct<100?Math.min(0.95,(maxBinSharePct*0.98)/100):null;
+  const capRatio=capShareFrac!=null?capShareFrac/(1-capShareFrac):null;
+  const binCapSol=id=>{
+    if(capRatio==null)return Infinity;
+    const pb=market.binMap.get(id);
+    if(!pb||BigInt(pb.liquiditySupplyRaw||'0')<=0n)return Infinity;
+    return Math.max(0,(pb.valueInQuote||0)*capRatio);
+  };
   let autoSwapQuote=null; if(autoBalance&&market.activePrice>0){
     const totalNotionalSol=budgetY+budgetX*market.activePrice; if(totalNotionalSol<=0)return {feasible:false,reason:'可用净本金不足以配平建仓',bins:[]};
     const targetAskRatio=askIds.length===0?0:bidIds.length===0?1:askIds.length/(bidIds.length+askIds.length);
-    const deltaTokenValSol=totalNotionalSol*targetAskRatio-budgetX*market.activePrice; if(deltaTokenValSol>0.015&&budgetY>0.01&&askIds.length>0){
+    const askCapTotal=capRatio!=null?askIds.reduce((s,id)=>s+binCapSol(id),0):Infinity;
+    const desiredAskSol=Math.min(totalNotionalSol*targetAskRatio,askCapTotal);
+    const deltaTokenValSol=desiredAskSol-budgetX*market.activePrice; if(deltaTokenValSol>0.015&&budgetY>0.01&&askIds.length>0){
       const sq=quoteSpotSwap(market,{side:'BUY',amountIn:Math.min(budgetY*0.96,deltaTokenValSol),slippageBps});
       if(sq.feasible&&sq.amountOut>0){autoSwapQuote=sq;budgetY=Math.max(0,budgetY-sq.amountInUsed);budgetX+=sq.amountOut;}
     }else if(deltaTokenValSol < -0.015&&budgetX>0){
@@ -142,7 +152,53 @@ export function quoteLpDeposit(market,{lowerBinId,upperBinId,shape='curve',solAm
   const bidOrdered=[...bidIds].sort((a,b)=>b-a),askOrdered=[...askIds].sort((a,b)=>a-b);
   const allocMap=new Map();for(let id=lo;id<=hi;id++)allocMap.set(id,{binId:id,xHuman:0,yHuman:0});
   bidOrdered.forEach((id,idx)=>{allocMap.get(id).yHuman+=budgetY*bidWeights[idx];});
-  askOrdered.forEach((id,idx)=>{allocMap.get(id).xHuman+=budgetX*askWeights[idx];}); const rows=[];let totalXRaw=0n,totalYRaw=0n; for(let id=lo;id<=hi;id++){
+  askOrdered.forEach((id,idx)=>{allocMap.get(id).xHuman+=budgetX*askWeights[idx];});
+  if(capRatio!=null){
+    let excessY=0,excessX=0;
+    const capByBin=new Map(),pxByBin=new Map();
+    for(let id=lo;id<=hi;id++){
+      const item=allocMap.get(id),pb=market.binMap.get(id),px=pb?.price??q64ToHumanPrice(K.qPrice(id,BigInt(market.binStep)).toString(),market.decimalsX,market.decimalsY);
+      const cap=binCapSol(id); capByBin.set(id,cap); pxByBin.set(id,px);
+      const curVal=item.yHuman+item.xHuman*px;
+      if(Number.isFinite(cap)&&curVal>cap+1e-12){
+        const sc=cap/curVal,ny=item.yHuman*sc,nx=item.xHuman*sc;
+        excessY+=Math.max(0,item.yHuman-ny); excessX+=Math.max(0,item.xHuman-nx);
+        item.yHuman=ny; item.xHuman=nx;
+      }
+    }
+    const headroomOf=id=>{
+      const cap=capByBin.get(id),item=allocMap.get(id),px=pxByBin.get(id);
+      if(!Number.isFinite(cap))return 0;
+      return Math.max(0,cap-(item.yHuman+item.xHuman*px));
+    };
+    if(excessY>1e-9&&bidOrdered.length){
+      for(let pass=0;pass<4&&excessY>1e-9;pass++){
+        const cands=bidOrdered.filter(id=>headroomOf(id)>1e-9); if(!cands.length)break;
+        const capSum=cands.reduce((s,id)=>s+headroomOf(id),0); if(!(capSum>1e-9))break;
+        let used=0;
+        for(const id of cands){
+          const h=headroomOf(id),add=Math.min(h,excessY*(h/capSum));
+          if(add>1e-12){allocMap.get(id).yHuman+=add;used+=add;}
+        }
+        if(used<=1e-12)break;
+        excessY=Math.max(0,excessY-used);
+      }
+    }
+    if(excessX>1e-9&&askOrdered.length){
+      for(let pass=0;pass<4&&excessX>1e-9;pass++){
+        const cands=askOrdered.filter(id=>pxByBin.get(id)>0&&headroomOf(id)>1e-9); if(!cands.length)break;
+        const capXSum=cands.reduce((s,id)=>s+headroomOf(id)/pxByBin.get(id),0); if(!(capXSum>1e-12))break;
+        let used=0;
+        for(const id of cands){
+          const hX=headroomOf(id)/pxByBin.get(id),addX=Math.min(hX,excessX*(hX/capXSum));
+          if(addX>1e-12){allocMap.get(id).xHuman+=addX;used+=addX;}
+        }
+        if(used<=1e-12)break;
+        excessX=Math.max(0,excessX-used);
+      }
+    }
+  }
+  const rows=[];let totalXRaw=0n,totalYRaw=0n; for(let id=lo;id<=hi;id++){
     const item=allocMap.get(id),dxRaw=humanToRaw(item.xHuman,market.decimalsX),dyRaw=humanToRaw(item.yHuman,market.decimalsY);
     if(dxRaw<=0n&&dyRaw<=0n)continue; totalXRaw+=dxRaw;totalYRaw+=dyRaw; const pqStr=K.qPrice(id,BigInt(market.binStep)).toString();
     const poolBin=market.binMap.get(id)??{binId:id,priceQ64Raw:pqStr,price:q64ToHumanPrice(pqStr,market.decimalsX,market.decimalsY),amountXRaw:'0',amountYRaw:'0',liquiditySupplyRaw:'0',feeXPerTokenRaw:'0',feeYPerTokenRaw:'0',valueInQuote:0};
@@ -183,7 +239,7 @@ export function createCockpitSession({initialQuoteCapital=10,walletAddress=null}
       const anchorPrice=10**(market.decimalsX-market.decimalsY); if(!aiSession){
         const req={entry:'sol',pool:market.pool,meme:0,sol:initialCapital,initialPrice:openingPrice||market.activePrice,goal:'balanced',horizonSeconds:3600,allowDispose:false};
         const riskCfg={binStepBps:market.binStep,anchorPrice,referencePrice:market.activePrice,feeBps:Math.max(1,Math.min(9999,Math.round(market.feeParams.totalFeeBps))),maxLossSol:initialCapital*0.25,minSolReserve:Math.min(0.05,initialCapital*0.02),maxInventoryRatio:0.75,maxInventoryTokens:Math.max(100,(initialCapital/Math.max(1e-12,market.activePrice))*4),minDepthSol:Math.min(2,Math.max(0.1,market.exitDepthQuote*0.5)),executionDelaySeconds:0};
-        aiSession=Engine.createSession(req,riskCfg,'adaptive'); }
+        aiSession=Engine.createSession(req,riskCfg,'adaptive',{streaming:true}); }
       const rawSec=Math.floor((market.receivedAt||Date.now())/1000),tSec=rawSec>lastAiTimeSec?rawSec:lastAiTimeSec+1; lastAiTimeSec=tSec;aiTickSeq++;
       const poolBinsRows=[]; for(const b of market.nearbyBins)if(b.valueInQuote>1e-8)poolBinsRows.push({id:b.binId,externalLiquiditySol:b.valueInQuote});
       if(poolBinsRows.length)aiSession.push({type:'POOL_STATE',id:`cp-ps-${market.slot}-${aiTickSeq}`,t:tSec,bins:poolBinsRows});
@@ -196,7 +252,7 @@ export function createCockpitSession({initialQuoteCapital=10,walletAddress=null}
         const mmFee=(baseQty*(market.feeParams.totalFeeBps/10000))*(1-(market.feeParams.protocolShare||500)/10000);
         const activeExt=Math.max(0.01,market.binMap.get(market.activeId)?.valueInQuote||1);
         aiSession.push({type:'SWAP',id:`cp-sw-${market.slot}-${aiTickSeq}-${idx}`,t:tSec,bin:market.activeId,side:isBuy?'LP_SELL':'LP_BUY',baseQty,externalLiquiditySol:activeExt,mmFeeX:isBuy?0:mmFee,mmFeeY:isBuy?mmFee*px:0});
-      }); const analysis=aiSession.analyze(),snap=aiSession.snapshot();
+      }); const analysis=aiSession.analyze(),snap=aiSession.snapshot(false);
       const aiNav=Number.isFinite(snap?.report?.nav)?snap.report.nav:initialCapital,sel=analysis?.selected;
       const ids=sel?.allocation?.length?sel.allocation.map(b=>b.id):null;
       const recRange=ids?{lowerBinId:Math.min(...ids),upperBinId:Math.max(...ids),shape:sel.action?.spec?.shape??'curve'}:{lowerBinId:market.activeId-6,upperBinId:market.activeId+6,shape:'curve'};

@@ -19,14 +19,20 @@ function isValidBase58Pool(addr){
 }
 export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',enableNetworkRpc=true,fetcher:optionsFetcher=fetch}={}){
   const sessions=new Map(),marketCache=new Map(),poolMetaCache=new Map(),candleCache=new Map(),candleInFlight=new Map(),liveSlotTicks=new Map(),externalCache=new Map(),autoSseClients=new Set();
+  const setBounded=(map,key,val,limit)=>{if(map.has(key))map.delete(key);map.set(key,val);while(map.size>limit)map.delete(map.keys().next().value);};
   const logger=createAutopilotLogger({dataDir});
   const directFetcher=createDirectOnChainFetcher({idlPath,rpcUrl,fetcher:optionsFetcher,onDiagnostic:ev=>logger.logEvent(ev.type,ev)});
   function getSession(pool){
-    if(!sessions.has(pool))sessions.set(pool,createCockpitSession({initialQuoteCapital:10})); return sessions.get(pool); }
+    const hit=sessions.get(pool);
+    if(hit){sessions.delete(pool);sessions.set(pool,hit);return hit;}
+    const created=createCockpitSession({initialQuoteCapital:10});
+    setBounded(sessions,pool,created,24);
+    return created; }
   function recordRealSlotTick(market){
     if(!market?.pool||!(market.activePrice>0))return;
     const arr=liveSlotTicks.get(market.pool)??[],last=arr[arr.length-1],sec=Math.floor((market.receivedAt||Date.now())/1000);
-    if(!last||last.slot!==market.slot){arr.push({sec,slot:market.slot,price:market.activePrice});if(arr.length>720)arr.shift();liveSlotTicks.set(market.pool,arr);}
+    if(!last||last.slot!==market.slot){arr.push({sec,slot:market.slot,price:market.activePrice});if(arr.length>720)arr.shift();}
+    setBounded(liveSlotTicks,market.pool,arr,96);
   }
   async function findStateFile(pool){
     for(const sub of ['live','live-preview']){
@@ -36,15 +42,15 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
   async function loadPoolMarket(pool,{maxAgeMs=20000,allowNetworkFetch=true}={}){
     if(enableNetworkRpc){
       const rpcCached=directFetcher.getCached(pool); if(rpcCached&&rpcCached.ageSeconds*1000<=maxAgeMs)return rpcCached; if(allowNetworkFetch){
-        const live=await directFetcher.fetchLiveSnapshot(pool,{maxAgeMs}); if(live){recordRealSlotTick(live);getSession(pool).onMarketSnapshot(live);return live;}
+        const live=await directFetcher.fetchLiveSnapshot(pool,{maxAgeMs}); if(live){recordRealSlotTick(live);if(sessions.has(pool))sessions.get(pool).onMarketSnapshot(live);return live;}
       }
       return rpcCached&&rpcCached.ageSeconds<=Math.max(120,Math.ceil(maxAgeMs/1000))?rpcCached:null; }
     const found=await findStateFile(pool); if(!found)return null; const cached=marketCache.get(pool);
     if(cached&&cached.mtimeMs===found.mtimeMs&&cached.path===found.path)return cached.market; try{
       const localMarket=await decodeLiveMarketState(JSON.parse(await readFile(found.path,'utf8')),{rootDir,idlPath}); if(localMarket){
         localMarket.captureSource=found.source;localMarket.ageSeconds=0;
-        recordRealSlotTick(localMarket);marketCache.set(pool,{mtimeMs:found.mtimeMs,path:found.path,market:localMarket});
-        getSession(pool).onMarketSnapshot(localMarket);return localMarket; }
+        recordRealSlotTick(localMarket);setBounded(marketCache,pool,{mtimeMs:found.mtimeMs,path:found.path,market:localMarket},64);
+        if(sessions.has(pool))sessions.get(pool).onMarketSnapshot(localMarket);return localMarket; }
     }catch{}
     return null; }
   async function loadPoolMarketsBatch(poolSpecs,{maxAgeMs=20000,allowNetworkFetch=true}={}){
@@ -66,16 +72,16 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
     }
     const batchMap=await directFetcher.fetchBatchLiveSnapshots(entries,{maxAgeMs});
     for(const [pool,live] of batchMap.entries()){
-      if(live){recordRealSlotTick(live);getSession(pool).onMarketSnapshot(live);out.set(pool,live);}
+      if(live){recordRealSlotTick(live);out.set(pool,live);}
     }
     return out;
   }
   async function fetchPoolMeta(market){
     if(!market)return null; const hit=poolMetaCache.get(market.pool);if(hit&&Date.now()-hit.at<60000)return hit.info;
-    try{const info=await getPoolInfo(market);poolMetaCache.set(market.pool,{at:Date.now(),info});return info;}
+    try{const info=await getPoolInfo(market);setBounded(poolMetaCache,market.pool,{at:Date.now(),info},128);return info;}
     catch{
       const fb={pool:market.pool,tokenX:{mint:market.mintX,symbol:market.mintX.slice(0,4).toUpperCase(),name:'Token X',decimals:market.decimalsX},tokenY:{mint:market.mintY,symbol:market.quoteSymbol,name:market.quoteSymbol,decimals:market.decimalsY},tvl:null,volume24h:null,fees24h:null,dynamicFeePct:market.feeParams.totalFeeBps/100};
-      poolMetaCache.set(market.pool,{at:Date.now(),info:fb});return fb; }
+      setBounded(poolMetaCache,market.pool,{at:Date.now(),info:fb},128);return fb; }
   }
   async function listAvailablePools(){
     if(enableNetworkRpc)return []; const seen=new Set(),out=[]; for(const sub of ['live','live-preview']){
@@ -118,7 +124,7 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
         const raw=await fetchIndexedJson(`/pools/${pool}/ohlcv?timeframe=${tf}&start_time=${start}&end_time=${end}`,{fetcher:optionsFetcher});
         const rows=Array.isArray(raw?.data)?raw.data.filter(c=>Number.isFinite(c?.open)&&Number.isFinite(c?.close)&&c?.low>0).sort((a,b)=>a.timestamp-b.timestamp):[];
         const payload={pool,timeframe:tf,source:'METEORA_DATAPI',candles:rows};
-        candleCache.set(key,{at:Date.now(),payload});
+        setBounded(candleCache,key,{at:Date.now(),payload},128);
         return payload;
       }catch{return null;}
       finally{candleInFlight.delete(key);}
@@ -226,9 +232,10 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
         const market=await loadPoolMarket(pool);if(!market){sendJson(res,404,{error:'POOL_STATE_NOT_FOUND'});return;}
         const meta=enableNetworkRpc?await fetchPoolMeta(market):null; let ext=externalCache.get(market.mintX);
         if(enableNetworkRpc&&(!ext||Date.now()-ext.at>45000)){
-          try{ext={at:Date.now(),data:await observeExternalMarket({pool:market.pool,mint:market.mintX},{fetcher:optionsFetcher})};externalCache.set(market.mintX,ext);}catch{}
+          try{ext={at:Date.now(),data:await observeExternalMarket({pool:market.pool,mint:market.mintX},{fetcher:optionsFetcher})};setBounded(externalCache,market.mintX,ext,128);}catch{}
         }
-        sendJson(res,200,{market:serializePublicMarket(market,meta),external:ext?.data??null,session:getSession(pool).getPublicState(market)});return; }
+        const sess=getSession(pool);sess.onMarketSnapshot(market);
+        sendJson(res,200,{market:serializePublicMarket(market,meta),external:ext?.data??null,session:sess.getPublicState(market)});return; }
       if(req.method==='GET'&&path==='/api/cockpit/candles'){
         const pool=url.searchParams.get('pool'),tf=url.searchParams.get('tf')||'5m';
         if(!isValidBase58Pool(pool)){sendJson(res,400,{error:'INVALID_POOL_ADDRESS'});return;}

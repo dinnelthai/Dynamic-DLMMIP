@@ -65,20 +65,25 @@ export function scorePoolCandidate(rawPool,strategyProfile='balanced'){
   const symbolX=String(tx.symbol||addr.slice(0,4)).trim().slice(0,18),symbolY='SOL';
   const rawVol24h=rawPool.volume?.['24h']??rawPool.trade_volume_24h,rawFees24h=rawPool.fees?.['24h']??rawPool.fees_24h;
   const hasCompleteFlowData=rawVol24h!=null&&rawFees24h!=null&&Number.isFinite(Number(rawVol24h))&&Number.isFinite(Number(rawFees24h));
+  const rawVol30m=rawPool.volume?.['30m'],rawFees30m=rawPool.fees?.['30m'];
+  const vol30m=Number(rawVol30m)||0,fees30m=Number(rawFees30m)||0;
   const tvl=Number(rawPool.tvl)||0,vol24h=Number(rawVol24h)||0,fees24h=Number(rawFees24h)||0;
+  const isNewPulseEligible=(strategyProfile==='aggressive'||strategyProfile==='sol_sniper')&&fees30m>=6&&vol30m>=250;
+  const effVolDaily=vol24h>0?vol24h:(isNewPulseEligible?vol30m*48:0);
+  const effFeesDaily=fees24h>0?fees24h:(isNewPulseEligible?fees30m*48:0);
   const binStep=Number(rawPool.pool_config?.bin_step??rawPool.bin_step)||0,dynFeePct=Number(rawPool.dynamic_fee_pct??rawPool.pool_config?.base_fee_pct)||0,currentPrice=Number(rawPool.current_price)||0;
   if(rawPool.is_blacklisted===true)return {pool:addr,symbolX,symbolY,mintX:tx.address,mintY:WSOL_MINT,tvl,vol24h,fees24h,binStep,dynFeePct,currentPrice,feeTvl24hPct:0,turnover24h:0,score:0,stage:'REJECTED',rejectReason:'黑名单池已过滤'};
   const holders=Number(tx.holders)||0,marketCap=Number(tx.market_cap)||0;
   const assetTier=classifyAssetTier({symbolX,tvl,binStep,holders,marketCap});
-  const feeTvl24hPct=tvl>0?(fees24h/tvl)*100:0,turnover24h=tvl>0?vol24h/tvl:0;
+  const feeTvl24hPct=tvl>0?(effFeesDaily/tvl)*100:0,turnover24h=tvl>0?effVolDaily/tvl:0;
   const reject=(score,rejectReason,zeroMetrics=false)=>({pool:addr,symbolX,symbolY,assetTier,mintX:tx.address,mintY:WSOL_MINT,tvl,vol24h,fees24h,binStep,dynFeePct,currentPrice,feeTvl24hPct:zeroMetrics?0:feeTvl24hPct,turnover24h:zeroMetrics?0:turnover24h,score,stage:'REJECTED',rejectReason});
   if(tvl<spec.minTvlUsd)return reject(Math.round(Math.min(25,(tvl/spec.minTvlUsd)*20)*10)/10,`TVL 低于安全线 ($${Math.round(tvl).toLocaleString()} < $${(spec.minTvlUsd/1000).toFixed(0)}K)`);
-  if(!hasCompleteFlowData||vol24h<=0||fees24h<=0||feeTvl24hPct<0.01)return reject(12,'外部 24h 费率或成交量缺失/近零 (DATA_INCOMPLETE)',true);
-  if(vol24h<2500||fees24h<15)return reject(28,'24h 换手与费产出不足 (DEAD_FLOW)');
+  if((!hasCompleteFlowData&&!isNewPulseEligible)||effVolDaily<=0||effFeesDaily<=0||feeTvl24hPct<0.01)return reject(12,'外部 24h 费率或成交量缺失/近零 (DATA_INCOMPLETE)',true);
+  if(effVolDaily<2500||effFeesDaily<15)return reject(28,'24h 换手与费产出不足 (DEAD_FLOW)');
   if(tx.freeze_authority_disabled===false&&strategyProfile!=='aggressive')return reject(0,'代币未放弃冻结权限 (FREEZE_RISK)',true);
   const checkCap=(minH,minMc,hScore,mScore)=>{
     if(typeof tx.holders==='number'&&tx.holders>0&&tx.holders<minH)return reject(hScore,`持币人数不足 (${tx.holders} < ${minH})`);
-    if(typeof tx.market_cap==='number'&&tx.market_cap>0&&tx.market_cap<minMc)return reject(mScore,`市值低于 $${(minMc/1e6).toFixed(0)}M 安全线`);
+    if(typeof tx.market_cap==='number'&&tx.market_cap>0&&tx.market_cap<minMc)return reject(mScore,`市值低于 $${minMc>=1e6?(minMc/1e6).toFixed(0)+'M':(minMc/1e3).toFixed(0)+'K'} 安全线`);
     return null;
   };
   if(strategyProfile==='conservative'){
@@ -91,7 +96,7 @@ export function scorePoolCandidate(rawPool,strategyProfile='balanced'){
     const c=checkCap(1200,2000000,22,24);if(c)return c;
   }else if(strategyProfile==='aggressive'){
     if(assetTier==='TIER_1_ANCHOR'||binStep<8)return reject(20,'激进组禁入<8bps或主权慢池，专捕高换手动态溢价 */SOL 池');
-    const c=checkCap(600,1000000,18,19);if(c)return c;
+    const c=checkCap(300,50000,18,19);if(c)return c;
   }else if(strategyProfile==='alpha_portfolio'){
     if(binStep<4||binStep>55)return reject(20,binStep<4?`组合禁做<4bps高频磨损池 (${binStep}bps)`:`组合严禁高税率土狗池 (${binStep}bps > 55bps)`);
     const c=checkCap(1500,2000000,22,24);if(c)return c;
@@ -100,12 +105,13 @@ export function scorePoolCandidate(rawPool,strategyProfile='balanced'){
     if(has30m&&(f30<minF30Usd||liveDailyPct<minLiveDailyPct))return reject(29,`30m 实时套利流休眠 (${liveDailyPct.toFixed(2)}%/日 < ${minLiveDailyPct}%/日)`);
   }else if(strategyProfile==='sol_sniper'){
     if(assetTier==='TIER_1_ANCHOR'||binStep<8)return reject(20,'纯SOL接针组禁入低波大币/超窄慢池，专打≥8bps高弹性脉冲');
-    const c=checkCap(800,1000000,15,18);if(c)return c;
-    const has30m=rawPool.fees?.['30m']!=null,f30=Number(rawPool.fees?.['30m'])||0,impliedDaily=has30m?f30*48:fees24h;
+    const c=checkCap(400,50000,15,18);if(c)return c;
+    const has30m=rawPool.fees?.['30m']!=null,f30=Number(rawPool.fees?.['30m'])||0,impliedDaily=has30m?f30*48:effFeesDaily;
     const liveDailyPct=(impliedDaily/tvl)*100,pulseAccel=has30m&&fees24h>0?impliedDaily/fees24h:1.0;
-    if((has30m&&(f30<6||pulseAccel<0.38))||liveDailyPct<0.35)return reject(30,liveDailyPct<0.35?`实时费率过低 (${liveDailyPct.toFixed(2)}%/日 < 0.35%/日)`:`30m 实时热度退潮 (脉冲比 ${pulseAccel.toFixed(2)}x)`);
+    const pulseCoolingDead=has30m&&pulseAccel<0.38&&liveDailyPct<1.5;
+    if((has30m&&(f30<6||pulseCoolingDead))||liveDailyPct<0.35)return reject(30,liveDailyPct<0.35?`实时费率过低 (${liveDailyPct.toFixed(2)}%/日 < 0.35%/日)`:`30m 实时热度退潮 (脉冲比 ${pulseAccel.toFixed(2)}x)`);
   }
-  const feeTvlRatio=fees24h/tvl,turnover=vol24h/tvl;
+  const feeTvlRatio=effFeesDaily/tvl,turnover=effVolDaily/tvl;
   const concBoost=assetTier==='TIER_1_ANCHOR'?(binStep<=5?3.8:binStep<=10?3.0:2.1):(binStep<=10?2.2:binStep<=25?1.55:1.0);
   const effYield=Math.min(0.18,feeTvlRatio*concBoost);
   const feeScore=Math.min(44,Math.sqrt(effYield/0.08)*38+(effYield>0.008?4:0));
@@ -121,7 +127,7 @@ export function scorePoolCandidate(rawPool,strategyProfile='balanced'){
     const dynBonus=dynFeePct*100>binStep*1.08?Math.min(12,((dynFeePct*100)/Math.max(8,binStep)-1)*18):0;
     totalScore=feeScore*1.32+turnScore*1.25+depthScore*0.5+gridScore*0.85+dynBonus;
   }else if(strategyProfile==='sol_sniper'){
-    const f30=Number(rawPool.fees?.['30m'])||(fees24h/48),liveDailyYield=Math.min(0.25,((f30*48)/tvl)*concBoost);
+    const f30=Number(rawPool.fees?.['30m'])||(effFeesDaily/48),liveDailyYield=Math.min(0.25,((f30*48)/tvl)*concBoost);
     const pulseFeeScore=Math.min(48,Math.sqrt(liveDailyYield/0.08)*40),pulseAccel=fees24h>0?Math.min(2.2,(f30*48)/fees24h):1.0;
     totalScore=pulseFeeScore*1.12+depthScore*0.8+gridScore*0.95+(pulseAccel>=1.05?Math.min(14,(pulseAccel-0.9)*12):0)+(binStep>=10&&binStep<=80?6:0);
   }else if(strategyProfile==='alpha_portfolio'){
@@ -188,7 +194,9 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
     if(!last||last.slot!==slot||last.impactBps!==impactBps){
       arr.push({slot,impactBps,at:Date.now()});
       while(arr.length>winN)arr.shift();
+      if(impactHistory.has(key))impactHistory.delete(key);
       impactHistory.set(key,arr);
+      while(impactHistory.size>256)impactHistory.delete(impactHistory.keys().next().value);
     }
     const worstImpactBps=Math.max(...arr.map(x=>x.impactBps));
     const isShallow=exitSolDepth<Math.max((spec.minExitSol||0)*4,shallowPoolDepthSol);
@@ -245,7 +253,7 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
         if(!st.aiSession){
           const req={entry:'sol',pool:market.pool,meme:0,sol:initCap,initialPrice:market.activePrice,goal:'balanced',horizonSeconds:3600,allowDispose:false};
           const riskCfg={binStepBps:market.binStep,anchorPrice,referencePrice:market.activePrice,feeBps:Math.max(1,Math.min(9999,Math.round(market.feeParams.totalFeeBps))),maxLossSol:initCap*0.25,minSolReserve:0.08,maxInventoryRatio:0.78,maxInventoryTokens:Math.max(100,(initCap/Math.max(1e-12,market.activePrice))*4),minDepthSol:Math.min(1.5,Math.max(0.08,(market.exitDepthQuote||0.5)*0.4)),toxicMarkoutBps,toxicMarkoutMinSamples,executionDelaySeconds:0};
-          st.aiSession=Engine.createSession(req,riskCfg,'adaptive');
+          st.aiSession=Engine.createSession(req,riskCfg,'manual',{streaming:true});
         }
         const rawSec=Math.floor(now/1000),tSec=rawSec>st.lastAiTimeSec?rawSec:st.lastAiTimeSec+1;
         st.lastAiTimeSec=tSec; st.aiSeq++;
@@ -460,7 +468,9 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
     if(!trail.length||trail[trail.length-1].slot!==market.slot){
       trail.push({t:market.receivedAt,price:market.activePrice,slot:market.slot});
       if(trail.length>40)trail.shift();
+      if(priceTrails.has(pool))priceTrails.delete(pool);
       priceTrails.set(pool,trail);
+      while(priceTrails.size>96)priceTrails.delete(priceTrails.keys().next().value);
     }
     let returns=[],fromCandles=false;
     try{
@@ -527,11 +537,12 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
       if(useSingleSol){
         const ladderBins=market.binStep<=2?32:market.binStep<=5?24:Math.max(5,Math.min(16,Math.round(480/Math.max(8,market.binStep))));
         const loBin=market.activeId-ladderBins,hiBin=market.activeId-1,admitted=regime!=='DOWNTREND_DEFENSIVE';
+        const singleSolShape=enableAskRecovery?'bid_ask':'spot';
         return {
-          admitted,regime,shape:'bid_ask',singleSidedSol:true,sleeveRole:role,sleeveLabel:role==='PULSE_SNIPER'?'纯SOL脉冲翼':'机动增强翼',
+          admitted,regime,shape:singleSolShape,singleSidedSol:true,sleeveRole:role,sleeveLabel:role==='PULSE_SNIPER'?'纯SOL脉冲翼':'机动增强翼',
           lowerBinId:loBin,upperBinId:hiBin,volatilityPct,efficiency,netTrendPct:netTrend*100,
           expectedFee4hSol:((liveYieldPct/100)/6)*3.8*1.4,cvar95Sol:Math.max(0.003,(volatilityPct/100)*0.7*3.8),utilitySol:engSel?.utility??0.02,
-          layers:{l1Depth:`[组合·${role==='PULSE_SNIPER'?'纯SOL翼':'机动翼'}] #${market.activeId} (${market.binStep}bps) · 买盘深度 ${exitSolDepth.toFixed(1)} SOL`,l2Regime:`${regime} · 30m脉冲 ${liveYieldPct.toFixed(2)}%/日 · ${cand.assetTier||'TIER_2'}`,l3Budget:'卫星仓 100%纯SOL (0开门税/0山寨敞口) · 分级风控限额',l4Forecast:`波动 ${volatilityPct.toFixed(2)}% · 30s因果毒流监控在线 · ${ladderBins} 格`,l5Utility:`BID_ASK [${loBin}~${hiBin}] · 浮盈棘轮锁利 + SOL止损 ${spec.stopLossPct}%`,l6Ledger:'纯SOL本位三层协同 + 全市场宽度SOL护盾'},
+          layers:{l1Depth:`[组合·${role==='PULSE_SNIPER'?'纯SOL翼':'机动翼'}] #${market.activeId} (${market.binStep}bps) · 买盘深度 ${exitSolDepth.toFixed(1)} SOL`,l2Regime:`${regime} · 30m脉冲 ${liveYieldPct.toFixed(2)}%/日 · ${cand.assetTier||'TIER_2'}`,l3Budget:'卫星仓 100%纯SOL (0开门税/0山寨敞口) · 分级风控限额',l4Forecast:`波动 ${volatilityPct.toFixed(2)}% · 30s因果毒流监控在线 · ${ladderBins} 格`,l5Utility:`${singleSolShape.toUpperCase()} [${loBin}~${hiBin}] · 浮盈棘轮锁利 + SOL止损 ${spec.stopLossPct}%`,l6Ledger:'纯SOL本位三层协同 + 全市场宽度SOL护盾'},
           reason:!admitted?'[组合卫星] 趋势转弱防守空仓':`[组合·纯SOL脉冲翼] 0税阶梯 [${loBin}~${hiBin}]`
         };
       }
@@ -549,12 +560,13 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
     if(spec.singleSidedSol){
       const ladderBins=market.binStep<=2?32:market.binStep<=5?24:Math.max(4,Math.min(16,Math.round(480/Math.max(10,market.binStep))));
       const loBin=market.activeId-ladderBins,hiBin=market.activeId-1;
+      const singleSolShape=enableAskRecovery?'bid_ask':'spot';
       const slotCapital=spec.initialVaultSol/spec.maxConcurrentBots,expectedFee4h=((liveYieldPct/100)/24)*4*slotCapital*1.35,cvar95Loss=Math.max(0.004,(volatilityPct/100)*0.85*slotCapital);
       const admitted=regime!=='DOWNTREND_DEFENSIVE';
       return {
-        admitted,regime,shape:'bid_ask',singleSidedSol:true,lowerBinId:loBin,upperBinId:hiBin,volatilityPct,efficiency,netTrendPct:netTrend*100,
+        admitted,regime,shape:singleSolShape,singleSidedSol:true,lowerBinId:loBin,upperBinId:hiBin,volatilityPct,efficiency,netTrendPct:netTrend*100,
         expectedFee4hSol:expectedFee4h,cvar95Sol:cvar95Loss,utilitySol:engSel?.utility??(expectedFee4h-0.3*cvar95Loss),
-        layers:{l1Depth:`[${spec.shortLabel}] Active #${market.activeId} (${market.binStep}bps) · 退出深度 ${exitSolDepth.toFixed(2)} SOL`,l2Regime:`${regime} · 30m实时费效 ${liveYieldPct.toFixed(2)}%/日 · 趋势 ${(netTrend*100).toFixed(2)}%`,l3Budget:`100%纯SOL单边挂单 · 0 山寨买币敞口 · 0 进场换汇税 (${cand.assetTier||'TIER_2'})`,l4Forecast:`波动振幅 ${volatilityPct.toFixed(2)}% · 30s毒流门禁在线 · ${ladderBins} 格`,l5Utility:`倒金字塔 BID_ASK [${loBin}~${hiBin}] · 纯SOL止损 ${spec.stopLossPct}%`,l6Ledger:'单边纯SOL挂单 + 零滑点撤池保护 + 128-bit 稀释计费'},
+        layers:{l1Depth:`[${spec.shortLabel}] Active #${market.activeId} (${market.binStep}bps) · 退出深度 ${exitSolDepth.toFixed(2)} SOL`,l2Regime:`${regime} · 30m实时费效 ${liveYieldPct.toFixed(2)}%/日 · 趋势 ${(netTrend*100).toFixed(2)}%`,l3Budget:`100%纯SOL单边挂单 · 0 山寨买币敞口 · 0 进场换汇税 (${cand.assetTier||'TIER_2'})`,l4Forecast:`波动振幅 ${volatilityPct.toFixed(2)}% · 30s毒流门禁在线 · ${ladderBins} 格`,l5Utility:`${singleSolShape==='spot'?'均匀阶梯 SPOT':'倒金字塔 BID_ASK'} [${loBin}~${hiBin}] · 纯SOL止损 ${spec.stopLossPct}%`,l6Ledger:'单边纯SOL挂单 + 零滑点撤池保护 + 128-bit 稀释计费'},
         reason:!admitted?`[${spec.shortLabel}] 趋势单边走弱 (${(netTrend*100).toFixed(1)}%)，观望不接飞刀`:`[${spec.shortLabel}] 100%纯SOL阶梯挂单 [${loBin}~${hiBin}] (0开门税)`
       };
     }
@@ -576,9 +588,10 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
       let rawItems=[];
       if(enableNetworkRpc){
         const urls=[
-          `${METEORA_API_BASE}/pools?page=1&page_size=80&sort_key=fees&order_by=desc`,
-          `${METEORA_API_BASE}/pools?page=1&page_size=80&sort_key=volume&order_by=desc`,
-          `${METEORA_API_BASE}/pools?page=1&page_size=80&query=${WSOL_MINT}&sort_key=fees&order_by=desc`
+          `${METEORA_API_BASE}/pools?page=1&page_size=80&sort_by=fee_24h:desc`,
+          `${METEORA_API_BASE}/pools?page=1&page_size=80&query=${WSOL_MINT}&sort_by=volume_24h:desc`,
+          `${METEORA_API_BASE}/pools?page=1&page_size=80&query=${WSOL_MINT}&sort_by=fee_30m:desc&filter_by=tvl%3E%3D5000`,
+          `${METEORA_API_BASE}/pools?page=1&page_size=80&query=${WSOL_MINT}&sort_by=fee_tvl_ratio_30m:desc&filter_by=tvl%3E%3D5000`
         ];
         let fetchErr=null;
         for(const u of urls){
@@ -607,8 +620,9 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
         const alp=scorePoolCandidate(item,'alpha_portfolio'),con=scorePoolCandidate(item,'conservative'),agg=scorePoolCandidate(item,'aggressive'),snp=scorePoolCandidate(item,'sol_sniper');
         const fees30m=Number(item.fees?.['30m'])||0,pulseDailyYieldPct=bal.tvl>0&&fees30m>0?((fees30m*48)/bal.tvl)*100:bal.feeTvl24hPct;
         const scoresByStrategy={alpha_portfolio:alp?.stage==='QUALIFIED'?alp.score:0,conservative:con?.stage==='QUALIFIED'?con.score:0,balanced:bal.stage==='QUALIFIED'?bal.score:0,aggressive:agg?.stage==='QUALIFIED'?agg.score:0,sol_sniper:snp?.stage==='QUALIFIED'?snp.score:0};
-        const anyQual=[alp,con,bal,agg,snp].some(x=>x?.stage==='QUALIFIED');
-        masterScored.push({...bal,score:Math.max(bal.score||0,...Object.values(scoresByStrategy)),holders:item.token_x?.holders??null,marketCap:item.token_x?.market_cap??null,pulseDailyYieldPct,scoresByStrategy,stage:anyQual?'QUALIFIED':bal.stage});
+        const qualRow=[bal,alp,con,agg,snp].find(x=>x?.stage==='QUALIFIED')||bal;
+        const anyQual=qualRow.stage==='QUALIFIED';
+        masterScored.push({...qualRow,score:Math.max(qualRow.score||0,...Object.values(scoresByStrategy)),holders:item.token_x?.holders??null,marketCap:item.token_x?.market_cap??null,pulseDailyYieldPct,scoresByStrategy,stage:anyQual?'QUALIFIED':bal.stage});
       }
       masterScored.sort((a,b)=>b.score-a.score);
       const prevMap=new Map(radarPools.map(p=>[p.pool,p]));
@@ -773,13 +787,19 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
       const rebCostSol=swapSlippageSol+closeGas+swapGas+openGas;
       const f24=cand.feeTvl24hPct||0,fPulse=cand.pulseDailyYieldPct||f24,liveDailyYield=Math.max(0.0001,Math.max(f24*0.85,f24*0.5+fPulse*0.5)/100);
       const concMult=Math.min(4.0,Math.max(1.2,((cand.tvl||0)>=250000?48:28)/Math.max(4,lpQ.binCount||12)));
-      const expGain4hSol=liveDailyYield*(4/24)*newAllocatedSol*concMult;
+      // First-passage Brownian dwell time E[tau] = (W / sigma_5m)^2 * (5/60)h, bounded in [0.25h, 4h]
+      const halfWidthFrac=Math.max(1,(lpQ.binCount||12)/2)*(Math.max(1,market.binStep||10)/10000);
+      const sigma5m=Math.max(0.0025,(Number(admission.volatilityPct)||0)/100);
+      const physDwellHours=Math.max(0.25,Math.min(4,((halfWidthFrac/sigma5m)**2)*(5/60)));
+      const obsHours=Math.max(0.15,(Date.now()-(bot.openedAt||Date.now()))/3600000);
+      const expHorizonHours=(bot.rebalanceCount||0)>=1?Math.min(physDwellHours,Math.max(0.25,0.5*physDwellHours+0.5*obsHours)):physDwellHours;
+      const expGain4hSol=liveDailyYield*(expHorizonHours/24)*newAllocatedSol*concMult;
       if(expGain4hSol<rebCostSol*1.5){
         bot.economicHoldCount=(bot.economicHoldCount||0)+1;
         bot.lastRebalanceAt=Date.now();
         const effRebMs=bot.binStep<=10?Math.max(spec.rebalanceOutMs,180000):Math.max(spec.rebalanceOutMs,120000);
         const outDurationMs=bot.outOfRangeSince?Date.now()-bot.outOfRangeSince:0;
-        logger?.logEvent('REBALANCE_ECONOMIC_GATE_HOLD',{strategyId:spec.id,pool:bot.pool,pair:pairLabel,holdCount:bot.economicHoldCount,expGain4hSol:Number(expGain4hSol.toFixed(6)),rebCostSol:Number(rebCostSol.toFixed(6))});
+        logger?.logEvent('REBALANCE_ECONOMIC_GATE_HOLD',{strategyId:spec.id,pool:bot.pool,pair:pairLabel,holdCount:bot.economicHoldCount,expHorizonHours:Number(expHorizonHours.toFixed(3)),expGain4hSol:Number(expGain4hSol.toFixed(6)),rebCostSol:Number(rebCostSol.toFixed(6))});
         if(bot.economicHoldCount>=2||outDurationMs>=effRebMs*3){
           autonomousCloseBot(spec,vault,bot,market,`${reasonLabel}（经济门禁连续拦截 ${bot.economicHoldCount} 次，主动撤池轮动）`,false);
           applyExitCooldown(vault,spec,bot.pool,pairLabel,exitCooldownMs,'经济门禁连续拦截撤池冷却');
@@ -867,8 +887,8 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
     const totalBudgetSol=Math.min(allocationSol,Math.max(0.25,poolDepthSol*MAX_POOL_DEPTH_SHARE),maxByImpactSol),netDepositSol=totalBudgetSol-POSITION_RENT_SOL;
     if(totalBudgetSol>vault.cashSol-0.04||netDepositSol<0.15)return false;
     const shift=isSingleSidedSol?Math.max(0,Math.min(2,trailBufferBins)):0;
-    const lpQ=quoteLpDeposit(market,{lowerBinId:admission.lowerBinId-shift,upperBinId:admission.upperBinId-shift,shape:admission.shape,solAmount:netDepositSol,tokenAmount:0,autoBalance:!isSingleSidedSol,slippageBps:100});
-    if(!lpQ.feasible)return false;
+    const lpQ=quoteLpDeposit(market,{lowerBinId:admission.lowerBinId-shift,upperBinId:admission.upperBinId-shift,shape:admission.shape,solAmount:netDepositSol,tokenAmount:0,autoBalance:!isSingleSidedSol,slippageBps:100,maxBinSharePct:MAX_BIN_SHARE_PCT});
+    if(!lpQ.feasible||lpQ.deployedValueQuote<0.15)return false;
     const exitSolDepthNow=marketExitDepthSol(market);
     if(isSingleSidedSol&&market.activePrice>0){
       const exitProbe=quoteSpotSwap(market,{side:'SELL',amountIn:netDepositSol/market.activePrice,slippageBps:200});
@@ -972,7 +992,7 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
       if(typeof loadPoolMarketsBatch==='function'){
         const batchSpecs=[
           ...[...activePoolSet].map(pool=>({pool,maxAgeMs:14000})),
-          ...[...probeAllowSet].filter(p=>!activePoolSet.has(p)).map(pool=>({pool,maxAgeMs:65000}))
+          ...[...probeAllowSet].filter(p=>!activePoolSet.has(p)).map(pool=>({pool,maxAgeMs:25000}))
         ];
         if(batchSpecs.length){
           const batchRes=await loadPoolMarketsBatch(batchSpecs,{maxAgeMs:14000,allowNetworkFetch:true});
@@ -1027,6 +1047,21 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
           }
           if(bot.singleSidedSol){
             const binsAbove=market.activeId-bot.upperBinId,pureSol=bot.currentX<=1e-6;
+            if(!spec.isPortfolioCombo&&!spec.controlGroupFrozen&&pureSol&&!bot.askRecoveryMode){
+              const heldMin=(Date.now()-bot.openedAt)/60000;
+              const hourlyFeePct=heldMin>10?((bot.unclaimedFeeSol/bot.allocatedSol)/(heldMin/60))*100:0.1;
+              const liveStratScore=cand._fallback?(bot.poolScore||0):(cand.scoresByStrategy?.[spec.id]??0);
+              const betterWaiting=allQualified.some(q=>q.pool!==pool&&!vault.activeBots.has(q.pool)&&(q.scoresByStrategy?.[spec.id]??0)>=60);
+              const zombieDead=heldMin>=45&&hourlyFeePct<0.025;
+              const scoreDecayed=heldMin>=20&&liveStratScore<46&&betterWaiting;
+              if(zombieDead||scoreDecayed){
+                const zReason=scoreDecayed?`池评分跌出合格线 (${liveStratScore.toFixed(1)} < 46)，100%纯SOL零滑点腾槽轮动`:`45m 实测收息偏慢 (${(hourlyFeePct*24).toFixed(2)}%/日)，100%纯SOL零滑点换马`;
+                autonomousCloseBot(spec,vault,bot,market,zReason,false);
+                exitedThisTick.add(`${spec.id}:${pool}`);
+                applyExitCooldown(vault,spec,pool,pairLabel,Math.max(3600000,exitCooldownMs),'纯SOL僵尸仓换马冷却');
+                await persistCheckpointIfDue(true);continue;
+              }
+            }
             const bounceHarvest=pureSol&&((bot.askRecoveryMode&&binsAbove>=1)||(bot.passiveFillCount>=2&&binsAbove>=1&&bot.pnlSol>0.005));
             const prevUp=bot.consecutiveUpTrails||0,upTrail=!bot.askRecoveryMode&&pureSol&&binsAbove>=6&&outDurationMs>=(prevUp>=3?300000:Math.max(spec.rebalanceOutMs,120000));
             const flipAsk=!bot.askRecoveryMode&&bot.currentX>1e-6&&market.activeId<bot.lowerBinId&&outDurationMs>=180000;
@@ -1080,9 +1115,46 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
       if(typeof loadPoolMarketsBatch!=='function'){
         await mapWithConcurrency([...probeAllowSet],rpcConcurrency,async pool=>{
           if(tickMarkets.has(pool))return;
-          const m=await loadPoolMarket(pool,{maxAgeMs:65000,allowNetworkFetch:true});
+          const m=await loadPoolMarket(pool,{maxAgeMs:25000,allowNetworkFetch:true});
           if(m){tickMarkets.set(pool,m);fidelityMetrics.mainnetRpcEvaluations++;}
         });
+      }
+
+      const openSpecs=STRATEGY_SPECS.filter(s=>{
+        const v=strategyVaults.get(s.id),cap=s.isPortfolioCombo&&breadthState==='DEFENSIVE_SHIELD'?3:s.maxConcurrentBots;
+        return v.activeBots.size<cap;
+      });
+      if(enableNetworkRpc&&openSpecs.length>0){
+        const urgentRefresh=[];
+        for(const cand of qualifiedRadar){
+          if(urgentRefresh.length>=3)break;
+          let m=tickMarkets.get(cand.pool)??null;
+          if(!m){m=await loadPoolMarket(cand.pool,{maxAgeMs:120000,allowNetworkFetch:false});if(m)tickMarkets.set(cand.pool,m);}
+          if(m&&isFreshForTrading(m))continue;
+          const candKey=canonicalAssetKey(cand);
+          const neededByAny=openSpecs.some(spec=>{
+            const vault=strategyVaults.get(spec.id);
+            if(vault.activeBots.has(cand.pool)||exitedThisTick.has(`${spec.id}:${cand.pool}`))return false;
+            const cd=vault.cooldownPools.get(cand.pool);if(cd&&Date.now()<cd.untilMs)return false;
+            if((cand.scoresByStrategy?.[spec.id]??0)<46||cand.tvl<spec.minTvlUsd)return false;
+            if([...vault.activeBots.values()].some(b=>canonicalAssetKey(b)===candKey))return false;
+            const holders=STRATEGY_SPECS.filter(s=>s.id!==spec.id&&[...strategyVaults.get(s.id).activeBots.values()].some(b=>canonicalAssetKey(b)===candKey)).length;
+            return holders<MAX_VAULTS_PER_ASSET;
+          });
+          if(neededByAny)urgentRefresh.push(cand.pool);
+        }
+        if(urgentRefresh.length){
+          if(typeof loadPoolMarketsBatch==='function'){
+            const freshMap=await loadPoolMarketsBatch(urgentRefresh.map(pool=>({pool,maxAgeMs:14000})),{maxAgeMs:14000,allowNetworkFetch:true});
+            fidelityMetrics.rpcBatchCoalescedCalls++;
+            for(const [pool,m] of freshMap.entries())if(m){tickMarkets.set(pool,m);fidelityMetrics.mainnetRpcEvaluations++;}
+          }else{
+            await mapWithConcurrency(urgentRefresh,rpcConcurrency,async pool=>{
+              const m=await loadPoolMarket(pool,{maxAgeMs:14000,allowNetworkFetch:true});
+              if(m){tickMarkets.set(pool,m);fidelityMetrics.mainnetRpcEvaluations++;}
+            });
+          }
+        }
       }
 
       for(const cand of qualifiedRadar){

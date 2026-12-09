@@ -1678,3 +1678,317 @@ test('v2.5 Upgrade 6: in-process captureSwaps caches finalized tx/block payloads
     await rm(tmpRoot, {recursive: true, force: true});
   }
 });
+
+test('Audit Task 1: streaming Engine session stays O(1) bounded and surfaces classify flags (SLOW_BLEED_STRESS)', async () => {
+  const {Engine} = await import('../../engine.mjs');
+  const poolAddr = new PublicKey(Buffer.alloc(32, 141)).toBase58();
+  const sess = Engine.createSession(
+    {entry: 'sol', pool: poolAddr, meme: 0, sol: 6, initialPrice: 0.001, goal: 'balanced', horizonSeconds: 3600, allowDispose: false},
+    {binStepBps: 25, anchorPrice: 1e-3, referencePrice: 0.001, feeBps: 25, maxLossSol: 1.5, minSolReserve: 0.08, maxInventoryRatio: 0.78, maxInventoryTokens: 24000, minDepthSol: 0.5, executionDelaySeconds: 0},
+    'manual',
+    {streaming: true, maxHistory: 120, maxLog: 32}
+  );
+  // Push 900 ticks with a gradual slow bleed (-15% over last 200 ticks)
+  let px = 0.001;
+  for (let i = 1; i <= 900; i++) {
+    if (i > 700) px *= 0.9991;
+    sess.push({
+      type: 'MARKET', id: `st-m-${i}`, t: 1000 + i * 4, pool: poolAddr, references: [],
+      targetReference: {pool: poolAddr, price: px, depth: 5, basis: 'TARGET_BIN_SNAPSHOT', observedAt: 1000 + i * 4, availableAt: 1000 + i * 4},
+      paperTargetMode: true, exitDepth: 5, tokenSafe: true, holderShare: 0.2, holderOutflow: 0, buyImbalance: 0, flowSol: 3, flowWindowSeconds: 60
+    });
+  }
+  const snap = sess.snapshot(false);
+  assert.ok(snap.state.history.length <= 120, `streaming history must stay bounded <=120, got ${snap.state.history.length}`);
+  assert.ok(snap.state.curve.length <= 240, `streaming curve must stay bounded <=240, got ${snap.state.curve.length}`);
+  assert.ok(snap.state.seen.length <= 512, `streaming seen must stay bounded <=512, got ${snap.state.seen.length}`);
+  assert.ok(snap.state.decisions.length <= 32, `streaming decisions must stay bounded <=32, got ${snap.state.decisions.length}`);
+  const analysis = sess.analyze();
+  assert.ok(Array.isArray(analysis.flags), 'decide()/analyze() must expose classify flags');
+  assert.ok(analysis.flags.includes('SLOW_BLEED_STRESS'), `expected SLOW_BLEED_STRESS flag on gradual 15% bleed, got ${JSON.stringify(analysis.flags)}`);
+});
+
+test('Audit Task 2: stale-cached high-score candidate refreshes on-demand when a vault slot opens (no 65s vs 15s deadlock)', async () => {
+  const highPool = new PublicKey(Buffer.alloc(32, 151)).toBase58();
+  const lowPool = new PublicKey(Buffer.alloc(32, 152)).toBase58();
+  const highMint = new PublicKey(Buffer.alloc(32, 153)).toBase58();
+  const lowMint = new PublicKey(Buffer.alloc(32, 154)).toBase58();
+  const makeMkt = (pool, mintX, slot, receivedAt) => {
+    const activeId = -500, binMap = new Map(), nearbyBins = [];
+    for (let off = -40; off <= 40; off++) {
+      const bid = activeId + off, pq = K.qPrice(bid, 20n), price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yHuman = bid <= activeId ? 20 : 0, xHuman = bid >= activeId ? 20 / price : 0;
+      const amountXRaw = BigInt(Math.round(xHuman * 1e6)).toString(), amountYRaw = BigInt(Math.round(yHuman * 1e9)).toString();
+      const liq = (BigInt(amountYRaw) * K.Q + BigInt(amountXRaw) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw, amountYRaw, xHuman, yHuman, valueInQuote: yHuman + xHuman * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const active = binMap.get(activeId);
+    return {
+      pool, sequence: slot, slot, rawHash: `t2-${pool.slice(0, 4)}-${slot}`, receivedAt, ageSeconds: 0,
+      mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep: 20, activeId, activePrice: active.price, activePriceQ64Raw: active.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: 20, variableFeeBps: 0, totalFeeBps: 20, feeRateRaw: '2000000'},
+      totalPoolX: 800 / active.price, totalPoolY: 800, exitDepthQuote: 160, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  const cache = new Map([
+    // High-score pool starts with a 22s stale snapshot (> 15s trading freshness, < 25s probe maxAgeMs!)
+    [highPool, makeMkt(highPool, highMint, 8000, now - 22000)],
+    [lowPool, makeMkt(lowPool, lowMint, 8000, now)]
+  ]);
+  const poolItems = [
+    {address: highPool, token_x: {address: highMint, symbol: 'HI95', decimals: 6, holders: 15000, market_cap: 30000000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 250000, volume: {'24h': 1500000}, fees: {'24h': 5000, '30m': 140}, bin_step: 20, current_price: cache.get(highPool).activePrice},
+    {address: lowPool, token_x: {address: lowMint, symbol: 'LO55', decimals: 6, holders: 15000, market_cap: 30000000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 250000, volume: {'24h': 400000}, fees: {'24h': 950, '30m': 25}, bin_step: 20, current_price: cache.get(lowPool).activePrice}
+  ];
+  let urgentFetchCalls = 0;
+  try {
+    const hunter = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      fetcher: async () => new Response(JSON.stringify({data: poolItems}), {status: 200}),
+      fetchCandles: async () => ({candles: [{close: 1}, {close: 1}, {close: 1}]}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async (pool, {allowNetworkFetch = true} = {}) => {
+        const hit = cache.get(pool);
+        if (!allowNetworkFetch) return hit;
+        const fresh = makeMkt(pool, pool === highPool ? highMint : lowMint, 8001, now);
+        cache.set(pool, fresh);
+        return fresh;
+      },
+      loadPoolMarketsBatch: async (specs, {maxAgeMs = 20000} = {}) => {
+        const out = new Map();
+        for (const item of specs) {
+          const pool = typeof item === 'string' ? item : item.pool;
+          const cap = typeof item === 'object' && Number.isFinite(item.maxAgeMs) ? item.maxAgeMs : maxAgeMs;
+          const hit = cache.get(pool);
+          if (hit && now - hit.receivedAt <= cap) {
+            out.set(pool, hit);
+          } else {
+            if (pool === highPool && cap <= 14000) urgentFetchCalls++;
+            const fresh = makeMkt(pool, pool === highPool ? highMint : lowMint, 8002, now);
+            cache.set(pool, fresh);
+            out.set(pool, fresh);
+          }
+        }
+        return out;
+      }
+    });
+    await hunter.autonomousTick();
+    const dash = await hunter.getDashboardPayload();
+    assert.ok(urgentFetchCalls >= 1, 'stale high-score candidate must trigger on-demand <=14s fresh RPC refresh when vaults have free slots');
+    assert.ok(dash.activeBots.some(b => b.pool === highPool), 'high-score candidate must enter immediately instead of being skipped as >15s stale');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('Audit Task 3: sparse single-bin >25% share caps and redistributes smoothly instead of aborting entire entry', async () => {
+  const poolAddr = new PublicKey(Buffer.alloc(32, 161)).toBase58();
+  const mintX = new PublicKey(Buffer.alloc(32, 162)).toBase58();
+  const activeId = -267, binStep = 100;
+  const binMap = new Map(), nearbyBins = [];
+  for (let off = -40; off <= 40; off++) {
+    const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+    // Bottom bin (-272) has only 2.8 SOL external liquidity (raw bid_ask 40.7% of 3.6 SOL = 1.46 SOL -> 34.3% > 25%!), while neighbors have 12 SOL!
+    const yHuman = bid === activeId - 5 ? 2.8 : bid <= activeId ? 12 : 0;
+    const xHuman = bid >= activeId ? 12 / price : 0;
+    const amountXRaw = BigInt(Math.round(xHuman * 1e6)).toString(), amountYRaw = BigInt(Math.round(yHuman * 1e9)).toString();
+    const liq = (BigInt(amountYRaw) * K.Q + BigInt(amountXRaw) * pq).toString();
+    const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw, amountYRaw, xHuman, yHuman, valueInQuote: yHuman + xHuman * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+    binMap.set(bid, row); nearbyBins.push(row);
+  }
+  const active = binMap.get(activeId);
+  const market = {
+    pool: poolAddr, sequence: 1, slot: 9100, rawHash: 't3-9100', receivedAt: Date.now(), ageSeconds: 0,
+    mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+    binStep, activeId, activePrice: active.price, activePriceQ64Raw: active.priceQ64Raw, oracle: null,
+    feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: 100, variableFeeBps: 0, totalFeeBps: 100, feeRateRaw: '10000000'},
+    totalPoolX: 480 / active.price, totalPoolY: 470, exitDepthQuote: 80, nearbyBins, binMap, recentChainTxs: []
+  };
+  // Without cap: bin -272 exceeds 25% share
+  const uncapped = quoteLpDeposit(market, {lowerBinId: activeId - 5, upperBinId: activeId - 1, shape: 'bid_ask', solAmount: 3.6, autoBalance: false});
+  const maxUncapped = Math.max(...uncapped.bins.map(b => b.poolSharePct));
+  assert.ok(maxUncapped > 25, `expected uncapped bottom bin to exceed 25%, got ${maxUncapped.toFixed(2)}%`);
+
+  // With 25% cap: deploys cleanly, redistributes excess to deeper neighbors, every bin strictly <= 25%
+  const capped = quoteLpDeposit(market, {lowerBinId: activeId - 5, upperBinId: activeId - 1, shape: 'bid_ask', solAmount: 3.6, autoBalance: false, maxBinSharePct: 25});
+  assert.equal(capped.feasible, true);
+  assert.ok(capped.deployedY > 3.5, `expected full 3.6 SOL to deploy via neighbor redistribution, got ${capped.deployedY}`);
+  const maxCapped = Math.max(...capped.bins.map(b => b.poolSharePct));
+  assert.ok(maxCapped <= 25, `all bins must respect <=25% crowding cap, got ${maxCapped.toFixed(2)}%`);
+});
+
+test('Audit Task 4: short-window Meteora sort_by discovery, new meme admission (LIANG/RUMORS/30m-only), frozen control preservation, and sol_sniper zero-slippage zombie rotation', async () => {
+  // 1. Live-like newly launched dogs: LIANG-SOL (post-launch pulseAccel=0.32 but 11.3%/d live yield, MC=$303K) & RUMORS-SOL (MC=$286K, TVL=$10.6K) & 20m-old 30m-only dog
+  const liangRaw = {
+    address: new PublicKey(Buffer.alloc(32, 171)).toBase58(),
+    token_x: {address: new PublicKey(Buffer.alloc(32, 172)).toBase58(), symbol: 'LIANG', decimals: 6, holders: 1928, market_cap: 303339},
+    token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+    tvl: 51312, volume: {'24h': 900000, '30m': 12000}, fees: {'24h': 18036.6, '30m': 121.3}, bin_step: 100, current_price: 0.0005
+  };
+  const rumorsRaw = {
+    address: new PublicKey(Buffer.alloc(32, 173)).toBase58(),
+    token_x: {address: new PublicKey(Buffer.alloc(32, 174)).toBase58(), symbol: 'RUMORS', decimals: 6, holders: 2504, market_cap: 286309},
+    token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+    tvl: 10608, volume: {'24h': 220000, '30m': 18000}, fees: {'24h': 2036.4, '30m': 172.6}, bin_step: 100, current_price: 0.0004
+  };
+  const fresh30mOnlyRaw = {
+    address: new PublicKey(Buffer.alloc(32, 175)).toBase58(),
+    token_x: {address: new PublicKey(Buffer.alloc(32, 176)).toBase58(), symbol: 'NEWDOG', decimals: 6, holders: 520, market_cap: 180000},
+    token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+    tvl: 22000, volume: {'24h': 0, '30m': 9500}, fees: {'24h': 0, '30m': 95}, bin_step: 100, current_price: 0.0002
+  };
+  assert.equal(scorePoolCandidate(liangRaw, 'sol_sniper').stage, 'QUALIFIED', 'sol_sniper must qualify LIANG-SOL despite $303K MC and 0.32x accel at 11.3%/d live yield');
+  assert.equal(scorePoolCandidate(liangRaw, 'aggressive').stage, 'QUALIFIED', 'aggressive must qualify LIANG-SOL');
+  assert.equal(scorePoolCandidate(liangRaw, 'balanced').stage, 'REJECTED', 'frozen balanced control must remain untouched and reject 100bps meme');
+  assert.equal(scorePoolCandidate(liangRaw, 'conservative').stage, 'REJECTED', 'frozen conservative control must remain untouched');
+  assert.equal(scorePoolCandidate(rumorsRaw, 'aggressive').stage, 'QUALIFIED', 'aggressive must qualify $10.6K TVL / $286K MC RUMORS-SOL');
+  assert.equal(scorePoolCandidate(fresh30mOnlyRaw, 'sol_sniper').stage, 'QUALIFIED', 'sol_sniper must qualify brand-new 30m-only hot meme pool');
+  assert.equal(scorePoolCandidate(fresh30mOnlyRaw, 'balanced').stage, 'REJECTED', 'frozen balanced must still reject 24h-incomplete pool');
+
+  // 2. Verify scanGlobalPools uses verified Meteora sort_by=fee_30m:desc & fee_tvl_ratio_30m:desc (no deprecated sort_key)
+  // AND sol_sniper rotates out a score-decayed / dead 100% pure-SOL zombie bot with 0 swap slippage!
+  const zombiePool = new PublicKey(Buffer.alloc(32, 177)).toBase58();
+  const zombieMint = new PublicKey(Buffer.alloc(32, 178)).toBase58();
+  const makeMkt = (pool, mintX, binStep, slot, ts) => {
+    const activeId = -400, binMap = new Map(), nearbyBins = [];
+    for (let off = -40; off <= 40; off++) {
+      const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yHuman = bid <= activeId ? 15 : 0, xHuman = bid >= activeId ? 15 / price : 0;
+      const amountXRaw = BigInt(Math.round(xHuman * 1e6)).toString(), amountYRaw = BigInt(Math.round(yHuman * 1e9)).toString();
+      const liq = (BigInt(amountYRaw) * K.Q + BigInt(amountXRaw) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw, amountYRaw, xHuman, yHuman, valueInQuote: yHuman + xHuman * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const active = binMap.get(activeId);
+    return {
+      pool, sequence: slot, slot, rawHash: `t4-${slot}`, receivedAt: ts, ageSeconds: 0,
+      mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep, activeId, activePrice: active.price, activePriceQ64Raw: active.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: binStep, variableFeeBps: 0, totalFeeBps: binStep, feeRateRaw: String(binStep * 100000)},
+      totalPoolX: 500 / active.price, totalPoolY: 500, exitDepthQuote: 120, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+  const fetchedUrls = [];
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  const feedItems = [{
+    address: zombiePool,
+    token_x: {address: zombieMint, symbol: 'ZOMB', decimals: 6, holders: 1500, market_cap: 2000000},
+    token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+    tvl: 50000, volume: {'24h': 150000, '30m': 4000}, fees: {'24h': 400, '30m': 12}, bin_step: 50, current_price: 0.0005
+  }];
+  try {
+    const hunter = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      fetcher: async u => {
+        fetchedUrls.push(String(u));
+        return new Response(JSON.stringify({data: feedItems}), {status: 200});
+      },
+      fetchCandles: async () => ({candles: [{close: 1}, {close: 1}, {close: 1}]}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async pool => makeMkt(pool, pool === zombiePool ? zombieMint : liangRaw.token_x.address, pool === zombiePool ? 50 : 100, 9200, now)
+    });
+    await hunter.autonomousTick();
+    assert.ok(fetchedUrls.some(u => u.includes('sort_by=fee_30m:desc')), 'scanner must query sort_by=fee_30m:desc');
+    assert.ok(fetchedUrls.some(u => u.includes('sort_by=fee_tvl_ratio_30m:desc')), 'scanner must query sort_by=fee_tvl_ratio_30m:desc');
+    assert.equal(fetchedUrls.some(u => u.includes('sort_key=')), false, 'deprecated sort_key parameter must not be used');
+    assert.ok((await hunter.getDashboardPayload()).activeBots.some(b => b.strategyId === 'sol_sniper' && b.pool === zombiePool), 'sol_sniper should open ZOMB');
+
+    // After 25 minutes, ZOMB's fee yield collapses (<46 score) while LIANG-SOL enters the feed -> sol_sniper must zero-slippage rotate out of ZOMB into LIANG!
+    now += 25 * 60000;
+    feedItems[0].fees = {'24h': 80, '30m': 1};
+    feedItems.push(liangRaw);
+    hunter.configure({forceRescan: true});
+    await hunter.autonomousTick();
+    const dashAfter = await hunter.getDashboardPayload();
+    const snpBots = dashAfter.activeBots.filter(b => b.strategyId === 'sol_sniper');
+    assert.equal(snpBots.some(b => b.pool === zombiePool), false, 'sol_sniper must evict disqualified 100%-SOL zombie bot');
+    assert.ok(snpBots.some(b => b.pool === liangRaw.address), 'sol_sniper must rotate freed slot into high-score LIANG-SOL');
+    assert.equal(dashAfter.strategies.find(s => s.id === 'sol_sniper').totalSwapSlippageSol, 0, 'zombie rotation on 100% pure-SOL must incur 0 swap slippage');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('Audit Task 5: single-sided SOL uses uniform spot ladder when AskRecovery is off, and economic rebalance gate uses Brownian first-passage dwell time', async () => {
+  const chopPool = new PublicKey(Buffer.alloc(32, 181)).toBase58();
+  const chopMint = new PublicKey(Buffer.alloc(32, 182)).toBase58();
+  const memePool = new PublicKey(Buffer.alloc(32, 183)).toBase58();
+  const memeMint = new PublicKey(Buffer.alloc(32, 184)).toBase58();
+  const makeMkt = (pool, mintX, binStep, activeId, depthPerBin, slot, ts) => {
+    const binMap = new Map(), nearbyBins = [];
+    for (let off = -45; off <= 45; off++) {
+      const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yHuman = bid <= activeId ? depthPerBin : 0, xHuman = bid >= activeId ? depthPerBin / price : 0;
+      const amountXRaw = BigInt(Math.round(xHuman * 1e6)).toString(), amountYRaw = BigInt(Math.round(yHuman * 1e9)).toString();
+      const liq = (BigInt(amountYRaw) * K.Q + BigInt(amountXRaw) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw, amountYRaw, xHuman, yHuman, valueInQuote: yHuman + xHuman * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const active = binMap.get(activeId);
+    return {
+      pool, sequence: slot, slot, rawHash: `t5-${pool.slice(0, 4)}-${slot}`, receivedAt: ts, ageSeconds: 0,
+      mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep, activeId, activePrice: active.price, activePriceQ64Raw: active.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: binStep, variableFeeBps: 0, totalFeeBps: binStep, feeRateRaw: String(binStep * 100000)},
+      totalPoolX: (depthPerBin * 45) / active.price, totalPoolY: depthPerBin * 45, exitDepthQuote: depthPerBin * 8, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  let chopMkt = makeMkt(chopPool, chopMint, 8, -6450, 4, 9500, now);
+  const memeMkt = makeMkt(memePool, memeMint, 100, -300, 14, 9500, now);
+  // 1) CHOP8 (XMR/SOL-like): 8bps, 1.0%/d yield, choppy ~1.2% 5m candle vol -> narrow +-0.72% band dwells ~15m, NOT 4h!
+  // 2) SPOTM (100bps meme): sol_sniper opens single-sided SOL ladder
+  const poolItems = [
+    {address: chopPool, token_x: {address: chopMint, symbol: 'CHOP8', decimals: 6, holders: 4000, market_cap: 5000000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 35000, volume: {'24h': 400000, '30m': 7000}, fees: {'24h': 350, '30m': 7}, bin_step: 8, current_price: chopMkt.activePrice},
+    {address: memePool, token_x: {address: memeMint, symbol: 'SPOTM', decimals: 6, holders: 1500, market_cap: 300000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 50000, volume: {'24h': 600000, '30m': 15000}, fees: {'24h': 3500, '30m': 90}, bin_step: 100, current_price: memeMkt.activePrice}
+  ];
+  const choppyCandles = [1.0, 1.012, 0.999, 1.011, 0.998, 1.010, 0.999, 1.008].map(close => ({close}));
+  const holdEvents = [];
+  const fakeLogger = {
+    logEvent: (type, payload) => { if (type === 'REBALANCE_ECONOMIC_GATE_HOLD') holdEvents.push(payload); },
+    logTrade: () => {}, recordError: () => {}, saveCheckpoint: async () => {}, loadCheckpoint: async () => null
+  };
+  try {
+    const hunter = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      enableEconomicRebalanceGate: true,
+      enableAskRecovery: false,
+      logger: fakeLogger,
+      fetcher: async () => new Response(JSON.stringify({data: poolItems}), {status: 200}),
+      fetchCandles: async () => ({candles: choppyCandles}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async pool => (pool === chopPool ? chopMkt : memeMkt)
+    });
+    await hunter.autonomousTick();
+    const dash1 = await hunter.getDashboardPayload();
+    // 1. Verify single-sided SOL bot uses uniform 'spot' shape when enableAskRecovery=false
+    const snpBot = dash1.activeBots.find(b => b.strategyId === 'sol_sniper' && b.pool === memePool);
+    assert.ok(snpBot, 'expected single-sided SOL bot to open on SPOTM');
+    assert.equal(snpBot.shape, 'spot', 'single-sided SOL must use uniform spot ladder when AskRecovery is disabled');
+    const topBin = snpBot.bins.find(b => b.binId === snpBot.upperBinId);
+    const botBin = snpBot.bins.find(b => b.binId === snpBot.lowerBinId);
+    assert.ok(Math.abs(topBin.yHuman - botBin.yHuman) / Math.max(1e-9, topBin.yHuman) < 0.05, 'uniform spot ladder must distribute SOL evenly between top and bottom bins');
+
+    // 2. Move price out of aggressive's +-9 bin (8bps) range -> Brownian first-passage dwell time (~0.25h) must intercept low-EV rebalance!
+    const aggBot = dash1.activeBots.find(b => b.strategyId === 'aggressive' && b.pool === chopPool);
+    assert.ok(aggBot, 'expected aggressive bot to open on CHOP8');
+    chopMkt = makeMkt(chopPool, chopMint, 8, aggBot.lowerBinId - 2, 4, 9510, now);
+    await hunter.autonomousTick();
+    now += 190000;
+    chopMkt.receivedAt = now;
+    await hunter.autonomousTick();
+    const aggHold = holdEvents.find(e => e.strategyId === 'aggressive' && e.pool === chopPool);
+    assert.ok(aggHold, 'first-passage dwell-time economic gate must intercept narrow-band high-vol churn rebalance');
+    assert.ok(aggHold.expHorizonHours <= 0.5, `expected Brownian dwell horizon <= 0.5h on 8bps +-0.72% band, got ${aggHold.expHorizonHours}h`);
+  } finally {
+    Date.now = realNow;
+  }
+});
