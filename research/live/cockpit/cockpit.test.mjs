@@ -1992,3 +1992,83 @@ test('Audit Task 5: single-sided SOL uses uniform spot ladder when AskRecovery i
     Date.now = realNow;
   }
 });
+
+test('Audit Task 6: total-exit-cost vs stop-loss feasibility gate blocks 5%-tax trap pools (LIANG), allows normal 1.48% meme pools (ETCHY), and throttles rejection logs', async () => {
+  // 1. Scanner-layer feasibility check: 5.125% dynamic fee pool rejected by sol_sniper & aggressive, while 1.48% pool passes!
+  const taxTrapRaw = {
+    address: new PublicKey(Buffer.alloc(32, 191)).toBase58(),
+    token_x: {address: new PublicKey(Buffer.alloc(32, 192)).toBase58(), symbol: 'TAX5', decimals: 6, holders: 2000, market_cap: 350000},
+    token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+    tvl: 50000, volume: {'24h': 900000, '30m': 12000}, fees: {'24h': 18000, '30m': 120}, bin_step: 100, dynamic_fee_pct: 5.125, current_price: 0.0005
+  };
+  const normalMemeRaw = {
+    address: new PublicKey(Buffer.alloc(32, 193)).toBase58(),
+    token_x: {address: new PublicKey(Buffer.alloc(32, 194)).toBase58(), symbol: 'NORM1', decimals: 6, holders: 2000, market_cap: 350000},
+    token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+    tvl: 120000, volume: {'24h': 600000, '30m': 15000}, fees: {'24h': 6000, '30m': 90}, bin_step: 100, dynamic_fee_pct: 1.48, current_price: 0.0005
+  };
+  assert.equal(scorePoolCandidate(taxTrapRaw, 'sol_sniper').stage, 'REJECTED', 'sol_sniper (-4.5% SL) must reject 5.125% swap-tax trap pool');
+  assert.equal(scorePoolCandidate(taxTrapRaw, 'aggressive').stage, 'REJECTED', 'aggressive (-10% SL) must reject 5.125% swap-tax trap pool (10.25% round-trip > SL)');
+  assert.equal(scorePoolCandidate(normalMemeRaw, 'sol_sniper').stage, 'QUALIFIED', 'sol_sniper must allow normal 1.48% meme pool (1.48% < 2.025% budget)');
+  assert.equal(scorePoolCandidate(normalMemeRaw, 'aggressive').stage, 'QUALIFIED', 'aggressive must allow normal 1.48% meme pool (2.96% round-trip < 5% budget)');
+
+  // 2. On-chain surge check + 60s rejection log throttle: API reports 1.0% fee, but on-chain dynamic fee spiked to 512.5 bps!
+  const surgePool = new PublicKey(Buffer.alloc(32, 195)).toBase58();
+  const surgeMint = new PublicKey(Buffer.alloc(32, 196)).toBase58();
+  const makeSurgeMkt = (slot, ts) => {
+    const activeId = -500, binStep = 100, binMap = new Map(), nearbyBins = [];
+    for (let off = -40; off <= 40; off++) {
+      const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yHuman = bid <= activeId ? 20 : 0, xHuman = bid >= activeId ? 20 / price : 0;
+      const amountXRaw = BigInt(Math.round(xHuman * 1e6)).toString(), amountYRaw = BigInt(Math.round(yHuman * 1e9)).toString();
+      const liq = (BigInt(amountYRaw) * K.Q + BigInt(amountXRaw) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw, amountYRaw, xHuman, yHuman, valueInQuote: yHuman + xHuman * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const active = binMap.get(activeId);
+    return {
+      pool: surgePool, sequence: slot, slot, rawHash: `t6-${slot}`, receivedAt: ts, ageSeconds: 0,
+      mintX: surgeMint, mintY: WSOL_MINT, vaultX: surgeMint, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep, activeId, activePrice: active.price, activePriceQ64Raw: active.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 50000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: 500, variableFeeBps: 12.5, totalFeeBps: 512.5, feeRateRaw: '51250000'},
+      totalPoolX: 800 / active.price, totalPoolY: 800, exitDepthQuote: 160, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  const feeRejects = [];
+  const fakeLogger = {
+    logEvent: (type, payload) => { if (type === 'POOL_FEE_EXCEEDS_STOP_BUDGET') feeRejects.push(payload); },
+    logTrade: () => {}, recordError: () => {}, saveCheckpoint: async () => {}, loadCheckpoint: async () => null
+  };
+  const poolItems = [{
+    address: surgePool,
+    token_x: {address: surgeMint, symbol: 'SURG5', decimals: 6, holders: 2000, market_cap: 350000},
+    token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+    tvl: 60000, volume: {'24h': 900000, '30m': 12000}, fees: {'24h': 6000, '30m': 100}, bin_step: 100, dynamic_fee_pct: 1.0, current_price: 0.0005
+  }];
+  try {
+    const hunter = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      logger: fakeLogger,
+      fetcher: async () => new Response(JSON.stringify({data: poolItems}), {status: 200}),
+      fetchCandles: async () => ({candles: [{close: 1}, {close: 1}, {close: 1}]}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async () => makeSurgeMkt(9600, now)
+    });
+    // Run 4 ticks within 16s -> must block BOTH aggressive & sol_sniper, and throttle duplicate logs to 1 per strategy!
+    for (let i = 0; i < 4; i++) {
+      now += 4000;
+      await hunter.autonomousTick();
+    }
+    const dash = await hunter.getDashboardPayload();
+    assert.equal(dash.activeBots.length, 0, 'on-chain 512.5bps fee surge must block entry for both sol_sniper and aggressive');
+    const byStrat = new Map();
+    for (const r of feeRejects) byStrat.set(r.strategyId, (byStrat.get(r.strategyId) || 0) + 1);
+    assert.equal(byStrat.get('sol_sniper'), 1, `expected throttled 1 log for sol_sniper within 60s, got ${byStrat.get('sol_sniper')}`);
+    assert.equal(byStrat.get('aggressive'), 1, `expected throttled 1 log for aggressive within 60s, got ${byStrat.get('aggressive')}`);
+  } finally {
+    Date.now = realNow;
+  }
+});

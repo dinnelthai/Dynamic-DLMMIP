@@ -81,6 +81,11 @@ export function scorePoolCandidate(rawPool,strategyProfile='balanced'){
   if((!hasCompleteFlowData&&!isNewPulseEligible)||effVolDaily<=0||effFeesDaily<=0||feeTvl24hPct<0.01)return reject(12,'外部 24h 费率或成交量缺失/近零 (DATA_INCOMPLETE)',true);
   if(effVolDaily<2500||effFeesDaily<15)return reject(28,'24h 换手与费产出不足 (DEAD_FLOW)');
   if(tx.freeze_authority_disabled===false&&strategyProfile!=='aggressive')return reject(0,'代币未放弃冻结权限 (FREEZE_RISK)',true);
+  if(!spec.controlGroupFrozen&&dynFeePct>0){
+    const slPct=Math.abs(Number(spec.stopLossPct)||5);
+    const maxAllowedFeePct=(spec.singleSidedSol||spec.isPortfolioCombo)?slPct*0.45:(slPct*0.50)/1.5;
+    if(dynFeePct>maxAllowedFeePct)return reject(16,`池换汇费率过高 (${dynFeePct.toFixed(2)}% > ${maxAllowedFeePct.toFixed(2)}% 止损预算上限)`);
+  }
   const checkCap=(minH,minMc,hScore,mScore)=>{
     if(typeof tx.holders==='number'&&tx.holders>0&&tx.holders<minH)return reject(hScore,`持币人数不足 (${tx.holders} < ${minH})`);
     if(typeof tx.market_cap==='number'&&tx.market_cap>0&&tx.market_cap<minMc)return reject(mScore,`市值低于 $${minMc>=1e6?(minMc/1e6).toFixed(0)+'M':(minMc/1e3).toFixed(0)+'K'} 安全线`);
@@ -174,7 +179,15 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
   let startedAt=Date.now(),selectedFocusKey=null,probeCursor=0,allocRotation=0,apiSolUsdHint=180;
   let scanInFlight=false,stepInFlight=false,loopTimer=null,lastGlobalScanAt=0,lastCheckpointAt=0,rawPoolCache=[],radarPools=[];
   const strategyVaults=new Map(STRATEGY_SPECS.map(s=>[s.id,createFreshVaultState(s)]));
-  const impactHistory=new Map(),poolMicroState=new Map(),tickCandleMemo=new Map();
+  const impactHistory=new Map(),poolMicroState=new Map(),tickCandleMemo=new Map(),rejectLogLastAt=new Map();
+  function logThrottledReject(type,key,payload,intervalMs=60000){
+    const now=Date.now(),prev=rejectLogLastAt.get(key)||0;
+    if(now-prev<intervalMs)return;
+    if(rejectLogLastAt.has(key))rejectLogLastAt.delete(key);
+    rejectLogLastAt.set(key,now);
+    while(rejectLogLastAt.size>256)rejectLogLastAt.delete(rejectLogLastAt.keys().next().value);
+    logger?.logEvent(type,payload);
+  }
   let radarStats={lastScanAt:0,totalScanned:0,solOrientedCount:0,qualifiedCount:0,rpcProbedCount:0,activeBotCount:0,distinctActivePools:0};
   const fidelityMetrics={
     liveNetworkMode:Boolean(enableNetworkRpc),accountingStandard:ACCOUNTING_STANDARD,
@@ -889,30 +902,42 @@ export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null
     const shift=isSingleSidedSol?Math.max(0,Math.min(2,trailBufferBins)):0;
     const lpQ=quoteLpDeposit(market,{lowerBinId:admission.lowerBinId-shift,upperBinId:admission.upperBinId-shift,shape:admission.shape,solAmount:netDepositSol,tokenAmount:0,autoBalance:!isSingleSidedSol,slippageBps:100,maxBinSharePct:MAX_BIN_SHARE_PCT});
     if(!lpQ.feasible||lpQ.deployedValueQuote<0.15)return false;
-    const exitSolDepthNow=marketExitDepthSol(market);
+    const exitSolDepthNow=marketExitDepthSol(market),stopLossBps=Math.abs(Number(spec.stopLossPct)||5)*100;
+    const poolFeeBpsNow=Number(market.feeParams?.totalFeeBps)||0;
     if(isSingleSidedSol&&market.activePrice>0){
       const exitProbe=quoteSpotSwap(market,{side:'SELL',amountIn:netDepositSol/market.activePrice,slippageBps:200});
       const probeImpact=exitProbe.feasible?exitProbe.priceImpactBps:9999;
+      const probeTotalCostBps=exitProbe.feasible?(Number(exitProbe.totalExecutionCostBps)||poolFeeBpsNow+probeImpact):9999;
+      const maxExitTotalBps=stopLossBps*0.45;
+      if(!spec.controlGroupFrozen&&exitProbe.feasible&&probeTotalCostBps>maxExitTotalBps){
+        logThrottledReject('POOL_FEE_EXCEEDS_STOP_BUDGET',`fee:${spec.id}:${cand.pool}`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,totalExitCostBps:Number(probeTotalCostBps.toFixed(1)),poolFeeBps:Number(poolFeeBpsNow.toFixed(1)),exitImpactBps:Number(probeImpact.toFixed(1)),limitBps:Number(maxExitTotalBps.toFixed(1))});
+        return false;
+      }
       const stab=recordAndCheckImpactStability(spec,cand.pool,market.slot,probeImpact,exitSolDepthNow);
       if(!exitProbe.feasible||!stab.ok){
-        logger?.logEvent('POOL_EXIT_IMPACT_REJECTED',{strategyId:spec.id,pool:cand.pool,pair:pairLabel,exitImpactBps:probeImpact,worstImpactBps:stab.worstImpactBps,samples:stab.samples,needed:stab.needed,reason:stab.reason,limitBps:spec.maxEntryImpactBps});
+        logThrottledReject('POOL_EXIT_IMPACT_REJECTED',`eximp:${spec.id}:${cand.pool}:${stab.reason}`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,exitImpactBps:probeImpact,worstImpactBps:stab.worstImpactBps,samples:stab.samples,needed:stab.needed,reason:stab.reason,limitBps:spec.maxEntryImpactBps});
         return false;
       }
     }
     const maxBinSharePct=Math.max(0,...lpQ.bins.filter(b=>b.shareRaw&&b.shareRaw!=='0').map(b=>b.poolSharePct||0));
     if(maxBinSharePct>MAX_BIN_SHARE_PCT){
-      logger?.logEvent('POOL_BIN_SHARE_TOO_HIGH',{strategyId:spec.id,pool:cand.pool,pair:pairLabel,maxBinSharePct});
+      logThrottledReject('POOL_BIN_SHARE_TOO_HIGH',`bsh:${spec.id}:${cand.pool}`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,maxBinSharePct});
       return false;
     }
     const entryImpact=lpQ.autoSwapQuote?.priceImpactBps??0;
     if(!isSingleSidedSol){
+      const roundTripCostBps=1.5*poolFeeBpsNow+0.5*entryImpact,maxRoundTripBps=stopLossBps*0.50;
+      if(!spec.controlGroupFrozen&&roundTripCostBps>maxRoundTripBps){
+        logThrottledReject('POOL_FEE_EXCEEDS_STOP_BUDGET',`fee:${spec.id}:${cand.pool}`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,roundTripCostBps:Number(roundTripCostBps.toFixed(1)),poolFeeBps:Number(poolFeeBpsNow.toFixed(1)),entryImpactBps:Number(entryImpact.toFixed(1)),limitBps:Number(maxRoundTripBps.toFixed(1))});
+        return false;
+      }
       const stab=recordAndCheckImpactStability(spec,cand.pool,market.slot,entryImpact,exitSolDepthNow);
       if(!stab.ok){
-        logger?.logEvent('POOL_IMPACT_REJECTED',{strategyId:spec.id,pool:cand.pool,pair:pairLabel,impactBps:entryImpact,worstImpactBps:stab.worstImpactBps,samples:stab.samples,needed:stab.needed,reason:stab.reason,limitBps:spec.maxEntryImpactBps});
+        logThrottledReject('POOL_IMPACT_REJECTED',`imp:${spec.id}:${cand.pool}:${stab.reason}`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,impactBps:entryImpact,worstImpactBps:stab.worstImpactBps,samples:stab.samples,needed:stab.needed,reason:stab.reason,limitBps:spec.maxEntryImpactBps});
         return false;
       }
     }else if(entryImpact>spec.maxEntryImpactBps){
-      logger?.logEvent('POOL_IMPACT_REJECTED',{strategyId:spec.id,pool:cand.pool,pair:pairLabel,impactBps:entryImpact,limitBps:spec.maxEntryImpactBps});
+      logThrottledReject('POOL_IMPACT_REJECTED',`imp:${spec.id}:${cand.pool}:SINGLE_ENTRY`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,impactBps:entryImpact,limitBps:spec.maxEntryImpactBps});
       return false;
     }
     const swapQ=lpQ.autoSwapQuote,swapGas=swapQ?.xray?.estimatedNetworkFeeSol||0,gasSol=lpQ.xray.estimatedNetworkFeeSol+swapGas;

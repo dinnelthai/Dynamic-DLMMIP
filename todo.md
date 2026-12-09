@@ -31,3 +31,9 @@
     - **单边接针几何配重**：在默认停用 `AskRecovery`（`enableAskRecovery === false`）模式下，`sol_sniper` 与 `alpha_portfolio` 纯 SOL 脉冲袖的买墙配重改为均匀 `spot`（消除最底格 `lowerBinId` 40% 零缓冲重仓直撞止损的结构性 0.19x 负盈亏比；显式开启 `enableAskRecovery: true` 时保留 `bid_ask` 消融兼容）；
     - **移仓经济门禁物理驻留时间**：`autonomousRebalanceBot` 以区间半宽 $W$ 与实测 5m 波动率 $\sigma_{5\text{m}}$ 推导布朗首达驻留时间 $\mathbb{E}[\tau] = \mathrm{clip}((W/\sigma_{5\text{m}})^2 \cdot (5/60)\text{h},\; 0.25\text{h},\; 4\text{h})$，且在 `rebalanceCount >= 1` 时融合当前仓实测驻留时长，替代硬编码 `4h` 幻想窗口，并记录 `expHorizonHours`。
   - 验证：新增 `Audit Task 5` 单测，全量 `cockpit.test.mjs` (21/21) + `research/test.mjs` + `research/*.test.mjs` 全部通过。
+
+- [x] **Task 6 (P0 止损预算可行性门禁 + 拒绝日志降噪，基于 6.25h 实盘复盘)**
+  - 已完成：
+    - `auto-hunter.mjs` 在 `scorePoolCandidate` 与 `autonomousOpenBot` 建立基于策略自身止损预算的总执行成本可行性门禁（`conservative`/`balanced` 冻结对照组保持零改动）：单边纯 SOL 校验 `exitTotalCostBps <= |stopLossPct| * 100 * 0.45`，双边非冻结策略按精确来回换汇系数校验 `1.5 * totalFeeBps + 0.5 * entryImpact <= |stopLossPct| * 100 * 0.50`（自动拦截 5% 高税自爆池，放行 1.0%～1.5% 正常高费新狗）；
+    - 新增 60s 有界节流器 `logThrottledReject`，消除 `POOL_EXIT_IMPACT_REJECTED` / `POOL_IMPACT_REJECTED` / `POOL_FEE_EXCEEDS_STOP_BUDGET` 高频刷屏。
+  - 验证：新增 `Audit Task 6` 单测，全量 `65/65` 单测（含 `cockpit.test.mjs` 22/22）+ `research/test.mjs` 全部通过。
