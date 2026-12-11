@@ -1,82 +1,43 @@
 <!doctype html><html lang="zh-CN"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AutoResearch · 五策略全自动托管做市舰队舱</title><link rel="stylesheet" href="./assets/cockpit.css">
-</head><body><canvas id="bgHoloCanvas" class="bg-holo-canvas" aria-hidden="true"></canvas>
+</head><body>
+<canvas id="bgHoloCanvas" class="bg-holo-canvas" aria-hidden="true"></canvas>
 <header class="topbar">
   <div class="brand-cluster"><strong>AutoResearch <span class="badge-os">HOLO ARENA</span></strong></div>
-  <nav class="view-nav"><button type="button" id="navOverviewBtn" class="active">◈ 全景大屏</button>
-    <button type="button" id="navDetailBtn">◎ 单池详情 <b id="navDetailPair" class="mono"></b></button></nav>
-  <div class="master-controls"><div class="autopilot-seal"><span>100% 全自动托管 (100 SOL)</span></div>
-    <a href="./api/cockpit/dump" id="btnDumpJson" class="btn-dump" download>Dump 全策略诊断日志</a>
-    <div class="intercept-shield">拦截 <b id="hdrInterceptCount" class="mono">0</b> 笔</div></div>
-</header><main id="overviewScreen" class="screen-overview">
+  <nav class="view-nav"><button type="button" id="navOverviewBtn" class="active">◈ 全景大屏</button><button type="button" id="navDetailBtn">◎ 单池详情 <b id="navDetailPair" class="mono"></b></button></nav>
+  <div class="master-controls"><div class="autopilot-seal"><span>100% 全自动托管 (100 SOL)</span></div><a href="./api/cockpit/dump" id="btnDumpJson" class="btn-dump" download>Dump 全策略诊断日志</a><div class="intercept-shield">拦截 <b id="hdrInterceptCount" class="mono">0</b> 笔</div></div>
+</header>
+<main id="overviewScreen" class="screen-overview">
   <section class="command-hero-deck">
-    <div class="holo-radar-card"><canvas id="radarSweepCanvas" class="radar-sweep-canvas"></canvas>
-      <div class="radar-overlay-meta"><span>SONAR</span><strong id="radarBlipCount" class="mono">80</strong></div></div>
+    <div class="holo-radar-card"><canvas id="radarSweepCanvas" class="radar-sweep-canvas"></canvas><div class="radar-overlay-meta"><span>SONAR</span><strong id="radarBlipCount" class="mono">80</strong></div></div>
     <div class="vault-kpi-cluster">
-      <div class="holo-kpi primary"><span>总净值 (100 SOL)</span><div class="kpi-val-row">
-        <strong id="ovTotalNav" class="mono neon-cyan">100.0000 SOL</strong>
-        <span id="ovPnlBadge" class="pnl-pill mono">+0.00%</span></div>
-        <small id="ovPnlSub" class="mono">净损益 +0.0000 SOL</small></div>
-      <div class="holo-kpi"><span>在途流动性</span><strong id="ovDeployed" class="mono neon-violet">0.0000 SOL</strong>
-        <small id="ovSlotUsage" class="mono">驻场 0 / 17 仓</small></div>
-      <div class="holo-kpi"><span>累计手续费</span><strong id="ovFeesEarned" class="mono neon-gold">+0.000000 SOL</strong>
-        <small id="ovRebalanceStats" class="mono">移仓 0 次</small></div>
-    </div><div class="photon-funnel-card"><div class="funnel-nodes">
-      <div class="f-node"><small>S1</small><strong id="fnScanned" class="mono">—</strong><span>扫描</span></div>
-      <div class="f-node"><small>S2</small><strong id="fnQualified" class="mono">—</strong><span>初筛</span></div>
-      <div class="f-node"><small>S3</small><strong id="fnProbed" class="mono">—</strong><span>直采</span></div>
-      <div class="f-node final"><small>S4</small><strong id="fnActive" class="mono">—</strong><span>驻场</span></div>
-    </div></div></section>
+      <div class="holo-kpi primary"><span>总净值 (100 SOL)</span><div class="kpi-val-row"><strong id="ovTotalNav" class="mono neon-cyan">100.0000 SOL</strong><span id="ovPnlBadge" class="pnl-pill mono">+0.00%</span></div><small id="ovPnlSub" class="mono">净损益 +0.0000 SOL</small></div>
+      <div class="holo-kpi"><span>在途流动性</span><strong id="ovDeployed" class="mono neon-violet">0.0000 SOL</strong><small id="ovSlotUsage" class="mono">驻场 0 / 17 仓</small></div>
+      <div class="holo-kpi"><span>累计手续费</span><strong id="ovFeesEarned" class="mono neon-gold">+0.000000 SOL</strong><small id="ovRebalanceStats" class="mono">移仓 0 次</small></div>
+    </div>
+    <div class="photon-funnel-card"><div class="funnel-nodes"><div class="f-node"><small>S1</small><strong id="fnScanned" class="mono">—</strong><span>扫描</span></div><div class="f-node"><small>S2</small><strong id="fnQualified" class="mono">—</strong><span>初筛</span></div><div class="f-node"><small>S3</small><strong id="fnProbed" class="mono">—</strong><span>直采</span></div><div class="f-node final"><small>S4</small><strong id="fnActive" class="mono">—</strong><span>驻场</span></div></div></div>
+  </section>
   <section class="arena-section">
-    <div class="section-bar"><h2 class="glow-heading">旗舰「核心·卫星动态组合」vs 单一策略基准赛马台</h2>
-      <div class="filter-tabs" id="strategyFilterTabs">
-        <button type="button" class="active" data-sfilter="all">全部</button>
-        <button type="button" data-sfilter="alpha_portfolio">★ Meme 全天候组合</button>
-        <button type="button" data-sfilter="conservative">老狗宽幅对照</button>
-        <button type="button" data-sfilter="balanced">老狗零滑点偏斜</button>
-        <button type="button" data-sfilter="aggressive">新狗波峰缩量即撤</button>
-        <button type="button" data-sfilter="sol_sniper">动态波动费收割</button></div></div>
-    <div id="strategyArenaGrid" class="strategy-arena-grid"></div></section>
-  <section class="fleet-section"><div class="section-bar"><h2 class="glow-heading">多池并行 LP 实时全息舰队矩阵</h2>
-    <span id="ovScanTimestamp" class="mono">● SOLANA MAINNET</span></div>
-    <div id="fleetMatrixGrid" class="fleet-matrix-grid"></div></section>
-  <section class="overview-lower-grid"><div class="holo-panel"><div class="panel-header"><h3>实时猎池雷达</h3>
-    <div class="filter-tabs" id="radarFilterTabs"><button type="button" class="active" data-rfilter="all">全部</button>
-      <button type="button" data-rfilter="active">驻场</button><button type="button" data-rfilter="qualified">替补</button>
-      <button type="button" data-rfilter="gated">淘汰</button></div></div>
-    <div class="radar-table-wrap"><table class="radar-table mono"><thead><tr>
-      <th>交易对</th><th>组 / 对 / 偏 / 新 / 波</th><th>费效</th><th>TVL/量</th><th>深度</th><th>状态</th><th>透视</th>
-    </tr></thead><tbody id="overviewRadarRows"></tbody></table></div></div>
-    <div class="overview-side-stack">
-      <div class="holo-panel"><div class="panel-header"><h3>净值竞速曲线</h3></div>
-        <div class="ov-equity-chart"><canvas id="ovEquityCanvas"></canvas></div></div>
-      <div class="holo-panel"><div class="panel-header"><h3>AI 决策电报</h3></div>
-        <div id="ovFeedList" class="ov-feed-list"></div></div>
-    </div></section>
-</main><main id="detailScreen" class="screen-detail" hidden>
-  <section class="detail-subbar"><button type="button" id="btnBackOverview" class="btn-back">⟵ 返回</button>
-    <div class="detail-fleet-tabs" id="detailFleetTabs"></div>
-    <div class="detail-pool-meta mono"><strong id="dtPairName">—</strong>
-      <span id="dtPriceTag" class="neon-cyan">—</span><span id="dtSlotTag" class="neon-gold">Slot —</span></div></section>
-  <section class="six-layer-circuit" id="sixLayerStrip">
-    <div class="layer-node"><span>L1</span><strong id="ly1" class="mono">—</strong></div>
-    <div class="layer-node"><span>L2</span><strong id="ly2" class="mono">—</strong></div>
-    <div class="layer-node"><span>L3</span><strong id="ly3" class="mono">—</strong></div>
-    <div class="layer-node"><span>L4</span><strong id="ly4" class="mono">—</strong></div>
-    <div class="layer-node"><span>L5</span><strong id="ly5" class="mono">—</strong></div>
-    <div class="layer-node"><span>L6</span><strong id="ly6" class="mono">—</strong></div></section>
-  <div class="detail-grid"><div class="detail-charts-col">
-    <section class="holo-panel"><div class="panel-header"><div class="tf-pills" id="dtTfGroup">
-      <button type="button" data-tf="1m">1m</button><button type="button" data-tf="5m" class="active">5m</button>
-      <button type="button" data-tf="15m">15m</button><button type="button" data-tf="1h">1h</button></div></div>
-      <div class="dt-candle-canvas"><canvas id="dtCandleCanvas"></canvas></div></section>
-    <section class="holo-panel"><div class="panel-header"><h3>±40 Bin 量子光谱</h3></div>
-      <div class="dt-bin-canvas"><canvas id="dtBinSonarCanvas"></canvas></div>
-      <div class="dt-bin-footer mono">Q64 深度</div></section>
-  </div><aside class="detail-side-col">
-    <section class="holo-panel"><div class="panel-header"><h3>战舰归因</h3><small id="dtBotStatusBadge" class="mono">—</small></div>
-      <div id="dtPositionBody" class="dt-pos-body"></div></section>
-    <section class="holo-panel"><div class="panel-header"><h3>签名门 X-RAY</h3></div>
-      <div id="dtXrayBody" class="dt-xray-body mono"></div></section>
-  </aside></div></main><script type="module" src="./assets/cockpit.js"></script></body></html>
+    <div class="section-bar"><h2 class="glow-heading">旗舰「核心·卫星动态组合」vs 单一策略基准赛马台</h2><div class="filter-tabs" id="strategyFilterTabs"><button type="button" class="active" data-sfilter="all">全部</button><button type="button" data-sfilter="alpha_portfolio">★ Meme 全天候组合</button><button type="button" data-sfilter="conservative">老狗宽幅对照</button><button type="button" data-sfilter="balanced">老狗零滑点偏斜</button><button type="button" data-sfilter="aggressive">新狗波峰缩量即撤</button><button type="button" data-sfilter="sol_sniper">动态波动费收割</button></div></div>
+    <div id="strategyArenaGrid" class="strategy-arena-grid"></div>
+  </section>
+  <section class="fleet-section">
+    <div class="section-bar"><h2 class="glow-heading">多池并行 LP 实时全息舰队矩阵</h2><span id="ovScanTimestamp" class="mono">● SOLANA MAINNET</span></div>
+    <div id="fleetMatrixGrid" class="fleet-matrix-grid"></div>
+  </section>
+  <section class="overview-lower-grid">
+    <div class="holo-panel"><div class="panel-header"><h3>实时猎池雷达</h3><div class="filter-tabs" id="radarFilterTabs"><button type="button" class="active" data-rfilter="all">全部</button><button type="button" data-rfilter="active">驻场</button><button type="button" data-rfilter="qualified">替补</button><button type="button" data-rfilter="gated">淘汰</button></div></div><div class="radar-table-wrap"><table class="radar-table mono"><thead><tr><th>交易对</th><th>组 / 对 / 偏 / 新 / 波</th><th>费效</th><th>TVL/量</th><th>深度</th><th>状态</th><th>透视</th></tr></thead><tbody id="overviewRadarRows"></tbody></table></div></div>
+    <div class="overview-side-stack"><div class="holo-panel"><div class="panel-header"><h3>净值竞速曲线</h3></div><div class="ov-equity-chart"><canvas id="ovEquityCanvas"></canvas></div></div><div class="holo-panel"><div class="panel-header"><h3>AI 决策电报</h3></div><div id="ovFeedList" class="ov-feed-list"></div></div></div>
+  </section>
+</main>
+<main id="detailScreen" class="screen-detail" hidden>
+  <section class="detail-subbar"><button type="button" id="btnBackOverview" class="btn-back">⟵ 返回</button><div class="detail-fleet-tabs" id="detailFleetTabs"></div><div class="detail-pool-meta mono"><strong id="dtPairName">—</strong><span id="dtPriceTag" class="neon-cyan">—</span><span id="dtSlotTag" class="neon-gold">Slot —</span></div></section>
+  <section class="six-layer-circuit" id="sixLayerStrip"><div class="layer-node"><span>L1</span><strong id="ly1" class="mono">—</strong></div><div class="layer-node"><span>L2</span><strong id="ly2" class="mono">—</strong></div><div class="layer-node"><span>L3</span><strong id="ly3" class="mono">—</strong></div><div class="layer-node"><span>L4</span><strong id="ly4" class="mono">—</strong></div><div class="layer-node"><span>L5</span><strong id="ly5" class="mono">—</strong></div><div class="layer-node"><span>L6</span><strong id="ly6" class="mono">—</strong></div></section>
+  <div class="detail-grid">
+    <div class="detail-charts-col"><section class="holo-panel"><div class="panel-header"><div class="tf-pills" id="dtTfGroup"><button type="button" data-tf="1m">1m</button><button type="button" data-tf="5m" class="active">5m</button><button type="button" data-tf="15m">15m</button><button type="button" data-tf="1h">1h</button></div></div><div class="dt-candle-canvas"><canvas id="dtCandleCanvas"></canvas></div></section><section class="holo-panel"><div class="panel-header"><h3>±40 Bin 量子光谱</h3></div><div class="dt-bin-canvas"><canvas id="dtBinSonarCanvas"></canvas></div><div class="dt-bin-footer mono">Q64 深度</div></section></div>
+    <aside class="detail-side-col"><section class="holo-panel"><div class="panel-header"><h3>战舰归因</h3><small id="dtBotStatusBadge" class="mono">—</small></div><div id="dtPositionBody" class="dt-pos-body"></div></section><section class="holo-panel"><div class="panel-header"><h3>签名门 X-RAY</h3></div><div id="dtXrayBody" class="dt-xray-body mono"></div></section></aside>
+  </div>
+</main>
+<script type="module" src="./assets/cockpit.js"></script>
+</body></html>

@@ -1,69 +1,42 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LogEarn · Adaptive Inventory Research</title><style>
 :root{color-scheme:dark;--bg:#0a1018;--panel:#111c29;--line:#26364a;--text:#e6edf6;--muted:#9aafc6;--accent:#6fdfbe}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,sans-serif}
-header,main{max-width:1440px;margin:auto;padding:20px 28px}header{display:flex;justify-content:space-between;
-align-items:center;border-bottom:1px solid var(--line)}h1{font-size:21px;margin:0}h2{font-size:17px;margin:0 0 12px}
-h3{font-size:14px;margin:18px 0 8px}small,.muted{color:var(--muted)}.notice{border-left:3px solid #e7b45a;
-background:#211d17;padding:12px;margin-bottom:14px}.shell{display:grid;grid-template-columns:310px 1fr;gap:16px}
+header,main{max-width:1440px;margin:auto;padding:20px 28px}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line)}
+h1{font-size:21px;margin:0}h2{font-size:17px;margin:0 0 12px}h3{font-size:14px;margin:18px 0 8px}small,.muted{color:var(--muted)}
+.notice{border-left:3px solid #e7b45a;background:#211d17;padding:12px;margin-bottom:14px}.shell{display:grid;grid-template-columns:310px 1fr;gap:16px}
 aside,section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;min-width:0}
 label{display:block;color:var(--muted);font-size:12px;margin-top:10px}input,select,textarea,button{font:inherit}
-input:not([type=checkbox]),select,textarea{width:100%;background:#0b1420;border:1px solid var(--line);color:var(--text);
-border-radius:5px;padding:8px;margin-top:4px}button{padding:8px 12px;background:#172a3b;border:1px solid #345166;
-color:var(--text);border-radius:5px;cursor:pointer}button.primary{color:#081b18;background:var(--accent);
-border-color:var(--accent);font-weight:700}.buttons,.nav{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
-.nav button.active{border-color:var(--accent);color:var(--accent)}.metrics{display:grid;
-grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin:10px 0}.metric{background:#0b1420;
-border:1px solid var(--line);border-radius:6px;padding:10px}.metric strong{display:block;font-size:19px}
-.scroll{overflow:auto;max-height:440px;border:1px solid var(--line);margin:8px 0}table{width:100%;
-border-collapse:collapse;white-space:nowrap;font-size:12px}th,td{padding:8px;text-align:left;
-border-bottom:1px solid var(--line)}#error{color:#ffaaa4;white-space:pre-wrap}
-svg{width:100%;height:150px;background:#0b1420;border-radius:6px}
-.subgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}.sectionnote{color:var(--muted);font-size:12px}
-</style></head><body><header><div><h1>LogEarn / Adaptive Inventory</h1><small>RESEARCH TERMINAL · OFFLINE</small>
-</div><small>不连接钱包 · 不签名 · 不发送交易</small></header><main>
+input:not([type=checkbox]),select,textarea{width:100%;background:#0b1420;border:1px solid var(--line);color:var(--text);border-radius:5px;padding:8px;margin-top:4px}
+button{padding:8px 12px;background:#172a3b;border:1px solid #345166;color:var(--text);border-radius:5px;cursor:pointer}
+button.primary{color:#081b18;background:var(--accent);border-color:var(--accent);font-weight:700}.buttons,.nav{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.nav button.active{border-color:var(--accent);color:var(--accent)}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin:10px 0}
+.metric{background:#0b1420;border:1px solid var(--line);border-radius:6px;padding:10px}.metric strong{display:block;font-size:19px}
+.scroll{overflow:auto;max-height:440px;border:1px solid var(--line);margin:8px 0}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:12px}
+th,td{padding:8px;text-align:left;border-bottom:1px solid var(--line)}#error{color:#ffaaa4;white-space:pre-wrap}
+svg{width:100%;height:150px;background:#0b1420;border-radius:6px}.subgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}.sectionnote{color:var(--muted);font-size:12px}
+</style></head><body><header><div><h1>LogEarn / Adaptive Inventory</h1><small>RESEARCH TERMINAL · OFFLINE</small></div><small>不连接钱包 · 不签名 · 不发送交易</small></header><main>
 <div class="notice">研究数据为合成示例或未验收导入事件，不构成实盘收益预测。</div><div class="shell"><aside>
-<h2>业务输入</h2><label>资产场景<select id="entry"><option value="holding">已持有 MEME</option>
-<option value="sol">持有 SOL</option><option value="position">已有 LP Position</option></select></label>
-<label>Pool<input id="pool" value="DEMO_POOL"></label><div class="subgrid"><label>SOL<input id="sol" type="number"
-min="0" step="any" value="5"></label><label>MEME<input id="meme" type="number" min="0" step="any" value="50000">
-</label></div><label>初始价格<input id="initialPrice" type="number" min="0" step="any" value="0.0001"></label>
-<label id="positionLabel">已有仓位 JSON<textarea id="positionBins">[{"id":1,"x":30000,"y":0},
-{"id":-1,"x":0,"y":1}]</textarea></label><label>目标<select id="goal"><option value="balanced">平衡型</option>
-<option value="defensive">防御型</option><option value="growth">趋势型</option></select></label>
-<label>预测周期<select id="horizon"><option value="480">8 分钟</option><option value="10800">3 小时</option>
-<option value="86400">24 小时</option><option value="259200">3 天</option><option value="604800">7 天</option>
-</select></label><label><input id="dispose" type="checkbox">允许出售现货</label>
-<details><summary>风险预算</summary><label>最大压力亏损<input id="maxLoss" type="number" step="any" value="6"></label>
-<label>最低 SOL<input id="reserve" type="number" step="any" value="1"></label>
-<label>最大 MEME 比例<input id="ratio" type="number" step="any" value=".65"></label>
-<label>最大 MEME 数量<input id="maxX" type="number" step="any" value="200000"></label></details>
-<h3>数据集</h3><label>合成市场<select id="scenario"><option value="range">震荡</option><option value="up">上涨</option>
-<option value="down">下跌</option><option value="crash">崩盘</option></select></label><div class="buttons">
-<button id="demo">加载示例</button></div><label>导入 JSON<input id="file" type="file"
-accept=".json,application/json"></label><div id="dataStatus" class="sectionnote"></div>
+<h2>业务输入</h2><label>资产场景<select id="entry"><option value="holding">已持有 MEME</option><option value="sol">持有 SOL</option><option value="position">已有 LP Position</option></select></label>
+<label>Pool<input id="pool" value="DEMO_POOL"></label><div class="subgrid"><label>SOL<input id="sol" type="number" min="0" step="any" value="5"></label><label>MEME<input id="meme" type="number" min="0" step="any" value="50000"></label></div>
+<label>初始价格<input id="initialPrice" type="number" min="0" step="any" value="0.0001"></label>
+<label id="positionLabel">已有仓位 JSON<textarea id="positionBins">[{"id":1,"x":30000,"y":0},{"id":-1,"x":0,"y":1}]</textarea></label>
+<label>目标<select id="goal"><option value="balanced">平衡型</option><option value="defensive">防御型</option><option value="growth">趋势型</option></select></label>
+<label>预测周期<select id="horizon"><option value="480">8 分钟</option><option value="10800">3 小时</option><option value="86400">24 小时</option><option value="259200">3 天</option><option value="604800">7 天</option></select></label>
+<label><input id="dispose" type="checkbox">允许出售现货</label>
+<details><summary>风险预算</summary><label>最大压力亏损<input id="maxLoss" type="number" step="any" value="6"></label><label>最低 SOL<input id="reserve" type="number" step="any" value="1"></label><label>最大 MEME 比例<input id="ratio" type="number" step="any" value=".65"></label><label>最大 MEME 数量<input id="maxX" type="number" step="any" value="200000"></label></details>
+<h3>数据集</h3><label>合成市场<select id="scenario"><option value="range">震荡</option><option value="up">上涨</option><option value="down">下跌</option><option value="crash">崩盘</option></select></label>
+<div class="buttons"><button id="demo">加载示例</button></div><label>导入 JSON<input id="file" type="file" accept=".json,application/json"></label><div id="dataStatus" class="sectionnote"></div>
 <label>分析时点<input id="asof" type="number" min="1" value="5"></label>
-<div class="buttons"><button id="analyze" class="primary">分析 LP 方案</button><button id="compare">策略对照</button>
-</div><p id="error" role="alert"></p></aside><div><nav class="nav"><button data-tab="opportunity">收益机会</button>
-<button data-tab="plan" class="active">LP 方案</button><button data-tab="position">模拟持仓</button>
-<button data-tab="lab">策略实验室</button><button data-tab="review">收益复盘</button></nav>
-<section id="opportunity" hidden><h2>市场机会筛选</h2><button id="screen">筛选当前数据集</button>
-<div id="opportunityResult"></div></section><section id="plan"><h2>LP 方案与数学模型</h2><div id="planResult">
-输入资产后点击分析。</div></section><section id="position" hidden><h2>逐事件模拟持仓</h2><div class="buttons">
-<button id="startAdaptive" class="primary">开始 Adaptive 模拟</button><button id="startManual">开始手动模拟</button>
-<button id="next">下一事件</button><button id="remaining">回放剩余事件</button></div><p id="progress" class="sectionnote">
-</p><h3>虚拟业务动作</h3><label>动作<select id="action"><option value="PLAN">采用当前模型方案</option>
-<option value="OPEN">固定分布建仓</option><option value="ADD">追加 LP</option><option value="REPOSITION">调仓</option>
-<option value="REDUCE">减仓</option><option value="CLAIM">领取费用</option><option value="REMOVE_AND_HOLD">撤池保留库存</option>
-<option value="REMOVE_AND_DISPOSE">撤池并处置库存</option><option value="DISPOSE">独立处置现货</option>
-<option value="FUND">追加资金</option><option value="WITHDRAW">提取资金</option></select></label><div class="subgrid">
-<label>外部 SOL<input id="flowY" type="number" min="0" step="any" value="1"></label>
-<label>外部 MEME<input id="flowX" type="number" min="0" step="any" value="0"></label></div><label>执行情景
-<select id="execution"><option value="normal">正常</option><option value="fail">失败</option>
-<option value="partial">部分完成</option><option value="expire">过期</option></select></label><div class="buttons">
-<button id="submit">提交虚拟动作</button><button id="save">导出账本 JSON</button></div><div id="positionResult"></div>
-</section><section id="lab" hidden><h2>策略实验室</h2><div class="buttons"><button id="labRun">运行策略对照</button>
-<button id="suite">压力对照</button></div><div id="labResult"></div></section><section id="review" hidden>
-<h2>收益归因与账本复盘</h2><div id="reviewResult">先运行模拟或策略对照。</div></section></div></div></main>
+<div class="buttons"><button id="analyze" class="primary">分析 LP 方案</button><button id="compare">策略对照</button></div><p id="error" role="alert"></p></aside><div>
+<nav class="nav"><button data-tab="opportunity">收益机会</button><button data-tab="plan" class="active">LP 方案</button><button data-tab="position">模拟持仓</button><button data-tab="lab">策略实验室</button><button data-tab="review">收益复盘</button></nav>
+<section id="opportunity" hidden><h2>市场机会筛选</h2><button id="screen">筛选当前数据集</button><div id="opportunityResult"></div></section>
+<section id="plan"><h2>LP 方案与数学模型</h2><div id="planResult">输入资产后点击分析。</div></section>
+<section id="position" hidden><h2>逐事件模拟持仓</h2><div class="buttons"><button id="startAdaptive" class="primary">开始 Adaptive 模拟</button><button id="startManual">开始手动模拟</button><button id="next">下一事件</button><button id="remaining">回放剩余事件</button></div><p id="progress" class="sectionnote"></p>
+<h3>虚拟业务动作</h3><label>动作<select id="action"><option value="PLAN">采用当前模型方案</option><option value="OPEN">固定分布建仓</option><option value="ADD">追加 LP</option><option value="REPOSITION">调仓</option><option value="REDUCE">减仓</option><option value="CLAIM">领取费用</option><option value="REMOVE_AND_HOLD">撤池保留库存</option><option value="REMOVE_AND_DISPOSE">撤池并处置库存</option><option value="DISPOSE">独立处置现货</option><option value="FUND">追加资金</option><option value="WITHDRAW">提取资金</option></select></label>
+<div class="subgrid"><label>外部 SOL<input id="flowY" type="number" min="0" step="any" value="1"></label><label>外部 MEME<input id="flowX" type="number" min="0" step="any" value="0"></label></div>
+<label>执行情景<select id="execution"><option value="normal">正常</option><option value="fail">失败</option><option value="partial">部分完成</option><option value="expire">过期</option></select></label>
+<div class="buttons"><button id="submit">提交虚拟动作</button><button id="save">导出账本 JSON</button></div><div id="positionResult"></div></section>
+<section id="lab" hidden><h2>策略实验室</h2><div class="buttons"><button id="labRun">运行策略对照</button><button id="suite">压力对照</button></div><div id="labResult"></div></section>
+<section id="review" hidden><h2>收益归因与账本复盘</h2><div id="reviewResult">先运行模拟或策略对照。</div></section></div></div></main>
 <script type="module" src="./app.mjs"></script></body></html>

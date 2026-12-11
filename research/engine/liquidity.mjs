@@ -5,64 +5,50 @@ import {bidCap} from './risk.mjs';
 
 const weightCache = new Map(), POW10_BIG = Array.from({ length: 19 }, (_, i) => 10n ** BigInt(i));
 const _f64 = new Float64Array(1), _u64 = new BigUint64Array(_f64.buffer), absB = n => (n < 0n ? -n : n);
+const okDec = d => Number.isInteger(d) && d >= 0 && d <= 18, minB = (a, b) => (a > b ? b : a);
 function scaledFloatFloor(v, decimals) {
-  assert(Number.isInteger(decimals) && decimals >= 0 && decimals <= 18, "invalid decimals");
+  assert(okDec(decimals), "invalid decimals");
   if (!Number.isFinite(v) || v <= 0) return 0n;
   _f64[0] = v;
   const bits = _u64[0], be = Number((bits >> 52n) & 0x7ffn);
-  const mant = (bits & ((1n << 52n) - 1n)) | (be === 0 ? 0n : (1n << 52n));
-  const sh = be === 0 ? 1074 : 52 - (be - 1023), num = mant * POW10_BIG[decimals];
+  const mant = (bits & ((1n << 52n) - 1n)) | (be === 0 ? 0n : (1n << 52n)), sh = be === 0 ? 1074 : 52 - (be - 1023), num = mant * POW10_BIG[decimals];
   return sh <= 0 ? (num << BigInt(-sh)) : (sh >= 128 ? 0n : (num >> BigInt(sh)));
 }
 function exactHuman(rawInt, dec) {
-  assert(Number.isInteger(dec) && dec >= 0 && dec <= 18, "invalid decimals");
+  assert(okDec(dec), "invalid decimals");
   if (rawInt <= 0n) return 0;
   let v = Number(rawInt) / Number(POW10_BIG[dec]);
-  if (scaledFloatFloor(v, dec) < rawInt) [_f64[0], _u64[0], v] = [v, (_f64[0] = v, _u64[0] + 1n), _f64[0]];
-  return v;
+  return scaledFloatFloor(v, dec) < rawInt ? (_f64[0] = v, _u64[0] += 1n, _f64[0]) : v;
 }
 function snapActiveBinInteger(actX, actY, raw) {
   const xr = BigInt(raw.xRaw), yr = BigInt(raw.yRaw), dxD = Number(raw.decimalsX), dyD = Number(raw.decimalsY);
-  const okD = d => Number.isInteger(d) && d >= 0 && d <= 18;
-  if ((xr <= 0n && yr <= 0n) || !okD(dxD) || !okD(dyD)) return [0, 0];
+  if ((xr <= 0n && yr <= 0n) || !okDec(dxD) || !okDec(dyD)) return [0, 0];
   if (xr === 0n || yr === 0n) {
-    const d = scaledFloatFloor(xr === 0n ? actY : actX, xr === 0n ? dyD : dxD);
-    const h = d > 0n ? exactHuman(d, xr === 0n ? dyD : dxD) : 0;
+    const dec = xr === 0n ? dyD : dxD, d = scaledFloatFloor(xr === 0n ? actY : actX, dec), h = d > 0n ? exactHuman(d, dec) : 0;
     return xr === 0n ? [0, h] : [h, 0];
   }
   const dxL = scaledFloatFloor(actX, dxD), dyL = scaledFloatFloor(actY, dyD);
   if (dxL <= 0n || dyL <= 0n) return [0, 0];
-  const xDom = dxL * yr <= dyL * xr, minB = (a, b) => (a > b ? b : a);
-  const dx = xDom ? dxL : minB((dyL * xr + yr / 2n) / yr, dxL);
-  const dy = !xDom ? dyL : minB((dxL * yr + xr / 2n) / xr, dyL);
-  return dx <= 0n || dy <= 0n || absB(dx * yr - dy * xr) > (xr >= yr ? xr : yr)
-    ? [0, 0] : [exactHuman(dx, dxD), exactHuman(dy, dyD)];
+  const xDom = dxL * yr <= dyL * xr, dx = xDom ? dxL : minB((dyL * xr + yr / 2n) / yr, dxL), dy = !xDom ? dyL : minB((dxL * yr + xr / 2n) / xr, dyL);
+  return dx <= 0n || dy <= 0n || absB(dx * yr - dy * xr) > (xr >= yr ? xr : yr) ? [0, 0] : [exactHuman(dx, dxD), exactHuman(dy, dyD)];
 }
-const pay = (s, cost) => (finite(cost, "cost"), assert(s.wallet.y + EPS >= cost, "insufficient SOL for cost"),
-  [s.wallet.y, s.cost] = [Math.max(0, s.wallet.y - cost), s.cost + cost]);
+const pay = (s, cost) => (finite(cost, "cost"), assert(s.wallet.y + EPS >= cost, "insufficient SOL for cost"), [s.wallet.y, s.cost] = [Math.max(0, s.wallet.y - cost), s.cost + cost]);
 function release(s, fraction = 1) {
   finite(fraction, "fraction", 0, 1);
   const keep = 1 - fraction, next = [];
   for (const b of s.bins) {
-    [s.wallet.x, s.wallet.y] = [s.wallet.x + b.x * fraction, s.wallet.y + b.y * fraction];
-    [b.x, b.y, b.liquidity] = [b.x * keep, b.y * keep, b.liquidity * keep];
+    [s.wallet.x, s.wallet.y, b.x, b.y, b.liquidity] = [s.wallet.x + b.x * fraction, s.wallet.y + b.y * fraction, b.x * keep, b.y * keep, b.liquidity * keep];
     if (b.liquidity > EPS) next.push(b);
   }
   [s.bins, s.status] = [next, next.length ? "OPEN" : "FLAT"];
 }
-function claim(s) {
-  [s.wallet.x, s.wallet.y] = [s.wallet.x + s.pendingFees.x, s.wallet.y + s.pendingFees.y];
-  [s.claimed.x, s.claimed.y] = [s.claimed.x + s.pendingFees.x, s.claimed.y + s.pendingFees.y];
-  s.pendingFees = { x: 0, y: 0 };
-}
+const claim = s => ([s.wallet.x, s.wallet.y, s.claimed.x, s.claimed.y, s.pendingFees] = [s.wallet.x + s.pendingFees.x, s.wallet.y + s.pendingFees.y, s.claimed.x + s.pendingFees.x, s.claimed.y + s.pendingFees.y, { x: 0, y: 0 }]);
 function spot(s, c, p, q, m, t) {
   if (!m?.ref.valid || !Number.isFinite(m.exitDepth) || m.exitDepth <= 0) return 0;
-  const sign = Math.sign(q), e = p * (1 + sign * c.slippageBps / 10000);
-  const amt = Math.min(Math.abs(q), m.exitDepth / p, sign > 0 ? s.wallet.y / e : s.wallet.x);
+  const sign = Math.sign(q), e = p * (1 + sign * c.slippageBps / 10000), amt = Math.min(Math.abs(q), m.exitDepth / p, sign > 0 ? s.wallet.y / e : s.wallet.x);
   if (amt < EPS) return 0;
   const d = sign * amt;
-  [s.wallet.x, s.wallet.y] = [Math.max(0, s.wallet.x + d), Math.max(0, s.wallet.y - d * e)];
-  s.turnover += amt * e;
+  [s.wallet.x, s.wallet.y, s.turnover] = [Math.max(0, s.wallet.x + d), Math.max(0, s.wallet.y - d * e), s.turnover + amt * e];
   s.fills.push({ id: "spot:" + s.fills.length, t, kind: "SPOT", q: d, price: e, reference: p, feeX: 0, feeY: 0 });
   return d;
 }
@@ -76,21 +62,17 @@ function weights(n, shape, alpha, skew = 0) {
   const edge = Array.from({ length: n }, (_, i) => 0.1 + ((i + 1) / n) ** 2), edgeSum = edge.reduce((a, b) => a + b, 0);
   const raw = edge.map((ev, i) => {
     const u = (i + 1) / n;
-    const base = sid === 0 ? 1 / n : sid === 1 ? Math.exp(-3 * u * u)
-      : sid === 2 ? ev / edgeSum : alpha / n + (1 - alpha) * ev / edgeSum;
-    return base * Math.exp(skew * u);
+    return (sid === 0 ? 1 / n : sid === 1 ? Math.exp(-3 * u * u) : sid === 2 ? ev / edgeSum : alpha / n + (1 - alpha) * ev / edgeSum) * Math.exp(skew * u);
   });
   const tot = raw.reduce((a, b) => a + b, 0), out = Object.freeze(raw.map(v => v / tot));
   if (weightCache.size >= 4096) weightCache.delete(weightCache.keys().next().value);
   return weightCache.set(ck, out).get(ck);
 }
-function capBinsToPoolLiquidity(bins, poolBins, c, mid, activeRaw = null, blockedBins = null,
-    lut = getPriceLut(c), existingBins = null) {
+function capBinsToPoolLiquidity(bins, poolBins, c, mid, activeRaw = null, blockedBins = null, lut = getPriceLut(c), existingBins = null) {
   if (!bins.length || !poolBins || !Object.keys(poolBins).length) return bins;
   const blocked = blockedBins instanceof Set ? blockedBins : (blockedBins ? new Set(blockedBins) : null);
   const existing = new Map((existingBins || []).map(eb => [eb.id, eb.liquidity]));
-  const maxR = Math.min(c.maxBinShare, 0.10), cf = Math.min(maxR / Math.max(EPS, 1 - maxR), 0.10) * 0.90;
-  const caps = new Map(), kept = [];
+  const maxR = Math.min(c.maxBinShare, 0.10), cf = Math.min(maxR / Math.max(EPS, 1 - maxR), 0.10) * 0.90, caps = new Map(), kept = [];
   let exX = 0, exY = 0;
   for (const b of bins) {
     const ext = poolBins[b.id], rawCap = blocked?.has(b.id) || !Number.isFinite(ext) || ext <= EPS ? 0 : ext * cf;
@@ -109,9 +91,7 @@ function capBinsToPoolLiquidity(bins, poolBins, c, mid, activeRaw = null, blocke
     if (liq > EPS) kept.push({ id: b.id, x: nx, y: ny, liquidity: liq });
   }
   for (let side = 0; side < 2; side++) for (let k = 0, rem = side === 0 ? exY : exX; k < 3 && rem > EPS; k++) {
-    const tg = kept.filter(kb => (side === 0 ? kb.id < mid : kb.id > mid)).map(kb => ({
-      kb, h: Math.max(0, caps.get(kb.id) - kb.liquidity) / (side === 0 ? 1 : fastPrice(c, lut, kb.id))
-    })).filter(t => t.h > EPS);
+    const tg = kept.filter(kb => (side === 0 ? kb.id < mid : kb.id > mid)).map(kb => ({ kb, h: Math.max(0, caps.get(kb.id) - kb.liquidity) / (side === 0 ? 1 : fastPrice(c, lut, kb.id)) })).filter(t => t.h > EPS);
     const tot = sumBy(tg, t => t.h);
     if (tot <= EPS) break;
     let used = 0;
@@ -126,11 +106,9 @@ function capBinsToPoolLiquidity(bins, poolBins, c, mid, activeRaw = null, blocke
   }
   return kept.filter(b => b.liquidity > EPS).sort((a, b) => a.id - b.id);
 }
-function planBins(c, p, bid, ask, spec, activeBinRatio = null, activeRaw = null,
-    activeAllowed = true, lut = getPriceLut(c)) {
+function planBins(c, p, bid, ask, spec, activeBinRatio = null, activeRaw = null, activeAllowed = true, lut = getPriceLut(c)) {
   const mid = binId(c, p), n = spec.width, pMid = fastPrice(c, lut, mid), active = spec.active ?? 0;
-  const wb = weights(n, spec.shape, spec.alphaBid ?? 0.5, spec.skewBid ?? 0);
-  const wa = weights(n, spec.shape, spec.alphaAsk ?? 0.5, spec.skewAsk ?? 0);
+  const wb = weights(n, spec.shape, spec.alphaBid ?? 0.5, spec.skewBid ?? 0), wa = weights(n, spec.shape, spec.alphaAsk ?? 0.5, spec.skewAsk ?? 0);
   let actX = activeAllowed && active > 0 ? ask * active : 0, actY = activeAllowed && active > 0 ? bid * active : 0;
   if (activeAllowed && active > 0 && Number.isFinite(activeBinRatio) && activeBinRatio >= 0 && activeBinRatio <= 1) {
     const tv = active * (ask * pMid + bid);
@@ -141,36 +119,24 @@ function planBins(c, p, bid, ask, spec, activeBinRatio = null, activeRaw = null,
       [actY, actX] = [mv * activeBinRatio, (mv * (1 - activeBinRatio)) / pMid];
     }
   }
-  if (active > 0 && activeAllowed && activeRaw && (actX > 0 || actY > 0)) {
-    [actX, actY] = snapActiveBinInteger(actX, actY, activeRaw);
-  }
+  if (active > 0 && activeAllowed && activeRaw && (actX > 0 || actY > 0)) [actX, actY] = snapActiveBinInteger(actX, actY, activeRaw);
   const remBid = Math.max(0, bid - actY), remAsk = Math.max(0, ask - actX), out = [];
-  if (remBid > EPS) {
-    for (let i = n - 1; i >= 0; i--) {
-      if (remBid * wb[i] > EPS) out.push({ id: mid - 1 - i, x: 0, y: remBid * wb[i], liquidity: remBid * wb[i] });
-    }
-  }
+  if (remBid > EPS) for (let i = n - 1; i >= 0; i--) if (remBid * wb[i] > EPS) out.push({ id: mid - 1 - i, x: 0, y: remBid * wb[i], liquidity: remBid * wb[i] });
   if (actX * pMid + actY > EPS) out.push({ id: mid, x: actX, y: actY, liquidity: actX * pMid + actY });
   if (remAsk > EPS) {
     const ax = Array.from({ length: n }, (_, i) => wa[i] / fastPrice(c, lut, mid + 1 + i)), axs = sumBy(ax, v => v);
-    if (axs > 0) {
-      for (let i = 0; i < n; i++) {
-        const x = ax[i] * (remAsk / axs), liq = x * fastPrice(c, lut, mid + 1 + i);
-        if (liq > EPS) out.push({ id: mid + 1 + i, x, y: 0, liquidity: liq });
-      }
+    if (axs > 0) for (let i = 0; i < n; i++) {
+      const x = ax[i] * (remAsk / axs), liq = x * fastPrice(c, lut, mid + 1 + i);
+      if (liq > EPS) out.push({ id: mid + 1 + i, x, y: 0, liquidity: liq });
     }
   }
   return out;
 }
 function deploy(s, c, p, spec, lut = getPriceLut(c)) {
-  const mkt = s.market ?? {}, ratio = Number.isFinite(mkt.activeBinRatio) ? mkt.activeBinRatio : null;
-  const activeRaw = mkt.activeBinRaw ?? null, activeAllowed = mkt.activeBinAllowed !== false;
-  const cap = bidCap(s, c, p, planBins(c, p, 1, 0, spec, ratio, activeRaw, activeAllowed, lut), lut);
-  const bid = Math.min(spec.bidFraction * cap, Math.max(0, s.wallet.y - c.minSolReserve));
+  const mkt = s.market ?? {}, ratio = Number.isFinite(mkt.activeBinRatio) ? mkt.activeBinRatio : null, activeRaw = mkt.activeBinRaw ?? null, activeAllowed = mkt.activeBinAllowed !== false;
+  const bid = Math.min(spec.bidFraction * bidCap(s, c, p, planBins(c, p, 1, 0, spec, ratio, activeRaw, activeAllowed, lut), lut), Math.max(0, s.wallet.y - c.minSolReserve));
   let bins = planBins(c, p, bid, s.wallet.x * spec.askFraction, spec, ratio, activeRaw, activeAllowed, lut);
-  if (mkt.paperTargetMode === true && s.poolBins) {
-    bins = capBinsToPoolLiquidity(bins, s.poolBins, c, binId(c, p), activeRaw, mkt.blockedBins, lut, s.bins);
-  }
+  if (mkt.paperTargetMode === true && s.poolBins) bins = capBinsToPoolLiquidity(bins, s.poolBins, c, binId(c, p), activeRaw, mkt.blockedBins, lut, s.bins);
   let totY = 0, totX = 0;
   for (const b of bins) {
     [totY, totX] = [totY + b.y, totX + b.x];
@@ -178,15 +144,12 @@ function deploy(s, c, p, spec, lut = getPriceLut(c)) {
     if (old) [old.x, old.y, old.liquidity] = [old.x + b.x, old.y + b.y, old.liquidity + b.liquidity];
     else s.bins.push(b);
   }
-  [s.wallet.y, s.wallet.x, s.status] = [Math.max(0, s.wallet.y - totY), Math.max(0, s.wallet.x - totX),
-    s.bins.length ? "OPEN" : "FLAT"];
+  [s.wallet.y, s.wallet.x, s.status] = [Math.max(0, s.wallet.y - totY), Math.max(0, s.wallet.x - totX), s.bins.length ? "OPEN" : "FLAT"];
   return { bid: totY, ask: totX };
 }
 function applyAction(s, c, action, t, opts = {}) {
   assert(isObj(s, "invalid state") && s.wallet && Array.isArray(s.bins), "invalid state");
-  isObj(c, "invalid config");
-  isObj(action, "invalid action");
-  assert(typeof action.type === "string", "invalid action");
+  assert(isObj(c, "invalid config") && typeof isObj(action, "invalid action").type === "string", "invalid action");
   finite(t, "action time");
   const k = action.type, p = fresh(s, c, t) ? s.market.ref.price : null;
   assert(!["DISPOSE", "REMOVE_AND_DISPOSE"].includes(k) || s.allowDispose === true, "DISPOSAL_NOT_ALLOWED");
@@ -194,14 +157,11 @@ function applyAction(s, c, action, t, opts = {}) {
   if (k === "FUND" || k === "WITHDRAW") {
     assert(p !== null, "reference required for external flows");
     const x = finite(action.x ?? 0, "flow x"), y = finite(action.y ?? 0, "flow y"), sign = k === "FUND" ? 1 : -1;
-    if (sign < 0) assert(x <= Math.min(s.wallet.x, s.baseline.x) + EPS &&
-      y <= Math.min(s.wallet.y, s.baseline.y) + EPS, "withdraw exceeds wallet or matched HODL inventory");
-    [s.wallet.x, s.wallet.y] = [Math.max(0, s.wallet.x + sign * x), Math.max(0, s.wallet.y + sign * y)];
-    [s.baseline.x, s.baseline.y] = [Math.max(0, s.baseline.x + sign * x), Math.max(0, s.baseline.y + sign * y)];
+    if (sign < 0) assert(x <= Math.min(s.wallet.x, s.baseline.x) + EPS && y <= Math.min(s.wallet.y, s.baseline.y) + EPS, "withdraw exceeds wallet or matched HODL inventory");
+    [s.wallet.x, s.wallet.y, s.baseline.x, s.baseline.y] = [Math.max(0, s.wallet.x + sign * x), Math.max(0, s.wallet.y + sign * y), Math.max(0, s.baseline.x + sign * x), Math.max(0, s.baseline.y + sign * y)];
     return (s.externalFlows += sign * (x * p + y), { status: "CONFIRMED" });
   }
-  const isRem = ["REDUCE", "REMOVE", "REMOVE_AND_HOLD", "REMOVE_AND_DISPOSE"].includes(k);
-  const isDep = k === "OPEN" || k === "ADD" || k === "REPOSITION";
+  const isRem = ["REDUCE", "REMOVE", "REMOVE_AND_HOLD", "REMOVE_AND_DISPOSE"].includes(k), isDep = k === "OPEN" || k === "ADD" || k === "REPOSITION";
   assert(k === "CLAIM" || k === "DISPOSE" || isRem || isDep, "unsupported action " + k);
   assert(p !== null || ["CLAIM", "REMOVE", "REMOVE_AND_HOLD", "REDUCE"].includes(k), "reference required for " + k);
   const wanted = k === "DISPOSE" ? Math.min(finite(action.quantity ?? s.wallet.x, "dispose quantity"), s.wallet.x) : 0;
@@ -212,14 +172,11 @@ function applyAction(s, c, action, t, opts = {}) {
     assert(s.rebalances < c.maxRebalances && s.rebalanceTurnover + s.turnover < c.maxTurnoverSol, "REBALANCE_BUDGET");
   }
   if (k === "OPEN") assert(s.bins.length === 0, "OPEN requires flat position");
-  const needPlan = isDep && !(k === "REPOSITION" && opts.partial);
-  const spec = needPlan ? (isObj(action.spec, "invalid plan"), { ...action.spec }) : null;
+  const needPlan = isDep && !(k === "REPOSITION" && opts.partial), spec = needPlan ? { ...isObj(action.spec, "invalid plan") } : null;
   const acq = needPlan && action.acquireSol != null ? finite(action.acquireSol, "acquireSol") : 0;
   if (needPlan) {
     assert(Number.isInteger(spec.width) && spec.width > 0 && spec.width <= 50, "invalid plan");
-    for (const key of ["bidFraction", "askFraction", "active", "alphaBid", "alphaAsk"]) {
-      if (spec[key] != null || key.endsWith("Fraction")) finite(spec[key], key, 0, 1);
-    }
+    for (const key of ["bidFraction", "askFraction", "active", "alphaBid", "alphaAsk"]) if (spec[key] != null || key.endsWith("Fraction")) finite(spec[key], key, 0, 1);
     weights(spec.width, spec.shape, spec.alphaBid ?? 0.5, spec.skewBid ?? 0);
     weights(spec.width, spec.shape, spec.alphaAsk ?? 0.5, spec.skewAsk ?? 0);
     binId(c, p);
@@ -235,18 +192,14 @@ function applyAction(s, c, action, t, opts = {}) {
     release(s, fraction * (opts.partial ? 0.5 : 1));
     if (k.startsWith("REMOVE")) claim(s);
     const sold = k === "REMOVE_AND_DISPOSE" && !opts.partial ? -spot(s, c, p, -s.wallet.x, s.market, t) : 0;
-    const partialDis = opts.partial ? "DISPOSE_NOT_ATTEMPTED" : "DISPOSE";
-    return { status: opts.partial || (k === "REMOVE_AND_DISPOSE" && s.wallet.x > EPS) ? "PARTIAL" : "CONFIRMED",
-      remainingInventory: s.wallet.x, sold,
-      phases: k === "REMOVE_AND_DISPOSE" ? ["REMOVE", partialDis] : ["REMOVE"] };
+    return { status: opts.partial || (k === "REMOVE_AND_DISPOSE" && s.wallet.x > EPS) ? "PARTIAL" : "CONFIRMED", remainingInventory: s.wallet.x, sold, phases: k === "REMOVE_AND_DISPOSE" ? ["REMOVE", opts.partial ? "DISPOSE_NOT_ATTEMPTED" : "DISPOSE"] : ["REMOVE"] };
   }
   if (k === "REPOSITION") {
     s.rebalanceTurnover += sumBy(s.bins, b => b.x * p + b.y);
     [release(s), claim(s), s.rebalances++];
     if (opts.partial) return { status: "PARTIAL", reason: "REMOVED_NOT_REDEPLOYED" };
   }
-  if (acq > 0) spot(s, c, p, Math.min(acq, Math.max(0, s.wallet.y - c.minSolReserve)) /
-    (p * (1 + c.slippageBps / 10000)), s.market, t);
+  if (acq > 0) spot(s, c, p, Math.min(acq, Math.max(0, s.wallet.y - c.minSolReserve)) / (p * (1 + c.slippageBps / 10000)), s.market, t);
   if (opts.partial) [spec.bidFraction, spec.askFraction] = [spec.bidFraction * 0.5, spec.askFraction * 0.5];
   const d = deploy(s, c, p, spec);
   if (k === "REPOSITION") s.rebalanceTurnover += d.bid + d.ask * p;

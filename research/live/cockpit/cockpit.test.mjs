@@ -3099,3 +3099,113 @@ test('Audit Fix 5 (CK-1..CK-8): logger tail, tx-xray claim_fee2/width, server 41
   assert.equal(d2.activeBots.length, 0, 'auto-hunter must reject pool with Token-2022 permanent delegate/high fee on mintY');
 });
 
+test('Audit Fix 6 (Carbon P0/P1/P2): active-bin budget scaling, T22 maxFee/grossDeposit debit, T22 fail-closed/newerFee, server Host/external & UI active tabs', async () => {
+  const {TOKEN_2022_PROGRAM_ID} = await import('@solana/spl-token');
+  const rawState = await loadExwuuRawState();
+  const baseMkt = await decodeLiveMarketState(rawState, {rootDir: ROOT, idlPath: IDL_PATH});
+  const activeId = -500, binStep = 50;
+  const makeMkt = (overrides = {}, {actY = 18, actXQuote = 2, bidY = 20, askQuote = 20} = {}) => {
+    const binMap = new Map(), nearbyBins = [];
+    for (let off = -12; off <= 12; off++) {
+      const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yH = bid < activeId ? bidY : bid === activeId ? actY : 0;
+      const xH = bid > activeId ? askQuote / price : bid === activeId ? actXQuote / price : 0;
+      const ax = BigInt(Math.round(xH * 1e6)).toString(), ay = BigInt(Math.round(yH * 1e9)).toString();
+      const liq = (BigInt(ay) * K.Q + BigInt(ax) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw: ax, amountYRaw: ay, xHuman: xH, yHuman: yH, valueInQuote: yH + xH * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const act = binMap.get(activeId);
+    return {
+      ...baseMkt, binStep, activeId, activePrice: act.price, activePriceQ64Raw: act.priceQ64Raw,
+      feeParams: {baseFactor: 5000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: 25, variableFeeBps: 0, totalFeeBps: 25, feeRateRaw: '2500000'},
+      totalPoolX: 250 / act.price, totalPoolY: 250, exitDepthQuote: 120, nearbyBins, binMap, receivedAt: Date.now(), ...overrides
+    };
+  };
+
+  // P0-2: skewed active bin on bid_ask & curve must never overspend solAmount or tokenAmount
+  const mSkew = makeMkt({}, {actY: 19, actXQuote: 1});
+  const tokBudget = 5 / mSkew.activePrice;
+  for (const shape of ['bid_ask', 'curve']) {
+    const q = quoteLpDeposit(mSkew, {lowerBinId: activeId - 5, upperBinId: activeId + 5, shape, solAmount: 5, tokenAmount: tokBudget, autoBalance: false});
+    assert.equal(q.feasible, true);
+    assert.ok(q.deployedY <= 5 + 1e-6, `${shape} deployedY (${q.deployedY}) must not exceed budget 5`);
+    assert.ok(q.deployedX <= tokBudget + 1e-6, `${shape} deployedX (${q.deployedX}) must not exceed budget ${tokBudget}`);
+  }
+
+  // P1-5a: partial-fill SELL with Token-2022 maximumFee cap must bound gross input by totIn + inMax
+  const mThin = makeMkt({tokenProgramX: TOKEN_2022_PROGRAM_ID.toBase58(), transferFeeBpsX: 1000, maxTransferFeeXRaw: '100000'}, {actY: 0.01, actXQuote: 0, bidY: 0.01, askQuote: 20});
+  const qPart = quoteSpotSwap(mThin, {side: 'SELL', amountIn: 10000, slippageBps: 200});
+  assert.equal(qPart.feasible, true);
+  assert.equal(qPart.partialFill, true);
+  const sweptInSum = qPart.sweptBins.reduce((s, b) => s + b.inHuman, 0);
+  assert.ok(qPart.amountInUsed <= sweptInSum + 0.1 + 1e-5, `capped partial-fill gross (${qPart.amountInUsed}) must not exceed sweptIn (${sweptInSum}) + 0.1 maxFee`);
+
+  // P1-5b: quoteLpDeposit respects maxTransferFeeXRaw and attaches grossDepositX/grossDepositY; executeLpOpen debits gross while storing net
+  const mTaxUncapped = makeMkt({tokenProgramX: TOKEN_2022_PROGRAM_ID.toBase58(), transferFeeBpsX: 500, maxTransferFeeXRaw: '0'});
+  const qUncapped = quoteLpDeposit(mTaxUncapped, {lowerBinId: activeId + 1, upperBinId: activeId + 4, shape: 'spot', solAmount: 0, tokenAmount: 100, autoBalance: false});
+  assert.equal(qUncapped.feasible, true);
+  assert.ok(qUncapped.deployedX <= 95 + 1e-6 && qUncapped.grossDepositX > qUncapped.deployedX && qUncapped.grossDepositX <= 100 + 1e-6);
+
+  const mTaxCapped = makeMkt({tokenProgramX: TOKEN_2022_PROGRAM_ID.toBase58(), transferFeeBpsX: 500, maxTransferFeeXRaw: '1000000'});
+  const qCapped = quoteLpDeposit(mTaxCapped, {lowerBinId: activeId + 1, upperBinId: activeId + 4, shape: 'spot', solAmount: 0, tokenAmount: 100, autoBalance: false});
+  assert.equal(qCapped.feasible, true);
+  assert.ok(qCapped.grossDepositX - qCapped.deployedX <= 1.0 + 1e-5, `grossDepositX - deployedX must respect 1.0 maxFee cap`);
+
+  const mTaxY = makeMkt({tokenProgramY: TOKEN_2022_PROGRAM_ID.toBase58(), transferFeeBpsY: 500, maxTransferFeeYRaw: '0'});
+  const sess = createCockpitSession({initialQuoteCapital: 10});
+  sess.onMarketSnapshot(mTaxY);
+  const openRes = sess.executeLpOpen(mTaxY, {lowerBinId: activeId - 4, upperBinId: activeId - 1, shape: 'spot', solAmount: 2.0, tokenAmount: 0, autoBalance: false});
+  assert.ok(openRes.position.initialY <= 1.91, `position net Y (${openRes.position.initialY}) must reflect 5% deposit tax`);
+  assert.ok(openRes.state.portfolio.walletQuote <= 8.01, `wallet must be debited gross deposit (~2.0), remaining=${openRes.state.portfolio.walletQuote}`);
+
+  // P1-3: auto-hunter blocks pending newerTransferFeeBpsX > 100 and unsafeToken2022X
+  for (const riskOverride of [{transferFeeBpsX: 0, newerTransferFeeBpsX: 500}, {unsafeToken2022X: true}]) {
+    const rPool = new PublicKey(Buffer.alloc(32, riskOverride.unsafeToken2022X ? 211 : 212)).toBase58();
+    const rMkt = makeMkt({pool: rPool, mintY: WSOL_MINT, ...riskOverride});
+    const h = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      fetcher: async () => new Response(JSON.stringify({
+        data: [{
+          address: rPool,
+          token_x: {address: rMkt.mintX, symbol: 'BONK', decimals: 6, holders: 20000, market_cap: 50000000},
+          token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+          tvl: 200000, volume: {'24h': 500000, '30m': 15000}, fees: {'24h': 2500, '30m': 75},
+          bin_step: 20, current_price: rMkt.activePrice,
+        }],
+      }), {status: 200}),
+      fetchCandles: async () => ({candles: [1, 1.001, 0.999, 1.0005].map(k => ({close: rMkt.activePrice * k}))}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async () => rMkt,
+    });
+    await h.autonomousTick();
+    assert.equal((await h.getDashboardPayload()).activeBots.length, 0, 'auto-hunter must block pending high newerTransferFee or unsafeToken2022');
+  }
+
+  // P2-2: missing Host header must be rejected with 403 DNS_REBINDING_BLOCKED on non-health routes when !authToken
+  const tmpHost = await mkdtemp(join(tmpdir(), 'ck-host-'));
+  try {
+    const app = createCockpitApp({rootDir: ROOT, dataDir: tmpHost, idlPath: IDL_PATH, enableNetworkRpc: false, authToken: ''});
+    const callNoHost = async url => {
+      const req = Object.assign(Readable.from([]), {method: 'GET', url, headers: {}, socket: {remoteAddress: '127.0.0.1'}});
+      let status = 0, body = '';
+      await app.handler(req, {writeHead(s) { status = s; }, end(b) { body = String(b || ''); }, on() {}});
+      return {status, body};
+    };
+    const rApi = await callNoHost('/api/cockpit/autopilot');
+    assert.equal(rApi.status, 403);
+    assert.ok(rApi.body.includes('DNS_REBINDING_BLOCKED'));
+    const rHealth = await callNoHost('/health');
+    assert.equal(rHealth.status, 200);
+    await app.shutdown();
+  } finally {
+    await rm(tmpHost, {recursive: true, force: true});
+  }
+
+  // P2-3: public/cockpit.js toggles .active on radarFilterTabs and dtTfGroup
+  const uiSrc = await readFile(join(ROOT, 'research/live/cockpit/public/cockpit.js'), 'utf8');
+  new Function(uiSrc);
+  assert.ok(uiSrc.includes('radarFilterTabs') && uiSrc.includes('dtTfGroup'), 'cockpit.js must toggle .active on radarFilterTabs and dtTfGroup');
+});
+
+

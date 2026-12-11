@@ -426,7 +426,7 @@ fn tmp_prof_replay_breakdown() {
     for _ in 0..500 {
         gen_paper_fops(&ec, &pw, 0, 1000.0, Some(12.0), Some(240.0), 0, 0.02, None, &pool, &mut fops, &mut smeta);
     }
-    let dt_fops = t_f0.elapsed().as_secs_f64() * 1e6 / 500.0;
+    let _dt_fops = t_f0.elapsed().as_secs_f64() * 1e6 / 500.0;
     let mut plans = [PlanCandidate::default(); 96];
     let k_cnt = build_candidates_for_mode(0, false, false, 5.0, 5.0, 1.0, false, 0, 0, &mut plans);
     let eval_inp = EvalInput {
@@ -444,25 +444,25 @@ fn tmp_prof_replay_breakdown() {
     };
     let t_e0 = Instant::now();
     for _ in 0..500 {
-        eval_candidates_core(&eval_inp, &fops, &smeta, None, &mut eval_out);
+        eval_candidates_core(&eval_inp, &fops, &smeta, None, None, &mut eval_out);
     }
     let dt_eval = t_e0.elapsed().as_secs_f64() * 1e6 / 500.0;
     // Also test with only 12 si=0,1 plans vs only 43 sep plans!
     let eval_inp_gen = EvalInput { plans: &plans[..13], ..eval_inp };
     let t_g0 = Instant::now();
     for _ in 0..500 {
-        eval_candidates_core(&eval_inp_gen, &fops, &smeta, None, &mut eval_out);
+        eval_candidates_core(&eval_inp_gen, &fops, &smeta, None, None, &mut eval_out);
     }
-    let dt_gen = t_g0.elapsed().as_secs_f64() * 1e6 / 500.0;
+    let _dt_gen = t_g0.elapsed().as_secs_f64() * 1e6 / 500.0;
     let mut sep_only = [PlanCandidate::default(); 96];
     sep_only[0] = plans[0];
     sep_only[1..44].copy_from_slice(&plans[13..56]);
     let eval_inp_sep = EvalInput { plans: &sep_only[..44], ..eval_inp };
     let t_s0 = Instant::now();
     for _ in 0..500 {
-        eval_candidates_core(&eval_inp_sep, &fops, &smeta, None, &mut eval_out);
+        eval_candidates_core(&eval_inp_sep, &fops, &smeta, None, None, &mut eval_out);
     }
-    let dt_sep = t_s0.elapsed().as_secs_f64() * 1e6 / 500.0;
+    let _dt_sep = t_s0.elapsed().as_secs_f64() * 1e6 / 500.0;
 
     let (mut summary, mut act_cnt, mut reg_cnt, mut rej_codes, mut rej_vals, mut fvr) =
         ([0.0f64; 16], [0i32; 6], [0i32; 7], [0i32; 1024], [0i32; 1024], [0.0f64; 10]);
@@ -491,9 +491,9 @@ fn tmp_prof_replay_breakdown() {
     };
     let t_db0 = Instant::now();
     for _ in 0..200 {
-        eval_candidates_core(&eval_inp, &fops, &smeta, None, &mut out_b);
+        eval_candidates_core(&eval_inp, &fops, &smeta, None, None, &mut out_b);
     }
-    let dt_db = t_db0.elapsed().as_secs_f64() * 1e6 / 200.0;
+    let _dt_db = t_db0.elapsed().as_secs_f64() * 1e6 / 200.0;
 
     // Profile golden_node decideBatch(pool=41, delay=10, flow=150) & golden_py replay50(delay=10)
     let mut gcfg = [0.0f64; 39];
@@ -554,7 +554,7 @@ fn tmp_prof_replay_breakdown() {
     };
     let t_ge = Instant::now();
     for _ in 0..500 {
-        eval_candidates_core(&ge_inp, &gfops, &gsmeta, None, &mut ge_out);
+        eval_candidates_core(&ge_inp, &gfops, &gsmeta, None, None, &mut ge_out);
     }
     let dt_ge = t_ge.elapsed().as_secs_f64() * 1e6 / 500.0;
     let mut ge_out_no = EvalOutput {
@@ -564,7 +564,7 @@ fn tmp_prof_replay_breakdown() {
     };
     let t_ge_no = Instant::now();
     for _ in 0..500 {
-        eval_candidates_core(&ge_inp, &gfops, &gsmeta, None, &mut ge_out_no);
+        eval_candidates_core(&ge_inp, &gfops, &gsmeta, None, None, &mut ge_out_no);
     }
     let dt_ge_no = t_ge_no.elapsed().as_secs_f64() * 1e6 / 500.0;
 
@@ -573,10 +573,223 @@ fn tmp_prof_replay_breakdown() {
     let ge_inp_ar = EvalInput { ar: ar_set, ..eval_inp };
     let t_ar = Instant::now();
     for _ in 0..500 {
-        eval_candidates_core(&ge_inp_ar, &fops, &smeta, None, &mut eval_out);
+        eval_candidates_core(&ge_inp_ar, &fops, &smeta, None, None, &mut eval_out);
     }
     let dt_ar = t_ar.elapsed().as_secs_f64() * 1e6 / 500.0;
 
     let f_lens: [usize; 5] = [gfops[0].len(), gfops[1].len(), gfops[2].len(), gfops[3].len(), gfops[4].len()];
     println!("PROF: golden_decideBatch={dt_gn:.2}us (fops150={dt_gf:.2}us, eval_with_out={dt_ge:.2}us, eval_no_out={dt_ge_no:.2}us, flens={f_lens:?}) | eval_ar={dt_ar:.2}us vs eval_no_ar={dt_eval:.2}us | replay50={dt_rep:.3}ms (m1={dt_rep_m1:.3}ms)", );
+}
+
+#[test]
+fn test_decide_batch_non_paper_mode() {
+    let mut cfg = [0.0f64; 39];
+    cfg[0] = 25.0; cfg[1] = 1.0; cfg[2] = 0.65; cfg[3] = 2e5; cfg[4] = 1.0; cfg[5] = 6.0;
+    cfg[6] = 0.6; cfg[7] = 0.1; cfg[8] = 0.5; cfg[9] = 0.2; cfg[10] = 0.45; cfg[11] = 0.95;
+    cfg[12] = 0.005; cfg[13] = 0.005; cfg[14] = 0.002; cfg[15] = 120.0; cfg[16] = 0.0;
+    cfg[17] = 8.0; cfg[18] = 30.0; cfg[19] = 120.0; cfg[21] = 2.0; cfg[22] = 0.55; cfg[23] = 1.0;
+    cfg[24] = 30.0; cfg[25] = 12.0; cfg[26] = 3.0; cfg[27] = 0.65; cfg[28] = 0.025; cfg[29] = 0.2;
+    cfg[30] = 0.1; cfg[31] = 100.0; cfg[32] = 3.0; cfg[33] = 8.0; cfg[34] = 480.0; cfg[35] = 30.0;
+    cfg[36] = 0.05; cfg[37] = 50.0; cfg[38] = 1.0;
+    let mut st = [f64::NAN; 58];
+    st[0] = 5.0; st[1] = 5.0; st[2] = 0.0; st[3] = 0.0; st[4] = 0.0; st[5] = 0.0;
+    st[6] = 0.0; st[7] = 0.0; st[8] = 0.0; st[9] = 0.0; st[10] = -1e12; st[11] = 10.0; st[12] = 0.0;
+    st[13] = 5.0; st[14] = 5.0; st[15] = 1060.0; st[16] = 0.0; st[17] = 0.0; st[18] = 0.0;
+    st[19] = 1060.0; st[20] = 1.0; st[21] = 1.0; st[22] = 30.0; st[23] = 1180.0;
+    st[24] = 2.0; st[25] = 0.0; st[26] = 0.0; // paper_target_mode = false!
+    st[27] = 50.0; st[28] = 1.0; st[29] = 0.2; st[30] = 0.0; st[31] = 0.1;
+    st[32] = 120.0; st[33] = 240.0; st[35] = 1.0; st[36] = 0.0;
+    st[43..54].fill(0.0); st[50] = f64::NAN; st[52] = f64::NAN;
+    st[54] = 0.0; st[55] = 1.0; st[56] = 1.0; st[57] = 1.0;
+    let hist = [1000.0, 1.0, 1020.0, 1.001, 1040.0, 0.999, 1060.0, 1.0];
+    let mut of = vec![0.0f64; 16384];
+    let mut oi = vec![0i32; 512];
+    let rc = decide_batch_native(&cfg, &st, &[], &hist, &[], &[], &mut of, &mut oi);
+    assert!(rc > 0, "expected candidates in non-paper mode, got rc={rc}");
+    assert_eq!(oi[8], 480, "non-paper mode must keep eff_hor == cfg.f_hor (480) even when step_bps <= 50");
+    assert!((of[15] - 0.01).abs() < 1e-12, "non-paper mode margin must use ohScale=1.0, got {}", of[15]);
+}
+
+#[test]
+fn test_quote_lp_deposit_bid_ask_active_bin_budget_cap() {
+    // P0-2: bid_ask shape with active bin having skewed Y/X ratio (99% Y, 1% X) so active bin absorbs
+    // more Y than its initial bid_ask weight (dl < 0). Total deployed Y/X must never exceed budget!
+    let lb = [3u8; 32];
+    let buf_m1 = make_mock_bin_array(-1, 2, lb, 100);
+    let mut buf_0 = make_mock_bin_array(0, 2, lb, 100);
+    // Skew bin 0 (index 0 in buf_0) to 95% Y, 5% X in value terms (px=0.001 => 10_000_000_000 raw X = 10_000 X = 10 Y)
+    let off0 = BIN_OFFSET;
+    let ax0: u64 = 500_000_000; // 500 X * 0.001 = 0.5 Y
+    let ay0: u64 = 9_500_000_000; // 9.5 Y -> act_yf = 0.95
+    buf_0[off0..off0 + 8].copy_from_slice(&ax0.to_le_bytes());
+    buf_0[off0 + 8..off0 + 16].copy_from_slice(&ay0.to_le_bytes());
+
+    let mut mkt = vec![0.0f64; BINS_PER_ARRAY * 2 * MKT_BIN_STRIDE];
+    let _ = decode_bin_array(&buf_m1, None, Some(&lb), Some(-1), 6, 9, Some(&mut mkt[..BINS_PER_ARRAY * MKT_BIN_STRIDE]));
+    let _ = decode_bin_array(&buf_0, None, Some(&lb), Some(0), 6, 9, Some(&mut mkt[BINS_PER_ARRAY * MKT_BIN_STRIDE..]));
+
+    // bid_ask shape (2), autoBalance = false (p[25]=0), sol_amt = 10.0, tok_amt = 10000.0 (worth 10.0 Y)
+    let mut lp_p = [0.0f64; 28];
+    lp_p[0] = -6.0; lp_p[1] = 6.0; lp_p[2] = 2.0; // bid_ask
+    lp_p[3] = 0.0; lp_p[4] = 0.001; lp_p[5] = 100.0; lp_p[6] = 6.0; lp_p[7] = 9.0;
+    lp_p[23] = 10.0; lp_p[24] = 10000.0; lp_p[25] = 0.0; lp_p[26] = 100.0; lp_p[27] = 0.0;
+    let mut lp_out = vec![0.0f64; 70 * LP_OUT_STRIDE];
+    let mut lp_sum = [0.0f64; 24];
+    let n_lp = quote_lp_deposit(&mkt, &lp_p, &mut lp_out, &mut lp_sum);
+    assert!(n_lp > 0 && lp_sum[0] == 1.0, "bid_ask deposit failed: n_lp={n_lp}");
+    assert!(lp_sum[5] <= 10000.0 + 1e-6, "deployedX={} overspent tok_amt=10000.0", lp_sum[5]);
+    assert!(lp_sum[6] <= 10.0 + 1e-6, "deployedY={} overspent sol_amt=10.0", lp_sum[6]);
+    // Also verify with curve shape (1)
+    lp_p[2] = 1.0;
+    let n_curve = quote_lp_deposit(&mkt, &lp_p, &mut lp_out, &mut lp_sum);
+    assert!(n_curve > 0 && lp_sum[0] == 1.0);
+    assert!(lp_sum[5] <= 10000.0 + 1e-6, "curve deployedX={} overspent", lp_sum[5]);
+    assert!(lp_sum[6] <= 10.0 + 1e-6, "curve deployedY={} overspent", lp_sum[6]);
+    // Keep buf_m1 used cleanly
+    assert_eq!(buf_m1.len(), BIN_ARRAY_LEN);
+}
+
+#[test]
+fn test_settle_position_bins_unwedges_low_last_sup() {
+    // P1-2: when 0 < last_sup < min_ext and m.sup >= min_ext, settle_position_bins must
+    // reset checkpoints and update last_sup to m.sup so subsequent slots accrue fees.
+    let lb = [4u8; 32];
+    let buf_m1 = make_mock_bin_array(-1, 2, lb, 100);
+    let mut mkt = vec![0.0f64; BINS_PER_ARRAY * MKT_BIN_STRIDE];
+    let _ = decode_bin_array(&buf_m1, None, Some(&lb), Some(-1), 6, 9, Some(&mut mkt));
+
+    let min_ext: f64 = 1000.0;
+    let mut pos = vec![0.0f64; POS_BIN_STRIDE];
+    pos[0] = -1.0;
+    let (pq0, pq1, pq2) = pack_u128_triple(Q64);
+    pos[5..8].copy_from_slice(&[pq0, pq1, pq2]);
+    let (lq0, lq1, lq2) = pack_u128_triple(5_000_000_000 * Q64);
+    pos[8..11].copy_from_slice(&[lq0, lq1, lq2]);
+    // Set 0 < last_sup = 500 < min_ext = 1000
+    let (ls0, ls1, ls2) = pack_u128_triple(500);
+    pos[14..17].copy_from_slice(&[ls0, ls1, ls2]);
+
+    let mut out1 = vec![0.0f64; POS_BIN_STRIDE];
+    let mut sum1 = [0.0f64; 8];
+    let rc1 = settle_position_bins(&pos, &mkt, &[101.0, 100.0, 0.0, 0.0, 0.001, 6.0, 9.0, min_ext], &mut out1, &mut sum1);
+    assert_eq!(rc1, 1);
+    // last_sup must now be updated to m.sup (500 * Q64 >> min_ext)
+    let updated_sup = unpack_u128_triple(out1[14], out1[15], out1[16]);
+    assert_eq!(updated_sup, 500 * Q64, "last_sup should be updated from 500 to m.sup");
+
+    // Now advance feeGrowthY in bin -1 (last bin in array -1, index 69) and settle again on slot 102
+    let mut buf_m1_next = buf_m1.clone();
+    let off_m1 = BIN_OFFSET + 69 * BIN_SIZE;
+    let new_fgy: u128 = 20 * Q64 + (1_000_000u128 << 64);
+    buf_m1_next[off_m1 + 96..off_m1 + 112].copy_from_slice(&new_fgy.to_le_bytes());
+    let mut mkt2 = vec![0.0f64; BINS_PER_ARRAY * MKT_BIN_STRIDE];
+    let _ = decode_bin_array(&buf_m1_next, None, Some(&lb), Some(-1), 6, 9, Some(&mut mkt2));
+
+    let mut out2 = vec![0.0f64; POS_BIN_STRIDE];
+    let mut sum2 = [0.0f64; 8];
+    let rc2 = settle_position_bins(&out1, &mkt2, &[102.0, 101.0, 0.0, 0.0, 0.001, 6.0, 9.0, min_ext], &mut out2, &mut sum2);
+    assert_eq!(rc2, 1);
+    assert!(sum2[4] > 0.0, "expected positive feeY accrual after unwedging, got {}", sum2[4]);
+}
+
+#[test]
+fn test_token2022_max_fee_cap_partial_fill_and_lp_deposit() {
+    // P1-5: partial fill with Token-2022 transfer fee bps=500 (5%) and maximumFee cap=1_000_000 raw (0.001 SOL).
+    // Only 1 bin with small X liquidity so swap partially fills (~5 SOL net), where 5% would be 0.25 SOL >> 0.001 SOL cap.
+    let lb = [5u8; 32];
+    let mut buf0 = make_mock_bin_array(0, 2, lb, 100);
+    // Zero out all bins except bin 0, and give bin 0 exactly 5_000_000_000 raw X (5000 X at px=0.001 => ~5 SOL)
+    for j in 0..BINS_PER_ARRAY {
+        let off = BIN_OFFSET + j * BIN_SIZE;
+        let ax: u64 = if j == 0 { 5_000_000_000 } else { 0 };
+        let ay: u64 = if j == 0 { 5_000_000_000 } else { 0 };
+        buf0[off..off + 8].copy_from_slice(&ax.to_le_bytes());
+        buf0[off + 8..off + 16].copy_from_slice(&ay.to_le_bytes());
+    }
+    let mut mkt = vec![0.0f64; BINS_PER_ARRAY * MKT_BIN_STRIDE];
+    let _ = decode_bin_array(&buf0, None, Some(&lb), Some(0), 6, 9, Some(&mut mkt));
+
+    let max_fee_y: u64 = 1_000_000; // 0.001 SOL
+    let (mf_lo, mf_hi) = pack_u64_pair(max_fee_y);
+    let mut sw_p = [0.0f64; 23];
+    sw_p[0] = 0.0; sw_p[1] = 20.0; sw_p[2] = 50.0; sw_p[3] = 0.0; sw_p[4] = 0.001;
+    sw_p[5] = 100.0; sw_p[6] = 6.0; sw_p[7] = 9.0; sw_p[8] = 10000.0;
+    sw_p[19] = 500.0; sw_p[20] = mf_lo; sw_p[21] = mf_hi; // 5% fee on Y capped at 0.001 SOL
+    let mut swept = vec![0.0f64; 64 * 6];
+    let mut sw_sum = [0.0f64; 24];
+    let n_sw = quote_spot_swap(&mkt, &sw_p, &mut swept, &mut sw_sum);
+    assert_eq!(n_sw, 1);
+    assert_eq!(sw_sum[0], 1.0);
+    assert_eq!(sw_sum[2], 1.0, "expected partial fill");
+    let w_in_raw = unpack_u64_pair(sw_sum[15], sw_sum[16]);
+    let pool_in_h = swept[2];
+    let pool_in_raw = (pool_in_h * 1e9).round() as u64;
+    let tx_fee_raw = w_in_raw.saturating_sub(pool_in_raw);
+    assert!(tx_fee_raw <= max_fee_y + 1, "partial fill tx_fee_raw={tx_fee_raw} exceeded max_fee_y={max_fee_y}");
+
+    // Also test quote_lp_deposit budget cap: 10 SOL with 5% fee capped at 0.001 SOL -> deployedY ~ 9.999 SOL (not 9.5 SOL!)
+    let mut lp_p = [0.0f64; 28];
+    lp_p[..23].copy_from_slice(&sw_p);
+    lp_p[0] = 0.0; lp_p[1] = 0.0; lp_p[2] = 0.0;
+    lp_p[23] = 10.0; lp_p[24] = 0.0; lp_p[25] = 0.0; lp_p[26] = 100.0; lp_p[27] = 0.0;
+    let mut lp_out = vec![0.0f64; 70 * LP_OUT_STRIDE];
+    let mut lp_sum = [0.0f64; 24];
+    let n_lp = quote_lp_deposit(&mkt, &lp_p, &mut lp_out, &mut lp_sum);
+    assert_eq!(n_lp, 1);
+    assert!(lp_sum[6] > 9.99, "expected capped fee (~9.999 SOL deployed), got {}", lp_sum[6]);
+}
+
+#[test]
+fn test_eval_candidates_core_c_alloc_prefilters_before_ranking() {
+    // P0-3: passing Some(&CAllocCtx) into eval_candidates_core rejects candidates that fail
+    // prop_share_u128 (e.g. missing bin at offset +/- 3) BEFORE ranking, so width=2 wins over width=4/8.
+    use dlmm_core::engine::{
+        build_candidates_for_mode, eval_candidates_core, gen_paper_fops, CAllocCtx, EvalInput,
+        EvalOutput, EvalScalars, PlanCandidate, PriceWin, ScenMeta,
+    };
+    let mut cfg = [0.0f64; 37];
+    cfg[0] = 1.0; cfg[1] = 100.0; cfg[2] = 0.65; cfg[3] = 2e5; cfg[4] = 1.0; cfg[5] = 6.0;
+    cfg[6] = 0.6; cfg[7] = 0.1; cfg[8] = 0.002; cfg[9] = 120.0; cfg[10] = 8.0; cfg[11] = 30.0;
+    cfg[12] = 120.0; cfg[13] = 0.5; cfg[14] = 0.2; cfg[15] = 0.45; cfg[16] = 0.95; cfg[17] = 0.005;
+    cfg[18] = 0.005; cfg[19] = 10.0; cfg[20] = 80.0; cfg[21] = 0.05; cfg[22] = 8.0; cfg[23] = 480.0;
+    let ec = EngineCfg::from_c_slice(&cfg);
+    let pw = PriceWin::new(1.0, 100.0, 0);
+    let pool = PoolView::Slice { base_id: -12, ext: &[100.0; 25], blocked: Some(&[0u8; 25]) };
+    let mut fops = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut smeta = [ScenMeta::default(); 5];
+    gen_paper_fops(&ec, &pw, 0, 1000.0, Some(150.0), Some(240.0), 0, 0.02, None, &pool, &mut fops, &mut smeta);
+    let mut plans = [PlanCandidate::default(); 96];
+    let k_cnt = build_candidates_for_mode(0, false, false, 5.0, 5.0, 1.0, false, 0, 0, &mut plans);
+    let eval_inp = EvalInput {
+        c: &ec, eval_c: &ec, pw: &pw, mid0: 0,
+        base_sc: EvalScalars { wx: 5.0, wy: 5.0, pfx: 0.0, pfy: 0.0, efx: 0.0, efy: 0.0, cost: 0.0, turnover: 0.0, reb_turn: 0.0, rebalances: 0, last_act_t: -1e12, init_nav: 10.0, ext_flows: 0.0 },
+        sbins: &[], base_x: 5.0, base_y: 5.0, bal_x: 5.0, bal_y: 5.0, base_nav: 10.0,
+        last_t: 1000.0, m_t: 1000.0, ref_px: 1.0, ref_valid: true, ref_exp: 1120.0,
+        has_depth: true, depth: 50.0, paper: true, reg: 0, fm: 0, prev_reg: 0,
+        margin: 0.001, eff_cd: 120.0, rep_blocked: false, ar: ActiveRaw::default(), pool: &pool,
+        s1_adm: [true; 5], s1_tb: [false; 5], s1_ta: [false; 5], plans: &plans[..k_cnt],
+    };
+    // Populate raw_bins ONLY for bins -2..=2 (missing +/-3..+/-8) so width=4 and width=8 MUST fail check_c_alloc!
+    let mut raw_bins = [0u64; 33 * 5];
+    let base = -16i32;
+    for bid in -2..=2i32 {
+        let o = ((bid - base) as usize) * 5;
+        raw_bins[o] = if bid >= 0 { 100_000_000 } else { 0 };
+        raw_bins[o + 1] = if bid <= 0 { 100_000_000 } else { 0 };
+        raw_bins[o + 2] = 0;
+        raw_bins[o + 3] = 500; // sup = 500 * Q64
+        raw_bins[o + 4] = 7; // exists | ok2 | ok4
+    }
+    let alloc_u64 = [5_000_000u64, 5_000_000, 1_000_000, 2_000, 100_000_000];
+    let c_alloc = CAllocCtx { aid: 0, dx: 6, dy: 6, alloc_u64: &alloc_u64, raw_base_id: base, raw_len: 33, raw_bins: &raw_bins };
+    let mut rej_map = [0i32; 1024];
+    let mut eval_out = EvalOutput { rej_map: Some(&mut rej_map), ..EvalOutput::default_none() };
+    eval_candidates_core(&eval_inp, &fops, &smeta, None, Some(&c_alloc), &mut eval_out);
+    let sel_idx = eval_out.sel_idx;
+    drop(eval_out);
+    assert!(rej_map[502] > 0, "expected width=4/8 candidates to be rejected with code 502 before ranking");
+    if sel_idx > 0 {
+        let sel_pl = plans[sel_idx as usize];
+        assert_eq!(sel_pl.width, 2, "selected candidate must have width=2 (valid under CAllocCtx), got width={}", sel_pl.width);
+    }
 }

@@ -27,8 +27,10 @@ function toBuffer(num, w, le) {
   for (let i = (w >> 3) * 8; i < w && v > 0n; i++, v >>= 8n) out[le ? i : w - 1 - i] = Number(v & 0xffn);
   return out;
 }
-Object.assign(exports, { toBigIntLE: (b) => toBigInt(b, true), toBigIntBE: (b) => toBigInt(b, false),
-  toBufferLE: (n, w) => toBuffer(n, w, true), toBufferBE: (n, w) => toBuffer(n, w, false) });
+exports.toBigIntLE = (b) => toBigInt(b, true);
+exports.toBigIntBE = (b) => toBigInt(b, false);
+exports.toBufferLE = (n, w) => toBuffer(n, w, true);
+exports.toBufferBE = (n, w) => toBuffer(n, w, false);
 `;
 const prev = await readFile(target, 'utf8').catch((e) => (e?.code === 'ENOENT' && !process.argv[2])
   ? process.exit(0) : Promise.reject(e));
