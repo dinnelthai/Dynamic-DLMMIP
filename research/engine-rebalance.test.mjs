@@ -26,3 +26,8 @@ test('confirmed receipt records aggregate operation cost without double deductio
  const s=sample(),p=s.market.ref.price,before=E.nav(s,p);E.submit(s,cfg,{type:'REMOVE_AND_HOLD'},s.lastTime);const r=s.receipts.at(-1);
  assert.equal(r.status,'CONFIRMED');assert.ok(Math.abs(r.modeledCostSol-cfg.operationCostSol)<1e-12);assert.ok(Math.abs(E.nav(s,p)-(before-cfg.operationCostSol))<1e-9);assert.equal(r.costBasis,'DECLARED_LOGICAL_OPERATION_AGGREGATE');
 });
+test('non-position operations like CLAIM do not refresh lastActionTime cooldown (JS-5)',()=>{
+ const s=sample();const t0=s.lastActionTime;E.submit(s,cfg,{type:'CLAIM'},s.lastTime);assert.equal(s.lastActionTime,t0);
+ E.submit(s,cfg,{type:'HOLD'},s.lastTime);assert.equal(s.lastActionTime,t0);
+});
+

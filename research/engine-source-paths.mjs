@@ -1,1 +1,4 @@
-export const engineSourcePaths=Object.freeze(["research/engine.mjs","research/engine-source-paths.mjs","research/engine/numeric.mjs","research/engine/accounting.mjs","research/engine/market.mjs","research/engine/risk.mjs","research/engine/liquidity.mjs","research/engine/events.mjs","research/engine/forecast.mjs","research/engine/evaluation.mjs","research/engine/decision.mjs","research/engine/session.mjs","research/engine/experiments.mjs"]);
+// Canonical 13 browser-servable engine module paths.
+export const engineSourcePaths = Object.freeze(["research/engine.mjs", "research/engine-source-paths.mjs",
+  ...("numeric accounting market risk liquidity events forecast evaluation decision session experiments".split(" ")
+    .map(n => `research/engine/${n}.mjs`))]);

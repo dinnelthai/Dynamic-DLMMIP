@@ -1,51 +1,94 @@
-import {clip,assert,finite,price,binId} from './numeric.mjs';
-import {classify,reference} from './market.mjs';
-function forecast(s,c){
-  const m=s.market,p=m.ref.price,mid=binId(c,p),step=1+c.binStepBps/10000,isPaper=m.paperTargetMode===true;
-  const flowWindow=Number.isFinite(m.flowWindowSeconds)&&m.flowWindowSeconds>0?m.flowWindowSeconds:null;
-  const stepSeconds=c.forecastHorizonSeconds/c.forecastSteps;
-  const realizationScale=isPaper?(c.binStepBps<=30?0.80:0.62):1,decayExp=c.binStepBps<=30?0.08:0.30;
-  const horizonScale=isPaper&&flowWindow?Math.pow(2*flowWindow/Math.max(2*flowWindow,c.forecastHorizonSeconds),decayExp)*realizationScale:1;
-  const stepVolume=flowWindow&&Number.isFinite(m.flowSol)?finite(m.flowSol,"forecast observed flow")*stepSeconds/flowWindow*horizonScale:0;
-  assert(Number.isFinite(stepVolume),"FORECAST_VOLUME_NONFINITE");
-  const g=classify(s,c),amp=clip(Math.round((g.features.volatility||.02)/Math.log(step)),2,8);
-  const drift=g.regime==="UPTREND"?1:g.regime==="DOWNTREND"?-1:0;
-  const halfStep=Math.max(1,Math.round(amp/2)),halfN=Math.max(1,c.forecastSteps/2),remN=Math.max(1,c.forecastSteps-halfN),stressEnd=Math.max(2,Math.round(amp*1.5));
-  const driftOff=i=>drift*Math.round(i*halfStep/c.forecastSteps);
-  const empPaths=m.empiricalBinPaths,useEmp=isPaper&&Array.isArray(empPaths)&&empPaths.length===5&&empPaths.every(row=>Array.isArray(row)&&row.length>=1);
-  const empWeights=[0.15,0.225,0.25,0.225,0.15];
-  const patterns=useEmp?empPaths.map((row,idx)=>({name:"emp_q"+idx,weight:empWeights[idx],f:i=>Math.trunc(row[Math.min(i-1,row.length-1)])})):[
-  {name:"range",weight:0.30,f:i=>Math.round(amp*Math.sin(i*Math.PI/2))}, {name:"up",weight:0.20,f:i=>Math.round(i*halfStep/halfN)},
-  {name:"down",weight:0.20,f:i=>-Math.round(i*halfStep/halfN)},
-  {name:"whipsaw",weight:0.20,f:i=>i<=halfN?Math.round(i*halfStep/halfN):Math.round((c.forecastSteps-i)*halfStep/remN)},
-  {name:"stress",weight:0.10,f:i=>-Math.round(i*stressEnd/c.forecastSteps)}
-]; const refDepth=Math.max(10,m.ref.depth/2),feeScale=c.feeBps/10000*(1-c.protocolShare);
-  const targetLiquidity=k=>s.poolBins[k]??(m.pool==="DEMO_POOL"&&m.syntheticFixture===true?80:null);
-  const validPool=typeof m.pool==="string"&&m.pool.length>0&&(!s.pool||s.pool===m.pool); return patterns.map((pat,j)=>{
-    const events=[],fastSteps=[];let modeledVolumeSol=0,missingLiquiditySteps=0,crossedBins=0,missingCrossedBins=0,allRefsValid=validPool;
-    const missingIds=new Set(); for(let i=1;i<=c.forecastSteps;i++){
-      const addDrift=!useEmp&&(j===0||j===3); const prevOff=i===1?0:pat.f(i-1)+(addDrift?driftOff(i-1):0),currOff=pat.f(i)+(addDrift?driftOff(i):0);
-      const previous=mid+prevOff,id=mid+currOff,px=price(c,id),t=s.lastTime+c.forecastHorizonSeconds*i/c.forecastSteps;
-      const mEv={type:"MARKET",id:"f"+j+"m"+i,t,pool:m.pool,references:[{pool:"scenario-a",price:px,depth:refDepth,availableAt:t},{pool:"scenario-b",price:px,depth:refDepth,availableAt:t}],exitDepth:m.exitDepth,tokenSafe:m.tokenSafe,holderShare:m.holderShare,holderOutflow:m.holderOutflow,buyImbalance:m.buyImbalance,flowSol:m.flowSol,flowWindowSeconds:flowWindow,paperTargetMode:isPaper,targetReference:{pool:m.pool,price:px,depth:m.exitDepth,basis:"TARGET_BIN_SNAPSHOT",observedAt:t,availableAt:t}};
-      const preRef=reference(mEv,c); if(!preRef.valid||t>preRef.expiresAt)allRefsValid=false;
-      Object.defineProperty(mEv,"_preRef",{value:{cfg:c,ref:preRef},enumerable:false}); events.push(mEv); const stepSwaps=[];
-      fastSteps.push({px:preRef.price,exitDepth:m.exitDepth,swaps:stepSwaps}); const ext=targetLiquidity(id),crossedEligible=[];
-      for(let k=Math.min(previous,id)+1;k<Math.max(previous,id);k++){
-        crossedBins++;const l=targetLiquidity(k); if(!Number.isFinite(l)||l<=0){missingCrossedBins++;missingIds.add(k);}else crossedEligible.push({bin:k,ext:l}); }
-      if(!(stepVolume>0))continue; if(!Number.isFinite(ext)||ext<=0){missingLiquiditySteps++;missingIds.add(id);continue;}
-      const fillBins=[...crossedEligible,{bin:id,ext}],baseSide=currOff>=prevOff?"LP_SELL":"LP_BUY"; let weightedBins; if(isPaper&&fillBins.length===1){
-        const rawBand=[{bin:id,ext,w:0.50,side:baseSide}],lExt=targetLiquidity(id-1),rExt=targetLiquidity(id+1);
-        if(Number.isFinite(lExt)&&lExt>0)rawBand.push({bin:id-1,ext:lExt,w:0.25,side:(id-1)<mid?"LP_BUY":baseSide});
-        if(Number.isFinite(rExt)&&rExt>0)rawBand.push({bin:id+1,ext:rExt,w:0.25,side:(id+1)>mid?"LP_SELL":baseSide});
-        let wTot=0;for(let u=0;u<rawBand.length;u++)wTot+=rawBand[u].w; weightedBins=rawBand.map(x=>({bin:x.bin,ext:x.ext,vol:stepVolume*(x.w/wTot),side:x.side}));
-      }else{
-        const vEach=stepVolume/fillBins.length; weightedBins=fillBins.map(x=>({bin:x.bin,ext:x.ext,vol:vEach,side:baseSide})); }
-      for(let bIdx=0;bIdx<weightedBins.length;bIdx++){
-        const fb=weightedBins[bIdx],side=fb.side,bPx=price(c,fb.bin),qty=fb.vol/bPx,fee=qty*feeScale; const churn=isPaper&&(fb.vol>0.5*fb.ext||stepSeconds>=180);
-        const fx=side==="LP_BUY"?fee:0,fy=side==="LP_SELL"?fee*bPx:0;
-        const ev={type:"SWAP",id:"f"+j+"s"+i+"_"+bIdx,t,bin:fb.bin,side,baseQty:qty,externalLiquiditySol:fb.ext,mmFeeX:fx,mmFeeY:fy};
-        if(churn)ev.intraStepChurn=true; events.push(ev); stepSwaps.push({bin:fb.bin,isBuy:side==="LP_BUY",p:bPx,q:qty,ext:fb.ext,fx,fy,churn}); }
-      modeledVolumeSol+=stepVolume; }
-    const scObj={name:pat.name,weight:pat.weight,events,volumeDiagnostic:{flowWindowSeconds:flowWindow,projectedVolumeSol:stepVolume*c.forecastSteps,modeledVolumeSol,missingLiquiditySteps,crossedBins,missingCrossedBins,missingBinIds:[...missingIds].sort((a,b)=>a-b),fillBasis:"CROSSED_BIN_UNIFORM_PROXY",liquidityBasis:"FROZEN_TARGET_BIN_VALUE_PROXY",calibrated:false}};
-    if(allRefsValid)Object.defineProperty(scObj,"_fastPlan",{value:{cfg:c,steps:fastSteps},enumerable:false}); return scObj; }); }
-export {forecast};
+// Synthetic and empirical 5-path scenario forecasting without shared mutable globals.
+import {clip, assert, finite, defHidden, binId, getPriceLut, fastPrice} from './numeric.mjs';
+import {classify, reference} from './market.mjs';
+
+const EMP_W = [0.15, 0.225, 0.25, 0.225, 0.15], PAT_W = [0.30, 0.20, 0.20, 0.20, 0.10];
+const PAT_NAMES = "range up down whipsaw stress".split(" "), EMPTY_ARR = Object.freeze([]);
+function patOff(j, i, emp, amp, hSt, hN, rN, sEnd, steps, drift) {
+  if (emp) return Math.trunc(emp[j][Math.min(i - 1, emp[j].length - 1)]);
+  const b = j === 0 ? Math.round(amp * Math.sin(i * Math.PI / 2)) : j === 1 ? Math.round(i * hSt / hN)
+    : j === 2 ? -Math.round(i * hSt / hN)
+    : j === 3 ? (i <= hN ? Math.round(i * hSt / hN) : Math.round((steps - i) * hSt / rN))
+    : -Math.round(i * sEnd / steps);
+  return b + (j === 0 || j === 3 ? drift * Math.round(i * hSt / steps) : 0);
+}
+function forecast(s, c, preClassified = null) {
+  const m = s.market, mid = binId(c, m.ref.price), isPaper = m.paperTargetMode === true, lut = getPriceLut(c);
+  const fw = Number.isFinite(m.flowWindowSeconds) && m.flowWindowSeconds > 0 ? m.flowWindowSeconds : null;
+  const stepSec = c.forecastHorizonSeconds / c.forecastSteps, rScale = isPaper ? (c.binStepBps <= 30 ? 0.80 : 0.62) : 1;
+  const hScale = isPaper && fw
+    ? Math.pow(2 * fw / Math.max(2 * fw, c.forecastHorizonSeconds), c.binStepBps <= 30 ? 0.08 : 0.30) * rScale : 1;
+  const stepVol = fw && Number.isFinite(m.flowSol)
+    ? finite(m.flowSol, "forecast observed flow") * stepSec / fw * hScale : 0;
+  assert(Number.isFinite(stepVol), "FORECAST_VOLUME_NONFINITE");
+  const g = preClassified ?? classify(s, c), steps = c.forecastSteps;
+  const amp = clip(Math.round((g.features.volatility || 0.02) / Math.log(1 + c.binStepBps / 10000)), 2, 8);
+  const drift = g.regime === "UPTREND" ? 1 : g.regime === "DOWNTREND" ? -1 : 0;
+  const hSt = Math.max(1, Math.round(amp / 2)), hN = Math.max(1, steps / 2), rN = Math.max(1, steps - hN);
+  const sEnd = Math.max(2, Math.round(amp * 1.5)), pb = s.poolBins;
+  const emp = isPaper && Array.isArray(m.empiricalBinPaths) && m.empiricalBinPaths.length === 5 &&
+    m.empiricalBinPaths.every(r => Array.isArray(r) && r.length >= 1) ? m.empiricalBinPaths : null;
+  const refDepth = Math.max(10, m.ref.depth / 2), feeScale = c.feeBps / 10000 * (1 - c.protocolShare);
+  const demoFb = m.pool === "DEMO_POOL" && m.syntheticFixture === true ? 80 : null;
+  return Array.from({ length: 5 }, (_, j) => {
+    const events = [], missingIds = new Set();
+    let modeledVolumeSol = 0, missingLiquiditySteps = 0, crossedBins = 0, missingCrossedBins = 0, prevOff = 0;
+    for (let i = 1; i <= steps; i++) {
+      const currOff = patOff(j, i, emp, amp, hSt, hN, rN, sEnd, steps, drift);
+      const prev = mid + prevOff, id = mid + currOff, px = fastPrice(c, lut, id);
+      const t = s.lastTime + c.forecastHorizonSeconds * i / steps;
+      prevOff = currOff;
+      const mEv = {
+        type: "MARKET", id: `f${j}m${i}`, t, pool: m.pool, exitDepth: m.exitDepth,
+        references: [{ pool: "scenario-a", price: px, depth: refDepth, availableAt: t },
+          { pool: "scenario-b", price: px, depth: refDepth, availableAt: t }],
+        tokenSafe: m.tokenSafe, holderShare: m.holderShare, holderOutflow: m.holderOutflow,
+        buyImbalance: m.buyImbalance, flowSol: m.flowSol, flowWindowSeconds: m.flowWindowSeconds,
+        paperTargetMode: isPaper, targetReference: { pool: m.pool, price: px, depth: m.exitDepth,
+          basis: "TARGET_BIN_SNAPSHOT", observedAt: t, availableAt: t }
+      };
+      events.push(defHidden(mEv, "_preRef", { cfg: c, ref: reference(mEv, c) }));
+      const ext = pb[id] ?? demoFb, crossed = [];
+      for (let k = Math.min(prev, id) + 1; k < Math.max(prev, id); k++) {
+        crossedBins++;
+        const l = pb[k] ?? demoFb;
+        if (!Number.isFinite(l) || l <= 0) [missingCrossedBins++, missingIds.add(k)];
+        else crossed.push([k, l]);
+      }
+      if (stepVol <= 0) continue;
+      if (!Number.isFinite(ext) || ext <= 0) {
+        [missingLiquiditySteps++, missingIds.add(id)];
+        continue;
+      }
+      const baseBuy = currOff < (i === 1 ? 0 : prev - mid);
+      const emit = (bid, bext, vol, isBuy, churn, idx) => {
+        const bPx = fastPrice(c, lut, bid), qty = vol / bPx, fee = qty * feeScale;
+        events.push({ type: "SWAP", id: `f${j}s${i}_${idx}`, t, bin: bid, side: isBuy ? "LP_BUY" : "LP_SELL",
+          baseQty: qty, externalLiquiditySol: bext, mmFeeX: isBuy ? fee : 0, mmFeeY: isBuy ? 0 : fee * bPx,
+          ...(churn ? { intraStepChurn: true } : {}) });
+      };
+      if (isPaper && !crossed.length) {
+        const lExt = pb[id - 1] ?? demoFb, rExt = pb[id + 1] ?? demoFb;
+        const lOk = Number.isFinite(lExt) && lExt > 0, rOk = Number.isFinite(rExt) && rExt > 0;
+        const wTot = 0.50 + (lOk ? 0.25 : 0) + (rOk ? 0.25 : 0);
+        const legs = [[id, ext, 0.50, baseBuy], ...(lOk ? [[id - 1, lExt, 0.25, id - 1 < mid ? true : baseBuy]] : []),
+          ...(rOk ? [[id + 1, rExt, 0.25, id + 1 > mid ? false : baseBuy]] : [])];
+        legs.forEach(([b, bx, w, ib], idx) => emit(b, bx, stepVol * (w / wTot), ib,
+          stepVol * (w / wTot) > 0.5 * bx || stepSec >= 180, idx));
+      } else {
+        const volEach = stepVol / (crossed.length + 1), churnAll = isPaper && stepSec >= 180;
+        [...crossed, [id, ext]].forEach(([b, bx], idx) => emit(b, bx, volEach, baseBuy,
+          isPaper && (churnAll || volEach > 0.5 * bx), idx));
+      }
+      modeledVolumeSol += stepVol;
+    }
+    return {
+      name: emp ? "emp_q" + j : PAT_NAMES[j], weight: emp ? EMP_W[j] : PAT_W[j], events,
+      volumeDiagnostic: { flowWindowSeconds: fw, projectedVolumeSol: stepVol * steps, modeledVolumeSol,
+        missingLiquiditySteps, crossedBins, missingCrossedBins,
+        missingBinIds: missingIds.size ? [...missingIds].sort((a, b) => a - b) : EMPTY_ARR,
+        fillBasis: "CROSSED_BIN_UNIFORM_PROXY", liquidityBasis: "FROZEN_TARGET_BIN_VALUE_PROXY", calibrated: false }
+    };
+  });
+}
+export { forecast };

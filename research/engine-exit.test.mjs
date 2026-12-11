@@ -18,3 +18,8 @@ test('full proxy sale is gross only and insufficient upfront wallet cash is disc
 test('zero or invalid depth never implies sale of MEME',()=>{
  const s=sample(0),r=E.liquidation(s,c);assert.equal(r.status,'PARTIAL');assert.equal(r.modeledSellMeme,0);near(r.unsoldMeme,E.balances(s).x);s.market.exitDepth=-1;assert.equal(E.liquidation(s,c).status,'UNAVAILABLE');assert.ok(E.risk(s,c,s.market.ref.price).violations.includes('EXIT_CAPACITY'));
 });
+test('bidCap rejects non-positive price and invalid market exitDepth (JS-9)',()=>{
+ const s=sample(10);assert.throws(()=>E.bidCap(s,c,0));assert.throws(()=>E.bidCap(s,c,NaN));
+ s.market={ref:{valid:false},exitDepth:-1};assert.equal(E.bidCap(s,c,.0001),0);
+});
+

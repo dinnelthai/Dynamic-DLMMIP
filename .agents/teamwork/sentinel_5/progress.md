@@ -1,0 +1,5 @@
+# Sentinel Progress Log (`sentinel_5`)
+
+- **2026-12-11T14:31:30Z**: Recorded `2026-12-11T14:30:49Z` checkpoint-and-switch-window instruction to `ORIGINAL_REQUEST.md`. Initialized `sentinel_5/` and `teamwork_preview_orchestrator_5/` to resume active 4-track `dev` wave (`M1b`, `M4a Pass 2`, `M2 Pass 2`, `M4b/M2b Final`) to the `7/10` commit & push checkpoint.
+- **2026-12-11T14:33:20Z**: Spawned `teamwork_preview_orchestrator_5` (`861864ecab116a5e0d5e7df4398c32c18`) and scheduled Cron 1 (`task-45`, `*/8`) + Cron 2 (`task-46`, `*/20`). Waiting for `7/10` wave completion and checkpoint seal.
+- **2026-12-11T14:40:25Z** [Cron 1 & Cron 2]: Liveness PASS (`teamwork_preview_orchestrator_5` `861864ecab116a5d472093dc4f8e3d71` running; all 4 `dev` workers `dev_rust_6`, `dev_cockpit_4`, `dev_py_4`, `dev_live_final_2` active). Scanned top 5 recently modified files (`a100_research/gpu_sweep.py`, `a100_research/ledger.py`, `research/live/cockpit/onchain-fetcher.mjs`, `research/live/cockpit/tx-xray.mjs`, `research/live/live-contract.mjs`). Suppressing parent report until `7/10` node ready/committed per caller constraint.

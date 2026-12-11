@@ -17,3 +17,15 @@ test('Token-2022 holder scan does not exclude extended token accounts',()=>{
  assert.equal(holderIndexFilters(TOKEN_PROGRAM_ID,mint).some(x=>x.dataSize===165),true);
  assert.equal(holderIndexFilters(TOKEN_2022_PROGRAM_ID,mint).some(x=>x.dataSize),false);
 });
+
+test('LIVE-4 & LIVE-5: inspect-position and reconcile-position support metadata-only Token-2022 and actual decimalsY',async()=>{
+ const {readFile}=await import('node:fs/promises');
+ const posSrc=await readFile(new URL('./inspect-position.mjs',import.meta.url),'utf8');
+ const recSrc=await readFile(new URL('./reconcile-position.mjs',import.meta.url),'utf8');
+ assert.match(posSrc,/TOKEN_2022_PROGRAM_ID/);
+ assert.match(posSrc,/paperTokenSupported/);
+ assert.match(recSrc,/TOKEN_2022_PROGRAM_ID/);
+ assert.match(recSrc,/paperTokenSupported/);
+ assert.doesNotMatch(recSrc,/decimalsY:\s*9\b/);
+ assert.doesNotMatch(recSrc,/pair\([^)]*,\s*9\)/);
+});

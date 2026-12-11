@@ -177,3 +177,35 @@ test('Paper cooldown uses analysis time while retaining original market observat
  assert.notEqual(preview.reason,'PAPER_ADAPTIVE_REENTRY_COOLDOWN');assert.equal(reviewed.latest.t,11);assert.equal(preview.regime,'HEALTHY_RANGE');
  const blocked=virtualManagement({state:s2,row:{...row,lastActionTime:7},snapshot:b,reviewed});assert.equal(blocked.reason,'PAPER_ADAPTIVE_REENTRY_COOLDOWN');
 });
+
+test('LIVE-1: exit clears feeCarry so subsequent advances do not retain stale carry',async()=>{
+ const {a,state}=fixture(),b=snapshot(2,1n),c=snapshot(3,2n),d=snapshot(4,3n),e=snapshot(5,4n);
+ state.adaptiveRequest={goal:'balanced'};
+ const cfg={executionDelaySeconds:1,operationCostSol:0,maxRebalances:8,maxTurnoverSol:30,minSolReserve:0,maxBinShare:.1};
+ const reduce={status:'RESEARCH_MANAGEMENT_PREVIEW_UNVERIFIED',selected:{feasible:true,action:{type:'REDUCE',fraction:.5},estimatedOperationCostSol:0}};
+ const update=(s,x,p)=>updateAdaptiveSnapshot(s,{snapshot:x,reviewed:{cfg,latest:{t:x.identity.slot*10+1}},preview:p,reviewHash:'e'.repeat(64),now:x.identity.slot*10000+2000});
+ const s2=update(advance(state,a,a,b),b,reduce);
+ const s3=update(advance(s2,a,b,c),c,reduce);
+ assert.ok(s3.rows[7].feeCarry&&s3.rows[7].feeCarry.xRaw==='18');
+ const s4=advance(s3,a,c,d,true);
+ assert.equal(s4.rows[7].status,'EXITED_PROXY');
+ assert.equal(s4.rows[7].feeCarry??null,null);
+ assert.equal(s4.rows[7].claimedFeeXRaw,'22');
+ const s5=advance(s4,a,d,e);
+ assert.equal(s5.rows[7].feeCarry??null,null);
+ assert.equal(s5.rows[7].claimedFeeXRaw,'22');
+});
+
+test('LIVE-7: legacy OPEN_PROXY row without entries defaults consistently to 1 across snapshot and adaptive cores',async()=>{
+ const {rowEntries}=await import('./research-contract.mjs'),{mappedScenarioStart}=await import('./paper-adaptive-core.mjs'),{Engine:E}=await import('../engine.mjs'),{snapshotRows}=await import('./paper-fee-core.mjs');
+ const {a,state}=fixture(),b=snapshot(2),s2=advance(state,a,a,b);
+ const legacyRow={...s2.rows[7],rebalances:0};
+ delete legacyRow.entries;
+ assert.equal(rowEntries(legacyRow),1);
+ assert.equal(rowEntries({status:'HOLD_ONLY'}),0);
+ const cfg=E.config({anchorPrice:.001,binStepBps:100,minSolReserve:0,maxLossSol:10,maxInventoryTokens:1000000,maxInventoryRatio:1,maxBinShare:.1,maxTurnoverSol:30,operationCostSol:0});
+ const {identity:i,map}=snapshotRows(b);
+ const m=E.newState({pool:'DEMO_POOL',entry:'position',meme:1,sol:1,positionBins:[{id:1,x:1,y:0}],initialPrice:.001},cfg);
+ const start=mappedScenarioStart(m,cfg,map,i,legacyRow,{walletX:0n,walletY:0n,cost:0n,turnover:0n,status:'HOLD_ONLY'},'OPEN');
+ assert.equal(start.rebalances,1);
+});

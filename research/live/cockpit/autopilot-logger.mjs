@@ -1,85 +1,129 @@
-import {mkdir,readFile,writeFile,appendFile,rename,stat,open} from 'node:fs/promises';
-import {join} from 'node:path';
-const MAX_LOG_BYTES=20*1024*1024,TAIL_READ_BYTES=512*1024;
-export function createAutopilotLogger({dataDir}){
-  const baseDir=join(dataDir,'autopilot'); const eventsPath=join(baseDir,'events.jsonl'),eventsPrevPath=join(baseDir,'events.prev.jsonl');
-  const tradesPath=join(baseDir,'trades.jsonl'),tradesPrevPath=join(baseDir,'trades.prev.jsonl'); const checkpointPath=join(baseDir,'checkpoint.json');
-  const errorStats=new Map(),writeCounts=new Map(); let initialized=false,writeChain=Promise.resolve();
-  async function ensureDir(){if(!initialized){await mkdir(baseDir,{recursive:true,mode:0o700});initialized=true;}}
-  async function rotateIfNeeded(path,prevPath){
-    try{if((await stat(path)).size>MAX_LOG_BYTES)await rename(path,prevPath);}catch{}
+// Bounded JSONL event/trade logger & atomic checkpoint persistence
+import { appendFile, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+
+const round = (n, d = 6) => Number((n || 0).toFixed(d))
+
+export function createAutopilotLogger({ dataDir }) {
+  const dir = join(dataDir, 'autopilot')
+  const [evP, trP, cpP] = ['events.jsonl', 'trades.jsonl', 'checkpoint.json'].map(f => join(dir, f))
+  const [errs, sizes] = [new Map(), new Map()]
+  let [init, chain, seq] = [false, Promise.resolve(), 0]
+  const mutex = fn => (chain = chain.then(fn, fn).catch(() => {}))
+  const mkDir = async () => {
+    if (init) return
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    init = true
   }
-  function recordError(code,samplePool=null,detail=null){
-    const key=String(code||'UNKNOWN_ERROR').slice(0,120),cur=errorStats.get(key),now=new Date().toISOString();
-    if(!cur){
-      if(errorStats.size>=128)errorStats.delete(errorStats.keys().next().value);
-      errorStats.set(key,{count:1,firstAt:now,lastAt:now,samplePool,detail});
-    }else{cur.count++;cur.lastAt=now;if(samplePool)cur.samplePool=samplePool;if(detail)cur.detail=detail;}
+  const getSz = async p => (sizes.has(p) ? sizes.get(p)
+    : sizes.set(p, await stat(p).then(s => s.size, () => 0)).get(p))
+
+  function recordError(code, samplePool = null, detail = null) {
+    const [k, now] = [String(code || 'UNKNOWN_ERROR').slice(0, 120), new Date().toISOString()]
+    const cur = errs.get(k)
+    if (cur) {
+      return Object.assign(cur, { count: cur.count + 1, lastAt: now, samplePool: samplePool || cur.samplePool })
+    }
+    if (errs.size >= 128) errs.delete(errs.keys().next().value)
+    errs.set(k, { count: 1, firstAt: now, lastAt: now, samplePool, detail })
   }
-  function enqueueAppend(targetPath,prevPath,obj){
-    const line=JSON.stringify({ts:new Date().toISOString(),epochMs:Date.now(),...obj})+'\n'; writeChain=writeChain.then(async()=>{
-      await ensureDir(); const cnt=(writeCounts.get(targetPath)||0)+1; writeCounts.set(targetPath,cnt);
-      if(cnt>=150){writeCounts.set(targetPath,0);await rotateIfNeeded(targetPath,prevPath);}
-      await appendFile(targetPath,line,{mode:0o600}); }).catch(()=>{}); }
-  function logEvent(type,payload={}){
-    if(type.endsWith('_ERR')||type==='ERROR'||payload.error)recordError(payload.error||type,payload.pool||null,payload.detail||null);
-    enqueueAppend(eventsPath,eventsPrevPath,{type,...payload}); }
-  function logTrade(tradeRecord){enqueueAppend(tradesPath,tradesPrevPath,tradeRecord);}
-  async function saveCheckpoint(stateSnapshot){
-    await ensureDir(); const tmp=`${checkpointPath}.tmp-${process.pid}`;
-    await writeFile(tmp,JSON.stringify({schemaVersion:3,savedAt:new Date().toISOString(),savedEpochMs:Date.now(),errorBreakdown:Object.fromEntries(errorStats.entries()),...stateSnapshot},null,2),{mode:0o600});
-    await rename(tmp,checkpointPath); }
-  async function loadCheckpoint(){
-    try{
-      const parsed=JSON.parse(await readFile(checkpointPath,'utf8')); if(parsed?.schemaVersion===3&&parsed?.accountingStandard==='SOL'){
-        for(const [k,v] of Object.entries(parsed.errorBreakdown??{}))errorStats.set(k,v); return parsed; }
-    }catch{}
-    return null; }
-  async function tailJsonl(filePath,maxLines=800){
-    let fh=null; try{
-      fh=await open(filePath,'r'); const {size}=await fh.stat();if(size<=0)return {totalLinesInFile:0,returnedLines:0,records:[]};
-      const offset=Math.max(0,size-TAIL_READ_BYTES),len=size-offset,buf=Buffer.allocUnsafe(len); const {bytesRead}=await fh.read(buf,0,len,offset);
-      let text=buf.subarray(0,bytesRead).toString('utf8'); if(offset>0){const nl=text.indexOf('\n');text=nl>=0?text.slice(nl+1):'';}
-      const lines=text.trim().split('\n').filter(Boolean),out=[]; for(const l of lines.slice(-maxLines)){try{out.push(JSON.parse(l));}catch{}}
-      return {totalLinesInFile:lines.length,returnedLines:out.length,truncatedWindow:offset>0,records:out};
-    }catch{return {totalLinesInFile:0,returnedLines:0,records:[]};}
-    finally{await fh?.close().catch(()=>{});}
+  const append = (p, o) => {
+    const line = `${JSON.stringify({ ts: new Date().toISOString(), epochMs: Date.now(), ...o })}\n`
+    const nb = Buffer.byteLength(line)
+    void mutex(async () => {
+      await mkDir()
+      let sz = await getSz(p)
+      if (sz > 0 && sz + nb > 20 * 1024 * 1024) {
+        sz = await rename(p, p.replace('.jsonl', '.prev.jsonl')).then(() => 0, () => sz)
+      }
+      await appendFile(p, line, { encoding: 'utf8', mode: 0o600 })
+      sizes.set(p, sz + nb)
+    })
   }
-  async function buildDiagnosticDump(livePayload){
-    await writeChain; const [eventsTail,tradesTail]=await Promise.all([tailJsonl(eventsPath,1000),tailJsonl(tradesPath,500)]);
-    const closed=livePayload.closedBotHistory??[],wins=closed.filter(c=>(c.realizedSol??0)>0).length;
-    const frozenList=(livePayload.strategies??[]).filter(s=>s.controlGroupFrozen);
-    const frozenMeanPct=frozenList.length?frozenList.reduce((acc,s)=>acc+(s.netPnlPct||0),0)/frozenList.length:0;
+  const logEvent = (t, p = {}) => {
+    if (t.endsWith('_ERR') || t === 'ERROR' || p.error) recordError(p.error || t, p.pool)
+    append(evP, { type: t, ...p })
+  }
+  const saveCheckpoint = snap => mutex(async () => {
+    await mkDir()
+    const tmp = `${cpP}.tmp-${process.pid}-${++seq}`
+    const body = JSON.stringify({
+      schemaVersion: 3, savedAt: new Date().toISOString(), savedEpochMs: Date.now(),
+      errorBreakdown: Object.fromEntries(errs), ...snap,
+    }, null, 2)
+    try {
+      await writeFile(tmp, body, { encoding: 'utf8', mode: 0o600 })
+      await rename(tmp, cpP)
+    } catch (e) {
+      await unlink(tmp).catch(() => {})
+      throw e
+    }
+  })
+  async function loadCheckpoint() {
+    try {
+      const p = JSON.parse(await readFile(cpP, 'utf8'))
+      if (p?.schemaVersion === 3 && p?.accountingStandard === 'SOL') {
+        Object.entries(p.errorBreakdown ?? {}).forEach(([k, v]) => errs.set(k, v))
+        return p
+      }
+    } catch {}
+    return null
+  }
+  async function tailJsonl(fp, max = 800) {
+    let fh = null
+    try {
+      fh = await open(fp, 'r')
+      const { size } = await fh.stat()
+      if (size <= 0) return { totalLinesInFile: 0, returnedLines: 0, records: [] }
+      const off = Math.max(0, size - 512 * 1024)
+      const buf = Buffer.allocUnsafe(size - off)
+      const txt = buf.subarray(0, (await fh.read(buf, 0, size - off, off)).bytesRead).toString('utf8')
+      const raw = off > 0 ? (txt.includes('\n') ? txt.slice(txt.indexOf('\n') + 1) : '') : txt
+      const lines = raw.trim().split('\n').filter(Boolean)
+      const records = lines.slice(-max).flatMap(l => { try { return [JSON.parse(l)] } catch { return [] } })
+      return { totalLinesInFile: lines.length, returnedLines: records.length, truncatedWindow: off > 0, records }
+    } catch { return { totalLinesInFile: 0, returnedLines: 0, records: [] } } finally { await fh?.close().catch(() => {}) }
+  }
+  async function buildDiagnosticDump(lp) {
+    await chain
+    const [eventJournal, tradeLedger] = await Promise.all([tailJsonl(evP, 1000), tailJsonl(trP, 500)])
+    const [closed, fz] = [lp.closedBotHistory ?? [], (lp.strategies ?? []).filter(s => s.controlGroupFrozen)]
+    const [wins, fzM] = [closed.filter(c => (c.realizedSol ?? 0) > 0).length,
+      fz.length ? fz.reduce((a, s) => a + (s.netPnlPct || 0), 0) / fz.length : 0]
     return {
-      dumpSchema:'autoresearch-autopilot-dump-v2',accountingStandard:'SOL',strategyVersion:livePayload.strategyVersion??'v2.5-sol',
-      exportedAt:new Date().toISOString(),startedAt:livePayload.startedAtIso??null,uptimeHours:livePayload.uptimeHours??0,
-      fidelityAudit:livePayload.fidelityMetrics??{},
-      executiveSummary:{
-        ...livePayload.summary,closedRoundTrips:closed.length,winCount:wins,lossCount:closed.length-wins,
-        winRatePct:closed.length>0?Number(((wins/closed.length)*100).toFixed(2)):null,
-        distinctErrorTypes:errorStats.size,totalErrorOccurrences:[...errorStats.values()].reduce((s,e)=>s+e.count,0)
+      dumpSchema: 'autoresearch-autopilot-dump-v2', accountingStandard: 'SOL',
+      strategyVersion: lp.strategyVersion ?? 'v3.0-meme', exportedAt: new Date().toISOString(),
+      startedAt: lp.startedAtIso ?? null, uptimeHours: lp.uptimeHours ?? 0, fidelityAudit: lp.fidelityMetrics ?? {},
+      executiveSummary: {
+        ...lp.summary, closedRoundTrips: closed.length, winCount: wins, lossCount: closed.length - wins,
+        winRatePct: closed.length ? round((wins / closed.length) * 100, 3) : null,
+        distinctErrorTypes: errs.size, totalErrorOccurrences: [...errs.values()].reduce((s, e) => s + e.count, 0),
       },
-      threeStrategyComparison:(livePayload.strategies??[]).map(s=>{
-        const frictionSol=(s.totalSwapSlippageSol||0)+(s.totalGasSimulatedSol||0);
+      threeStrategyComparison: (lp.strategies ?? []).map(s => {
+        const fr = (s.totalSwapSlippageSol || 0) + (s.totalGasSimulatedSol || 0)
         return {
-          id:s.id,name:s.name,controlGroupFrozen:Boolean(s.controlGroupFrozen),initialVaultSol:s.initialVaultSol,
-          totalNavSol:Number(s.totalNavSol.toFixed(6)),netPnlSol:Number(s.netPnlSol.toFixed(6)),netPnlPct:Number(s.netPnlPct.toFixed(3)),
-          alphaVsFrozenMeanPct:Number(((s.netPnlPct||0)-frozenMeanPct).toFixed(3)),
-          totalFeesEarnedSol:Number(s.totalFeesEarnedSol.toFixed(6)),totalSwapSlippageSol:Number((s.totalSwapSlippageSol||0).toFixed(6)),
-          totalGasSimulatedSol:Number(s.totalGasSimulatedSol.toFixed(6)),netFeeAfterFrictionSol:Number((s.totalFeesEarnedSol-frictionSol).toFixed(6)),
-          feeCoverageRatio:frictionSol>1e-9?Number((s.totalFeesEarnedSol/frictionSol).toFixed(3)):null,
-          maxDrawdownPct:Number((s.maxDrawdownPct||0).toFixed(3)),
-          activeBotCount:s.activeBotCount,totalRebalances:s.totalRebalances,closedCount:s.closedCount,
-          winRatePct:s.winRatePct!=null?Number(s.winRatePct.toFixed(2)):null
-        };
+          id: s.id, name: s.name, controlGroupFrozen: Boolean(s.controlGroupFrozen),
+          initialVaultSol: s.initialVaultSol, totalNavSol: round(s.totalNavSol), netPnlSol: round(s.netPnlSol),
+          netPnlPct: round(s.netPnlPct, 3), alphaVsFrozenMeanPct: round((s.netPnlPct || 0) - fzM, 3),
+          totalFeesEarnedSol: round(s.totalFeesEarnedSol), totalSwapSlippageSol: round(s.totalSwapSlippageSol),
+          totalGasSimulatedSol: round(s.totalGasSimulatedSol), netFeeAfterFrictionSol: round(s.totalFeesEarnedSol - fr),
+          feeCoverageRatio: fr > 1e-9 ? round(s.totalFeesEarnedSol / fr, 3) : null,
+          maxDrawdownPct: round(s.maxDrawdownPct, 3), activeBotCount: s.activeBotCount,
+          totalRebalances: s.totalRebalances, closedCount: s.closedCount,
+          winRatePct: s.winRatePct != null ? round(s.winRatePct, 3) : null,
+        }
       }),
-      errorBreakdown:Object.fromEntries(errorStats.entries()),
-      activeBots:livePayload.activeBots,closedBotHistory:closed,radarPools:livePayload.radarPools,
-      portfolioCurve:livePayload.portfolioCurve,tradeLedger:tradesTail,eventJournal:eventsTail
-    };
+      errorBreakdown: Object.fromEntries(errs), activeBots: lp.activeBots, closedBotHistory: closed,
+      radarPools: lp.radarPools, portfolioCurve: lp.portfolioCurve, tradeLedger, eventJournal,
+    }
   }
-  async function readRawEventsJsonl(){
-    await writeChain; const tail=await tailJsonl(eventsPath,5000); return tail.records.map(r=>JSON.stringify(r)).join('\n')+(tail.records.length?'\n':''); }
-  async function flush(){await writeChain;}
-  return {logEvent,logTrade,recordError,saveCheckpoint,loadCheckpoint,buildDiagnosticDump,readRawEventsJsonl,flush};
+  const readRawEventsJsonl = async () => {
+    await chain
+    const r = (await tailJsonl(evP, 5000)).records
+    return r.length ? `${r.map(x => JSON.stringify(x)).join('\n')}\n` : ''
+  }
+  return {
+    logEvent, logTrade: r => append(trP, r), recordError, saveCheckpoint, loadCheckpoint,
+    buildDiagnosticDump, readRawEventsJsonl, flush: () => chain,
+  }
 }

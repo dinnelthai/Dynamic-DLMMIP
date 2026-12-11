@@ -1,190 +1,149 @@
-from __future__ import annotations; import argparse; from datetime import datetime, timezone; import json; import sys; import time; import numpy as np
-import pandas as pd; import requests; import config
+from __future__ import annotations
+import sys, urllib.error, numpy as np, pandas as pd, config
+from datetime import datetime, timezone
 TIMEFRAME_SECONDS = {'5m': 300, '30m': 1800, '1h': 3600, '2h': 7200, '4h': 14400, '12h': 43200, '24h': 86400}
-def meteora_get(endpoint: str, params: dict | None=None) -> dict:
-    time.sleep(config.METEORA_RATE_DELAY); resp = requests.get(f'{config.METEORA_API}{endpoint}', params=params, timeout=30); resp.raise_for_status()
-    return resp.json()
-def _merge_timeseries_rows(chunks: list[list[dict]]) -> list[dict]:
-    merged = {row.get('timestamp', row.get('timestamp_str')): row for rows in chunks for row in rows}; return [merged[k] for k in sorted(merged)]
-def meteora_timeseries_get(endpoint: str, timeframe: str, start_time: int | None=None, end_time: int | None=None) -> list:
-    params: dict = {'timeframe': timeframe}
-    if start_time:
-        params['start_time'] = start_time
-    if end_time:
-        params['end_time'] = end_time
+meteora_get = lambda ep, p=None: config.http_json(f'{config.METEORA_API}{ep}', p, None, config.METEORA_RATE_DELAY)
+lpagent_get = lambda ep, p=None: config.http_json(f'{config.LPAGENT_API}{ep}', p, {'x-api-key': config.keys.get_key()})
+fetch_pool_info = lambda pool: meteora_get(f'/pools/{pool}')
+fetch_lper_positions = lambda w, pt='historical': lpagent_get(f'/lp-positions/{pt}', {'owner': w}).get('data', [])
+fetch_ohlcv = lambda pool, tf='1h', s=None, e=None: meteora_timeseries_get(f'/pools/{pool}/ohlcv', tf, s, e)
+fetch_volume_history = lambda p, tf='1h', s=None, e=None: meteora_timeseries_get(
+  f'/pools/{p}/volume/history', tf, s, e)
+def meteora_timeseries_get(ep: str, tf: str, s: int | None = None, e: int | None = None) -> list:
+  try: return (lambda d: d.get('data', d) if isinstance(d, dict) else d)(meteora_get(
+    ep, {'timeframe': tf, **({'start_time': s} if s else {}), **({'end_time': e} if e else {})}))
+  except urllib.error.HTTPError as exc:
+    step, msg = TIMEFRAME_SECONDS.get(tf, 3600), (exc.read().decode('utf-8', 'ignore') if exc.fp else '').lower()
+    if exc.code != 400 or s is None or e is None or e - s <= step or 'time range too large' not in msg: raise
+    mid = min(e - step, max(s + step, (s + (e - s) // 2) // step * step))
+    m = {r.get('timestamp', r.get('timestamp_str')): r for r in
+         meteora_timeseries_get(ep, tf, s, mid) + meteora_timeseries_get(ep, tf, mid, e)}
+    return [m[k] for k in sorted(m)]
+def fetch_top_lpers(pool: str, order_by='total_pnl', sort_order='desc', limit=50, pages=3) -> list:
+  out = []
+  for pg in range(1, pages + 1):
+    d = lpagent_get(f'/pools/{pool}/top-lpers',
+                    {'order_by': order_by, 'sort_order': sort_order, 'page': pg, 'limit': limit})
+    out.extend(d.get('data', []))
+    if not (d.get('pagination') or {}).get('hasNextPage', False): break
+  return out
+def _norm(df: pd.DataFrame, cols=()) -> pd.DataFrame:
+  for c in ('timestamp', 'time', 'date', 'datetime', 'timestamp_str', 'date_str'):
+    if c in df.columns:
+      nn = df[c].dropna()
+      num = not nn.empty and (isinstance(nn.iloc[0], (int, float)) or str(nn.iloc[0]).isdigit())
+      df['timestamp'] = pd.to_datetime(pd.to_numeric(df[c], errors='coerce') if num else df[c],
+                                       unit='s' if num else None, utc=True, errors='coerce')
+      break
+  for c in cols:
+    if c in df.columns: df[c] = pd.to_numeric(df[c], errors='coerce')
+  return df
+get_pool_runtime_config = lambda pi: (lambda pc: {
+  'name': pi.get('name', 'Unknown'), 'bin_step': int(pc.get('bin_step', pi.get('bin_step', 25))),
+  'base_fee_pct': float(pc.get('base_fee_pct', pi.get('base_fee_pct', 0.25))),
+  'protocol_fee_pct': float(pc.get('protocol_fee_pct', pi.get('protocol_fee_pct', 5.0)))})(
+  pi.get('pool_config') or {})
+filter_lpers_for_horizon = lambda df, hm: (df if df.empty or 'avg_age_hour' not in df.columns else (
+  lambda s: s if not s.empty else df)(df[df['avg_age_hour'].between(
+    *config.benchmark_filter_range(hm), inclusive='both')].copy()))
+process_ohlcv = lambda raw: (_norm(pd.DataFrame(raw).rename(columns=lambda c: {'o': 'open', 'h': 'high', 'l': 'low',
+  'c': 'close', 'v': 'volume'}.get(c.lower(), c.lower() if c.lower() in ('open', 'high', 'low', 'close', 'volume')
+  else c)), ('open', 'high', 'low', 'close', 'volume')).sort_values('timestamp').reset_index(drop=True).dropna(
+    subset=['open', 'high', 'low', 'close'])) if raw else (_ for _ in ()).throw(ValueError('No candle data'))
+process_volume = lambda raw: (_norm(pd.DataFrame(raw).rename(
+  columns=lambda c: 'volume' if 'vol' in c.lower() else c), ('volume',)).sort_values('timestamp').reset_index(
+  drop=True) if raw else pd.DataFrame(columns=['timestamp', 'volume']))
+def process_top_lpers(raw: list) -> pd.DataFrame:
+  if not raw: return pd.DataFrame()
+  df = _norm(pd.DataFrame(raw), ('total_inflow', 'avg_inflow', 'total_outflow', 'total_fee', 'total_pnl',
+    'total_lp', 'avg_age_hour', 'win_lp', 'win_rate', 'fee_percent', 'apr', 'roi'))
+  for c in ('first_activity', 'last_activity'):
+    if c in df.columns: df[c] = pd.to_datetime(df[c], errors='coerce', utc=True)
+  return df
+def extract_lper_features(df: pd.DataFrame, hm: str | None = None) -> dict:
+  if df.empty: return {}
+  hm, (lo, hi) = config.normalize_horizon_mode(hm), config.benchmark_filter_range(hm)
+  filt = filter_lpers_for_horizon(df, hm)
+  prof = filt[filt['total_pnl'] > 0] if 'total_pnl' in filt.columns else filt
+  aggs = (('median', pd.Series.median), ('p25', lambda s: s.quantile(0.25)), ('p75', lambda s: s.quantile(0.75)))
+  feat = {f'top_lp_{n}_{c}': float(fn(prof[c])) for c in (
+    'avg_age_hour', 'win_rate', 'fee_percent', 'apr', 'roi', 'total_lp', 'avg_inflow')
+    if not prof.empty and c in prof.columns for n, fn in aggs}
+  if not prof.empty and 'total_pnl' in prof.columns:
+    b = prof.loc[prof['total_pnl'].idxmax()]
+    feat.update({k: int(b.get(s, 0)) if k == 'best_lp_positions' else float(b.get(s, 0)) for k, s in (
+      ('best_lp_pnl', 'total_pnl'), ('best_lp_win_rate', 'win_rate'), ('best_lp_avg_age_hours', 'avg_age_hour'),
+      ('best_lp_fee_pct', 'fee_percent'), ('best_lp_apr', 'apr'), ('best_lp_positions', 'total_lp'))})
+  return {**feat, 'total_lpers_analyzed': len(filt), 'total_lpers_raw': len(df), 'profitable_lpers': len(prof),
+          'benchmark_horizon_mode': hm, 'benchmark_hold_min_hours': lo, 'benchmark_hold_max_hours': hi}
+split_data = lambda c, vr=0.2: (lambda i: (c.iloc[:i].copy().reset_index(drop=True),
+                                           c.iloc[i:].copy().reset_index(drop=True)))(int(len(c) * (1.0 - vr)))
+timeframe_to_hours = lambda tf: (lambda s: float(s[:-1]) / {'m': 60.0, 'h': 1.0, 'd': 1.0 / 24.0}[s[-1]] if s[-1:]
+  in ('m', 'h', 'd') else (_ for _ in ()).throw(ValueError(f'Unsupported timeframe: {tf}')))(str(tf).strip().lower())
+def generate_rolling_windows(candles: pd.DataFrame, tf: str, wh: float, sh: float) -> list[tuple[int, int]]:
+  if candles.empty: return []
+  wc, sc = max(int(round(wh / (ch := timeframe_to_hours(tf)))), 1), max(int(round(sh / ch)), 1)
+  w = [(s, s + wc) for s in range(0, len(candles) - wc + 1, sc)] if len(candles) >= wc else []
+  return w + ([(len(candles) - wc, len(candles))] if w and w[-1][0] != len(candles) - wc else [])
+def compute_metrics(res: dict) -> dict:
+  f, il = res.get('total_fees_usd', 0.0), abs(res.get('total_il_usd', 0.0))
+  cap, reb = res.get('initial_capital_usd', 1000.0), res.get('num_rebalances', 0)
+  net, ann = f - il, 365.0 * 24.0 / max(res.get('hours_elapsed', 1), 1) * 100.0
+  return {**{k: round(v, 4) for k, v in (('net_pnl_usd', net), ('net_pnl_pct', net / cap * 100),
+    ('total_fees_usd', f), ('total_il_usd', il), ('fee_per_rebalance', f / max(reb, 1)),
+    ('final_portfolio_value_usd', res.get('final_portfolio_value_usd', cap)))}, 'num_rebalances': reb,
+    'gross_apr': round(f / cap * ann, 2), 'net_apr': round(net / cap * ann, 2),
+    'time_in_range_pct': round(res.get('time_in_range_pct', 0.0), 2)}
+def aggregate_window_metrics(wm: list[dict], obj='balanced', wh=None, sh=None) -> dict:
+  if not wm: raise ValueError('No window metrics.')
+  o = (obj or config.DEFAULT_EVAL_OBJECTIVE).strip().lower()
+  obj = o if o in ('median', 'mean', 'worst') else 'balanced'
+  sc = np.array([m['net_pnl_pct'] for m in wm], float)
+  med, mean, p25 = float(np.median(sc)), float(np.mean(sc)), float(np.quantile(sc, 0.25))
+  prim = {'median': med, 'mean': mean, 'worst': float(np.min(sc)), 'balanced': (med + p25) / 2.0}[obj]
+  out = {k: round(float(np.mean([m[k] for m in wm])), d) for k, d in (('net_pnl_usd', 4),
+    ('total_fees_usd', 4), ('total_il_usd', 4), ('gross_apr', 2), ('net_apr', 2), ('num_rebalances', 2),
+    ('time_in_range_pct', 2), ('fee_per_rebalance', 4), ('final_portfolio_value_usd', 4))}
+  return {**out, 'primary_metric_name': f'rolling_{obj}_net_pnl_pct', 'primary_metric_value': round(prim, 4),
+    'net_pnl_pct': round(prim, 4), 'eval_mode': 'rolling', 'rolling_objective': obj, 'window_count': len(wm),
+    'window_hours': float(wh) if wh is not None else None, 'step_hours': float(sh) if sh is not None else None,
+    **{f'{k}_net_pnl_pct': round(float(v), 4) for k, v in (('avg', mean), ('median', med), ('p25', p25),
+      ('worst', np.min(sc)), ('best', np.max(sc)), ('latest_window', sc[-1]),
+      ('std', np.std(sc, ddof=0) if len(sc) > 1 else 0.0))},
+    'win_rate_pct': round(float(np.mean(sc >= 0.0) * 100.0), 2),
+    'avg_time_in_range_pct': out['time_in_range_pct'], 'avg_num_rebalances': out['num_rebalances']}
+def save_data(pool, pi, candles, vol, tl=None, lpf=None, lpp=None, rcfg=None) -> None:
+  (d := config.DATA_DIR / pool[:12]).mkdir(parents=True, exist_ok=True)
+  candles.to_parquet(d / 'candles.parquet', index=False)
+  vol.to_parquet(d / 'volume.parquet', index=False)
+  if tl is not None and not tl.empty: tl.to_parquet(d / 'top_lpers.parquet', index=False)
+  for fn, obj in (('pool_info.json', pi), ('lper_features.json', lpf),
+                  ('lper_positions.json', lpp), ('run_config.json', rcfg)):
+    if obj: config.write_json(d / fn, obj)
+def load_data(pool: str):
+  if not (d := config.DATA_DIR / pool[:12]).exists(): raise FileNotFoundError(f'No cached data for {pool}.')
+  pq, js = lambda n: pd.read_parquet(d / f'{n}.parquet'), lambda n: config.read_json(d / f'{n}.json')
+  tl = pq('top_lpers') if (d / 'top_lpers.parquet').exists() else None
+  return js('pool_info'), pq('candles'), pq('volume'), js('lper_features'), tl, js('lper_positions'), js('run_config')
+def main(argv: list[str] | None = None) -> None:
+  args = config.cli_parse('Prepare Meteora OHLCV.', (
+    ('--days', (int, None)), ('--timeframe', (str, None)), ('--top-wallets', (int, 5)), ('--skip-lp', 'flag')), argv)
+  hz, now = config.resolve_horizon_settings(args.horizon, args.timeframe, args.days), int(
+    datetime.now(timezone.utc).timestamp())
+  t0 = now - hz['days'] * 86400
+  pi, c = fetch_pool_info(args.pool), process_ohlcv(fetch_ohlcv(args.pool, hz['timeframe'], t0, now))
+  v, tl_df, lpf, lpp = process_volume(fetch_volume_history(args.pool, hz['timeframe'], t0, now)), pd.DataFrame(), {}, {}
+  if not args.skip_lp and config.keys.available:
     try:
-        data = meteora_get(endpoint, params=params); return data.get('data', data) if isinstance(data, dict) else data
-    except requests.HTTPError as exc:
-        resp = exc.response; body = resp.text.lower() if resp is not None and resp.text else ''; step = TIMEFRAME_SECONDS.get(timeframe, 3600)
-        if resp is None or resp.status_code != 400 or 'time range too large' not in body or (start_time is None) or (end_time is None) or (end_time - start_time <= step):
-            raise
-        mid = min(end_time - step, max(start_time + step, (start_time + (end_time - start_time) // 2) // step * step))
-        return _merge_timeseries_rows([meteora_timeseries_get(endpoint, timeframe, start_time, mid), meteora_timeseries_get(endpoint, timeframe, mid, end_time)])
-def fetch_pool_info(pool_address: str) -> dict:
-    return meteora_get(f'/pools/{pool_address}')
-def fetch_ohlcv(pool_address: str, timeframe: str='1h', start_time: int | None=None, end_time: int | None=None) -> list:
-    return meteora_timeseries_get(f'/pools/{pool_address}/ohlcv', timeframe, start_time=start_time, end_time=end_time)
-def fetch_volume_history(pool_address: str, timeframe: str='1h', start_time: int | None=None, end_time: int | None=None) -> list:
-    return meteora_timeseries_get(f'/pools/{pool_address}/volume/history', timeframe, start_time=start_time, end_time=end_time)
-def lpagent_get(endpoint: str, params: dict | None=None) -> dict:
-    resp = requests.get(f'{config.LPAGENT_API}{endpoint}', headers={'x-api-key': config.keys.get_key()}, params=params, timeout=30)
-    resp.raise_for_status(); return resp.json()
-def fetch_top_lpers(pool_address: str, order_by: str='total_pnl', sort_order: str='desc', limit: int=50, pages: int=3) -> list:
-    out = []
-    for page in range(1, pages + 1):
-        data = lpagent_get(f'/pools/{pool_address}/top-lpers', params={'order_by': order_by, 'sort_order': sort_order, 'page': page, 'limit': limit})
-        out.extend(data.get('data', []))
-        if not (data.get('pagination') or {}).get('hasNextPage', False):
-            break
-    return out
-def fetch_lper_positions(wallet: str, position_type: str='historical') -> list:
-    return lpagent_get(f'/lp-positions/{position_type}', params={'owner': wallet}).get('data', [])
-def fetch_lper_overview(wallet: str) -> dict:
-    return lpagent_get('/lp-positions/overview', params={'owner': wallet}).get('data', {})
-def fetch_lper_revenue(wallet: str) -> list:
-    return lpagent_get('/lp-positions/revenue', params={'owner': wallet}).get('data', [])
-def fetch_pool_details(pool_address: str) -> dict:
-    return lpagent_get(f'/pools/{pool_address}').get('data', {})
-def fetch_pool_positions(pool_address: str) -> list:
-    return lpagent_get(f'/pools/{pool_address}/positions').get('data', [])
-def fetch_pool_onchain_stats(pool_address: str) -> dict:
-    return lpagent_get(f'/pools/{pool_address}/onchain-stats').get('data', {})
-def _parse_timestamp_column(series: pd.Series) -> pd.Series:
-    non_null = series.dropna()
-    if not non_null.empty and (isinstance(non_null.iloc[0], (int, float)) or str(non_null.iloc[0]).isdigit()):
-        return pd.to_datetime(pd.to_numeric(series, errors='coerce'), unit='s', utc=True, errors='coerce')
-    return pd.to_datetime(series, utc=True, errors='coerce')
-def _normalize_timestamp(df: pd.DataFrame) -> pd.DataFrame:
-    for cand in ('timestamp', 'time', 'date', 'datetime', 'timestamp_str', 'date_str'):
-        if cand in df.columns:
-            df['timestamp'] = _parse_timestamp_column(df[cand]); break
-    return df
-def get_pool_runtime_config(pool_info: dict) -> dict:
-    pc = pool_info.get('pool_config') or {}
-    return {'name': pool_info.get('name', 'Unknown'), 'bin_step': int(pc.get('bin_step', pool_info.get('bin_step', 25))), 'base_fee_pct': float(pc.get('base_fee_pct', pool_info.get('base_fee_pct', 0.25))), 'protocol_fee_pct': float(pc.get('protocol_fee_pct', pool_info.get('protocol_fee_pct', 5.0)))}
-def filter_lpers_for_horizon(lpers_df: pd.DataFrame, horizon_mode: str) -> pd.DataFrame:
-    if lpers_df.empty or 'avg_age_hour' not in lpers_df.columns:
-        return lpers_df
-    lo, hi = config.benchmark_filter_range(horizon_mode); sub = lpers_df[lpers_df['avg_age_hour'].between(lo, hi, inclusive='both')].copy()
-    return sub if not sub.empty else lpers_df
-def process_ohlcv(raw_candles: list) -> pd.DataFrame:
-    if not raw_candles:
-        raise ValueError('No candle data returned from API')
-    alias = {'o': 'open', 'open': 'open', 'h': 'high', 'high': 'high', 'l': 'low', 'low': 'low', 'c': 'close', 'close': 'close', 'v': 'volume', 'volume': 'volume'}
-    df = _normalize_timestamp(pd.DataFrame(raw_candles).rename(columns=lambda c: alias.get(c.lower(), c)))
-    for col in ('open', 'high', 'low', 'close', 'volume'):
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors='coerce')
-    return df.sort_values('timestamp').reset_index(drop=True).dropna(subset=['open', 'high', 'low', 'close'])
-def process_volume(raw_volume: list) -> pd.DataFrame:
-    if not raw_volume:
-        return pd.DataFrame(columns=['timestamp', 'volume'])
-    df = _normalize_timestamp(pd.DataFrame(raw_volume).rename(columns=lambda c: 'volume' if 'vol' in c.lower() else c))
-    if 'volume' in df.columns:
-        df['volume'] = pd.to_numeric(df['volume'], errors='coerce')
-    return df.sort_values('timestamp').reset_index(drop=True)
-def process_top_lpers(raw_lpers: list) -> pd.DataFrame:
-    if not raw_lpers:
-        return pd.DataFrame()
-    df = pd.DataFrame(raw_lpers)
-    for col in ('total_inflow', 'avg_inflow', 'total_outflow', 'total_fee', 'total_pnl', 'total_lp', 'avg_age_hour', 'win_lp', 'win_rate', 'fee_percent', 'apr', 'roi', 'total_fee_native', 'total_pnl_native', 'win_rate_native', 'fee_percent_native'):
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors='coerce')
-    for col in ('first_activity', 'last_activity'):
-        if col in df.columns:
-            df[col] = pd.to_datetime(df[col], errors='coerce', utc=True)
-    return df
-def extract_lper_features(lpers_df: pd.DataFrame, horizon_mode: str | None=None) -> dict:
-    if lpers_df.empty:
-        return {}
-    hm = config.normalize_horizon_mode(horizon_mode); filt = filter_lpers_for_horizon(lpers_df, hm)
-    prof = filt[filt['total_pnl'] > 0] if 'total_pnl' in filt.columns else filt
-    feat: dict = {}
-    if not prof.empty:
-        for col in ('avg_age_hour', 'win_rate', 'fee_percent', 'apr', 'roi', 'total_lp', 'avg_inflow'):
-            if col in prof.columns:
-                feat[f'top_lp_median_{col}'] = float(prof[col].median()); feat[f'top_lp_p25_{col}'] = float(prof[col].quantile(0.25))
-                feat[f'top_lp_p75_{col}'] = float(prof[col].quantile(0.75))
-        if 'total_pnl' in prof.columns:
-            best = prof.loc[prof['total_pnl'].idxmax()]
-            feat.update({'best_lp_pnl': float(best.get('total_pnl', 0)), 'best_lp_win_rate': float(best.get('win_rate', 0)), 'best_lp_avg_age_hours': float(best.get('avg_age_hour', 0)), 'best_lp_fee_pct': float(best.get('fee_percent', 0)), 'best_lp_apr': float(best.get('apr', 0)), 'best_lp_positions': int(best.get('total_lp', 0))})
-    lo, hi = config.benchmark_filter_range(hm)
-    feat.update({'total_lpers_analyzed': len(filt), 'total_lpers_raw': len(lpers_df), 'profitable_lpers': len(prof) if not prof.empty else 0, 'benchmark_horizon_mode': hm, 'benchmark_hold_min_hours': lo, 'benchmark_hold_max_hours': hi})
-    return feat
-def split_data(candles: pd.DataFrame, val_ratio: float=0.2) -> tuple[pd.DataFrame, pd.DataFrame]:
-    idx = int(len(candles) * (1.0 - val_ratio))
-    return (candles.iloc[:idx].copy().reset_index(drop=True), candles.iloc[idx:].copy().reset_index(drop=True))
-def timeframe_to_hours(timeframe: str) -> float:
-    tf = str(timeframe).strip().lower()
-    if tf.endswith('m'):
-        return float(tf[:-1]) / 60.0
-    if tf.endswith('h'):
-        return float(tf[:-1])
-    if tf.endswith('d'):
-        return float(tf[:-1]) * 24.0
-    raise ValueError(f'Unsupported timeframe: {timeframe}')
-def generate_rolling_windows(candles: pd.DataFrame, timeframe: str, window_hours: float, step_hours: float) -> list[tuple[int, int]]:
-    if candles.empty:
-        return []
-    ch = timeframe_to_hours(timeframe); wc, sc = (max(int(round(window_hours / ch)), 1), max(int(round(step_hours / ch)), 1))
-    if len(candles) < wc:
-        return []
-    windows = [(s, s + wc) for s in range(0, len(candles) - wc + 1, sc)]
-    if windows and windows[-1][0] != len(candles) - wc:
-        windows.append((len(candles) - wc, len(candles)))
-    return windows
-def compute_metrics(results: dict) -> dict:
-    fees, il = (results.get('total_fees_usd', 0.0), abs(results.get('total_il_usd', 0.0)))
-    cap, reb, tir = (results.get('initial_capital_usd', 1000.0), results.get('num_rebalances', 0), results.get('time_in_range_pct', 0.0))
-    hours = max(results.get('hours_elapsed', 1), 1); net_pnl = fees - il; ann = 365.0 * 24.0 / hours * 100.0
-    return {'net_pnl_usd': round(net_pnl, 4), 'net_pnl_pct': round(net_pnl / cap * 100.0, 4), 'total_fees_usd': round(fees, 4), 'total_il_usd': round(il, 4), 'gross_apr': round(fees / cap * ann, 2), 'net_apr': round(net_pnl / cap * ann, 2), 'num_rebalances': reb, 'time_in_range_pct': round(tir, 2), 'fee_per_rebalance': round(fees / max(reb, 1), 4), 'final_portfolio_value_usd': round(results.get('final_portfolio_value_usd', cap), 4)}
-def aggregate_window_metrics(window_metrics: list[dict], objective: str='balanced', window_hours: float | None=None, step_hours: float | None=None) -> dict:
-    if not window_metrics:
-        raise ValueError('No window metrics to aggregate.')
-    obj = (objective or config.DEFAULT_EVAL_OBJECTIVE).strip().lower(); scores = np.array([m['net_pnl_pct'] for m in window_metrics], dtype=np.float64)
-    med, mean, p25, worst, best, latest = (float(np.median(scores)), float(np.mean(scores)), float(np.quantile(scores, 0.25)), float(np.min(scores)), float(np.max(scores)), float(scores[-1]))
-    if obj not in ('median', 'mean', 'worst'):
-        obj = 'balanced'
-    prim = {'median': med, 'mean': mean, 'worst': worst, 'balanced': (med + p25) / 2.0}[obj]
-    _avg = lambda k: float(np.mean([m[k] for m in window_metrics]))
-    return {'primary_metric_name': f'rolling_{obj}_net_pnl_pct', 'primary_metric_value': round(prim, 4), 'net_pnl_pct': round(prim, 4), 'net_pnl_usd': round(_avg('net_pnl_usd'), 4), 'total_fees_usd': round(_avg('total_fees_usd'), 4), 'total_il_usd': round(_avg('total_il_usd'), 4), 'gross_apr': round(_avg('gross_apr'), 2), 'net_apr': round(_avg('net_apr'), 2), 'num_rebalances': round(_avg('num_rebalances'), 2), 'time_in_range_pct': round(_avg('time_in_range_pct'), 2), 'fee_per_rebalance': round(_avg('fee_per_rebalance'), 4), 'final_portfolio_value_usd': round(_avg('final_portfolio_value_usd'), 4), 'eval_mode': 'rolling', 'rolling_objective': obj, 'window_count': len(window_metrics), 'window_hours': float(window_hours) if window_hours is not None else None, 'step_hours': float(step_hours) if step_hours is not None else None, 'avg_net_pnl_pct': round(mean, 4), 'median_net_pnl_pct': round(med, 4), 'p25_net_pnl_pct': round(p25, 4), 'worst_net_pnl_pct': round(worst, 4), 'best_net_pnl_pct': round(best, 4), 'latest_window_net_pnl_pct': round(latest, 4), 'win_rate_pct': round(float(np.mean(scores >= 0.0) * 100.0), 2), 'std_net_pnl_pct': round(float(np.std(scores, ddof=0)) if len(scores) > 1 else 0.0, 4), 'avg_time_in_range_pct': round(_avg('time_in_range_pct'), 2), 'avg_num_rebalances': round(_avg('num_rebalances'), 2)}
-def save_data(pool_address: str, pool_info: dict, candles: pd.DataFrame, volume: pd.DataFrame, top_lpers: pd.DataFrame | None=None, lper_features: dict | None=None, lper_positions: dict | None=None, run_config: dict | None=None) -> None:
-    pool_dir = config.DATA_DIR / pool_address[:12]; pool_dir.mkdir(parents=True, exist_ok=True)
-    (pool_dir / 'pool_info.json').write_text(json.dumps(pool_info, indent=2, default=str), encoding='utf-8')
-    candles.to_parquet(pool_dir / 'candles.parquet', index=False); volume.to_parquet(pool_dir / 'volume.parquet', index=False)
-    if top_lpers is not None and (not top_lpers.empty):
-        top_lpers.to_parquet(pool_dir / 'top_lpers.parquet', index=False)
-    for fname, obj in (('lper_features.json', lper_features), ('lper_positions.json', lper_positions), ('run_config.json', run_config)):
-        if obj:
-            (pool_dir / fname).write_text(json.dumps(obj, indent=2, default=str), encoding='utf-8')
-def load_data(pool_address: str):
-    pool_dir = config.DATA_DIR / pool_address[:12]
-    if not pool_dir.exists():
-        raise FileNotFoundError(f'No cached data for {pool_address}. Run: uv run prepare.py')
-    _rj = lambda name: json.loads((pool_dir / name).read_text(encoding='utf-8')) if (pool_dir / name).exists() else {}
-    return (_rj('pool_info.json'), pd.read_parquet(pool_dir / 'candles.parquet'), pd.read_parquet(pool_dir / 'volume.parquet'), _rj('lper_features.json'), pd.read_parquet(pool_dir / 'top_lpers.parquet') if (pool_dir / 'top_lpers.parquet').exists() else None, _rj('lper_positions.json'), _rj('run_config.json'))
-def main(argv: list[str] | None=None) -> None:
-    ap = argparse.ArgumentParser(description='Prepare Meteora OHLCV and LP Agent benchmarks.'); ap.add_argument('--pool', default=config.DEFAULT_POOL)
-    ap.add_argument('--horizon', default=config.HORIZON_MODE); ap.add_argument('--days', type=int, default=None)
-    ap.add_argument('--timeframe', default=None); ap.add_argument('--top-wallets', type=int, default=5); ap.add_argument('--skip-lp', action='store_true')
-    args = ap.parse_args(argv); hz = config.resolve_horizon_settings(args.horizon, timeframe=args.timeframe, days=args.days)
-    pool_info = fetch_pool_info(args.pool); now = int(datetime.now(timezone.utc).timestamp()); start = now - hz['days'] * 86400
-    candles = process_ohlcv(fetch_ohlcv(args.pool, timeframe=hz['timeframe'], start_time=start, end_time=now))
-    volume = process_volume(fetch_volume_history(args.pool, timeframe=hz['timeframe'], start_time=start, end_time=now))
-    top_lpers_df, lper_features, lper_positions = (pd.DataFrame(), {}, {})
-    if not args.skip_lp and config.keys.available:
-        try:
-            top_lpers_df = process_top_lpers(fetch_top_lpers(args.pool, order_by='total_pnl', sort_order='desc', limit=50, pages=2))
-            lper_features = extract_lper_features(top_lpers_df, horizon_mode=hz['mode'])
-            for w in filter_lpers_for_horizon(top_lpers_df, hz['mode']).head(args.top_wallets).get('owner', pd.Series(dtype=str)).tolist():
-                for ptype, skey in (('historical', w), ('opening', f'{w}_open')):
-                    try:
-                        if (pos := fetch_lper_positions(w, ptype)):
-                            lper_positions[skey] = pos
-                    except Exception:
-                        pass
-        except Exception as exc:
-            print(f'  LP Agent error: {exc}', file=sys.stderr)
-    save_data(args.pool, pool_info, candles, volume, top_lpers_df, lper_features, lper_positions, run_config={'pool_address': args.pool, 'horizon_mode': hz['mode'], 'days': hz['days'], 'timeframe': hz['timeframe'], 'top_wallets': args.top_wallets, 'skip_lp': args.skip_lp})
-if __name__ == '__main__':
-    main()
+      tl_df = process_top_lpers(fetch_top_lpers(args.pool, pages=2))
+      lpf = extract_lper_features(tl_df, hz['mode'])
+      for w in filter_lpers_for_horizon(tl_df, hz['mode']).head(args.top_wallets).get(
+          'owner', pd.Series(dtype=str)).tolist():
+        for pt, sk in (('historical', w), ('opening', f'{w}_open')):
+          try:
+            if (pos := fetch_lper_positions(w, pt)): lpp[sk] = pos
+          except Exception: pass
+    except Exception as exc: print(f'  LP Agent error: {exc}', file=sys.stderr)
+  save_data(args.pool, pi, c, v, tl_df, lpf, lpp, {'pool_address': args.pool, 'horizon_mode': hz['mode'],
+    'days': hz['days'], 'timeframe': hz['timeframe'], 'top_wallets': args.top_wallets, 'skip_lp': args.skip_lp})
+if __name__ == '__main__': main()

@@ -1,108 +1,74 @@
 from __future__ import annotations
-import os
+import argparse, json, os, subprocess, threading, time, urllib.parse, urllib.request
 from pathlib import Path
-import threading
-import time
-
-def _load_env() -> None:
-    root_env = Path(__file__).resolve().parents[1] / '.env'
-    env_path = root_env if root_env.exists() else Path(__file__).parent / '.env'
-    if not env_path.exists():
-        return
-    for raw in env_path.read_text(encoding='utf-8').splitlines():
-        line = raw.strip()
-        if line and (not line.startswith('#')) and ('=' in line):
-            k, _, v = line.partition('=')
-            k, v = (k.strip(), v.strip().strip('"').strip("'"))
-            if k and v:
-                os.environ.setdefault(k, v)
-_load_env()
-DATA_DIR = Path('data')
-EXPERIMENTS_DIR = Path('experiments')
-METEORA_API = 'https://dlmm.datapi.meteora.ag'
-METEORA_RATE_DELAY = 0.04
-LPAGENT_API = 'https://api.lpagent.io/open-api/v1'
-LPAGENT_RPM_PER_KEY = 5
-DEFAULT_POOL = os.environ.get('DEFAULT_POOL', 'BVRbyLjjfSBcoyiYFuxbgKYnWuiFaF9CSXEa5vdSZ9Hh')
-BACKTEST_DAYS = int(os.environ.get('BACKTEST_DAYS', '30'))
-BACKTEST_TIMEFRAME = os.environ.get('BACKTEST_TIMEFRAME', '1h')
-INITIAL_CAPITAL = float(os.environ.get('INITIAL_CAPITAL', '1000'))
-HORIZON_MODE = os.environ.get('HORIZON_MODE', 'swing')
-DEFAULT_EVAL_MODE = os.environ.get('EVAL_MODE', 'rolling')
-DEFAULT_EVAL_OBJECTIVE = os.environ.get('EVAL_OBJECTIVE', 'balanced')
-HORIZON_PRESETS: dict[str, dict] = {'scalp': {'timeframe': '5m', 'days': 7, 'hold_min_hours': 0.0, 'hold_max_hours': 6.0, 'eval_window_hours': 3.0, 'eval_step_hours': 0.5, 'strategy': {'NUM_BINS': 45, 'SHAPE': 'curve', 'REBALANCE_THRESHOLD': 0.5, 'MIN_CANDLES_BETWEEN_REBALANCE': 6, 'MA_WINDOW': 12, 'VOLATILITY_WINDOW': 12}}, 'intraday': {'timeframe': '30m', 'days': 14, 'hold_min_hours': 6.0, 'hold_max_hours': 36.0, 'eval_window_hours': 18.0, 'eval_step_hours': 2.0, 'strategy': {'NUM_BINS': 57, 'SHAPE': 'spot', 'REBALANCE_THRESHOLD': 0.6, 'MIN_CANDLES_BETWEEN_REBALANCE': 4, 'MA_WINDOW': 16, 'VOLATILITY_WINDOW': 16}}, 'swing': {'timeframe': '1h', 'days': 30, 'hold_min_hours': 36.0, 'hold_max_hours': 168.0, 'eval_window_hours': 72.0, 'eval_step_hours': 6.0, 'strategy': {'NUM_BINS': 81, 'SHAPE': 'spot', 'REBALANCE_THRESHOLD': 0.75, 'MIN_CANDLES_BETWEEN_REBALANCE': 12, 'MA_WINDOW': 24, 'VOLATILITY_WINDOW': 24}}, '7d_profile': {'timeframe': '1h', 'days': 45, 'hold_min_hours': 72.0, 'hold_max_hours': 240.0, 'eval_window_hours': 168.0, 'eval_step_hours': 12.0, 'strategy': {'NUM_BINS': 101, 'SHAPE': 'spot', 'REBALANCE_THRESHOLD': 0.82, 'MIN_CANDLES_BETWEEN_REBALANCE': 24, 'MA_WINDOW': 48, 'VOLATILITY_WINDOW': 36}}}
+for q in (Path(__file__).resolve().parents[1] / '.env', Path(__file__).parent / '.env'):
+  if q.exists():
+    [os.environ.setdefault(k.strip(), w) for k, s, v in (ln.strip().partition('=') for ln in q.read_text('utf-8')
+      .splitlines()) if s and not k.startswith('#') and k.strip() and (w := v.strip().strip('"\''))]
+    break
+DATA_DIR, EXPERIMENTS_DIR, EG = Path('data'), Path('experiments'), os.environ.get
+METEORA_API, METEORA_RATE_DELAY, LPAGENT_API, LPAGENT_RPM_PER_KEY = (
+  'https://dlmm.datapi.meteora.ag', 0.04, 'https://api.lpagent.io/open-api/v1', 5)
+DEFAULT_POOL = EG('DEFAULT_POOL', 'BVRbyLjjfSBcoyiYFuxbgKYnWuiFaF9CSXEa5vdSZ9Hh')
+BACKTEST_DAYS, BACKTEST_TIMEFRAME = int(EG('BACKTEST_DAYS', '30')), EG('BACKTEST_TIMEFRAME', '1h')
+INITIAL_CAPITAL, HORIZON_MODE = float(EG('INITIAL_CAPITAL', '1000')), EG('HORIZON_MODE', 'swing')
+DEFAULT_EVAL_MODE, DEFAULT_EVAL_OBJECTIVE = EG('EVAL_MODE', 'rolling'), EG('EVAL_OBJECTIVE', 'balanced')
 HORIZON_ALIASES = {'7d_hold': '7d_profile'}
-
-def normalize_horizon_mode(mode: str | None) -> str:
-    m = HORIZON_ALIASES.get((mode or HORIZON_MODE or 'swing').strip().lower(), (mode or HORIZON_MODE or 'swing').strip().lower())
-    if m not in HORIZON_PRESETS:
-        raise ValueError(f"Unknown horizon mode: {m}. Supported modes: {', '.join(sorted(HORIZON_PRESETS))}")
-    return m
-
-def horizon_settings(mode: str | None=None) -> dict:
-    return HORIZON_PRESETS[normalize_horizon_mode(mode)].copy()
-
-def resolve_horizon_settings(mode: str | None=None, timeframe: str | None=None, days: int | None=None) -> dict:
-    rm = normalize_horizon_mode(mode)
-    p = HORIZON_PRESETS[rm]
-    return {'mode': rm, 'timeframe': timeframe or p['timeframe'], 'days': int(days if days is not None else p['days']), 'hold_min_hours': p['hold_min_hours'], 'hold_max_hours': p['hold_max_hours'], 'eval_window_hours': float(p['eval_window_hours']), 'eval_step_hours': float(p['eval_step_hours']), 'strategy': dict(p['strategy'])}
-
-def benchmark_filter_range(mode: str | None=None) -> tuple[float, float]:
-    s = resolve_horizon_settings(mode)
-    return (s['hold_min_hours'], s['hold_max_hours'])
-
+_SK = ('NUM_BINS', 'SHAPE', 'REBALANCE_THRESHOLD', 'MIN_CANDLES_BETWEEN_REBALANCE', 'MA_WINDOW', 'VOLATILITY_WINDOW')
+_HS = ('timeframe', 'days', 'hold_min_hours', 'hold_max_hours', 'eval_window_hours', 'eval_step_hours')
+HORIZON_PRESETS = {k: {**dict(zip(_HS, a[:6])), 'strategy': dict(zip(_SK, a[6:]))} for k, a in {
+  'scalp': ('5m', 7, 0.0, 6.0, 3.0, 0.5, 45, 'curve', 0.5, 6, 12, 12),
+  'intraday': ('30m', 14, 6.0, 36.0, 18.0, 2.0, 57, 'spot', 0.6, 4, 16, 16),
+  'swing': ('1h', 30, 36.0, 168.0, 72.0, 6.0, 81, 'spot', 0.75, 12, 24, 24),
+  '7d_profile': ('1h', 45, 72.0, 240.0, 168.0, 12.0, 101, 'spot', 0.82, 24, 48, 36)}.items()}
+normalize_horizon_mode = lambda mode=None: (lambda m: m if m in HORIZON_PRESETS else (_ for _ in ()).throw(
+  ValueError(f'Unknown horizon mode: {m}')))(
+  HORIZON_ALIASES.get(r := (mode or HORIZON_MODE or 'swing').strip().lower(), r))
+horizon_settings = lambda mode=None: HORIZON_PRESETS[normalize_horizon_mode(mode)].copy()
+resolve_horizon_settings = lambda mode=None, tf=None, days=None: (lambda rm, p: {**p, 'mode': rm,
+  'timeframe': tf or p['timeframe'], 'days': int(days if days is not None else p['days']),
+  'eval_window_hours': float(p['eval_window_hours']), 'eval_step_hours': float(p['eval_step_hours']),
+  'strategy': dict(p['strategy'])})(normalize_horizon_mode(mode), HORIZON_PRESETS[normalize_horizon_mode(mode)])
+benchmark_filter_range = lambda m=None: (lambda s: (s['hold_min_hours'], s['hold_max_hours']))(
+  resolve_horizon_settings(m))
 class KeyManager:
-
-    def __init__(self, raw_keys: str | None=None) -> None:
-        raw = os.environ.get('LPAGENT_API_KEYS', '') if raw_keys is None else raw_keys
-        self.keys = [k.strip() for k in raw.split(',') if k.strip()]
-        self._call_log: dict[str, list[float]] = {k: [] for k in self.keys}
-        self._lock = threading.Lock()
-
-    @property
-    def available(self) -> bool:
-        return len(self.keys) > 0
-
-    @property
-    def total_rpm(self) -> int:
-        return len(self.keys) * LPAGENT_RPM_PER_KEY
-
-    def get_key(self) -> str:
-        if not self.keys:
-            raise RuntimeError('No LP Agent API keys configured. Add LPAGENT_API_KEYS=key1,key2 to .env')
-        while True:
-            with self._lock:
-                now = time.time()
-                best_key, best_last, min_wait = (None, float('inf'), float('inf'))
-                for key in self.keys:
-                    log = self._call_log[key]
-                    log[:] = [t for t in log if now - t < 60.0]
-                    if len(log) < LPAGENT_RPM_PER_KEY:
-                        last_t = log[-1] if log else 0.0
-                        if last_t < best_last:
-                            best_key, best_last = (key, last_t)
-                    elif log:
-                        min_wait = min(min_wait, 60.0 - (now - log[0]))
-                if best_key is not None:
-                    self._call_log[best_key].append(now)
-                    return best_key
-                wait_time = max(0.1, min_wait if min_wait < float('inf') else 0.1)
-            time.sleep(wait_time + 0.05)
-
-    def status(self) -> str:
-        if not self.keys:
-            return 'No API keys configured'
-        with self._lock:
-            now = time.time()
-            lines = [f'Keys: {len(self.keys)} | Max throughput: {self.total_rpm} RPM']
-            for i, key in enumerate(self.keys, 1):
-                cnt = sum((1 for t in self._call_log[key] if now - t < 60.0))
-                lines.append(f'  [{i}] {key[:12]}...{key[-4:]} — {cnt}/{LPAGENT_RPM_PER_KEY} calls in last 60s')
-            return '\n'.join(lines)
+  def __init__(self, raw_keys: str | None = None) -> None:
+    self.keys = [k.strip() for k in (EG('LPAGENT_API_KEYS', '') if raw_keys is None else raw_keys).split(',')
+                 if k.strip()]
+    self._call_log, self._lock = {k: [] for k in self.keys}, threading.Lock()
+  available, total_rpm = property(lambda s: bool(s.keys)), property(lambda s: len(s.keys) * LPAGENT_RPM_PER_KEY)
+  def get_key(self) -> str:
+    if not self.keys: raise RuntimeError('No LP Agent API keys configured.')
+    while True:
+      with self._lock:
+        now, best, blast, mwait = time.time(), None, float('inf'), float('inf')
+        for k in self.keys:
+          log = self._call_log[k] = [t for t in self._call_log[k] if now - t < 60.0]
+          if len(log) < LPAGENT_RPM_PER_KEY and (lt := log[-1] if log else 0.0) < blast: best, blast = k, lt
+          elif len(log) >= LPAGENT_RPM_PER_KEY and log: mwait = min(mwait, 60.0 - (now - log[0]))
+        if best is not None: return self._call_log[best].append(now) or best
+      time.sleep(max(0.1, mwait if mwait < float('inf') else 0.1) + 0.05)
 keys = KeyManager()
-
-def primary_metric_name(metrics: dict=None) -> str:
-    return (metrics or {}).get('primary_metric_name', 'net_pnl_pct')
-
-def primary_metric_value(metrics: dict) -> float:
-    return float(metrics.get('primary_metric_value', metrics.get('net_pnl_pct', float('-inf'))))
+primary_metric_name = lambda metrics=None: (metrics or {}).get('primary_metric_name', 'net_pnl_pct')
+primary_metric_value = lambda m: float(m.get('primary_metric_value', m.get('net_pnl_pct', float('-inf'))))
+write_json = lambda p, o: p.write_text(json.dumps(o, indent=2, default=str), encoding='utf-8')
+read_json = lambda p, d=None: json.loads(p.read_text('utf-8')) if p.exists() else ({} if d is None else d)
+def append_jsonl(p: Path, o: dict) -> Path:
+  EXPERIMENTS_DIR.mkdir(exist_ok=True)
+  with p.open('a', encoding='utf-8') as f: f.write(json.dumps(o, default=str) + '\n')
+  return p
+http_json = lambda u, p=None, h=None, d=0.0: (time.sleep(d) if d else None, json.loads(urllib.request.urlopen(
+  urllib.request.Request(u + (('?' + urllib.parse.urlencode(p)) if p else ''), headers=h or {}), timeout=30).read()))[1]
+run_cmd = lambda cmd, cwd, label: (lambda c: (print(c.stdout.rstrip()) if c.stdout else None, c if c.returncode == 0
+  else (_ for _ in ()).throw(RuntimeError(f'{label} failed ({c.returncode}): {c.stderr.strip()}')))[1])(
+  subprocess.run(cmd, cwd=cwd, text=True, capture_output=True))
+def cli_parse(desc: str, extra: tuple = (), argv=None) -> argparse.Namespace:
+  ap = argparse.ArgumentParser(description=desc)
+  for f, kw in (('--pool', {'default': DEFAULT_POOL}), ('--horizon', {'default': HORIZON_MODE}),
+                ('--eval-mode', {'default': DEFAULT_EVAL_MODE, 'choices': ['split', 'rolling']}),
+                ('--window-hours', {'type': float}), ('--start-every-hours', {'type': float}),
+                ('--objective', {'default': DEFAULT_EVAL_OBJECTIVE,
+                                'choices': ['balanced', 'median', 'mean', 'worst']})) + extra:
+    ap.add_argument(f, **(kw if isinstance(kw, dict) else (
+      {'action': 'store_true'} if kw == 'flag' else {'type': kw[0], 'default': kw[1]})))
+  return ap.parse_args(argv)

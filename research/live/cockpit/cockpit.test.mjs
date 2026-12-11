@@ -14,9 +14,10 @@ import {
   quoteLpDeposit,
   createCockpitSession,
   rawToHuman,
-  resolveQuoteSymbol
+  resolveQuoteSymbol,
+  stepStreamingEngine
 } from './simulator-core.mjs';
-import {buildLpOpenXray, buildLpCloseXray} from './tx-xray.mjs';
+import {buildLpOpenXray, buildLpCloseXray, SIM_WALLET_PUBKEY} from './tx-xray.mjs';
 import {createCockpitApp} from './cockpit-server.mjs';
 import {scorePoolCandidate, computeTieredSlotBudget, STRATEGY_SPECS, createAutoHunterEngine} from './auto-hunter.mjs';
 import {sourceInventory, auditRelativeImports} from '../source-inventory.mjs';
@@ -2995,3 +2996,106 @@ test('Audit Fix 4: checkCap fail-closed on zero/missing holders & MC, cockpit.js
     assert.ok(bTick2.estExitCostSol > exitCost1, `tick 2 progressive haircut (${bTick2.estExitCostSol}) must exceed tick 1 (${exitCost1})`);
   }
 });
+
+test('Audit Fix 5 (CK-1..CK-8): logger tail, tx-xray claim_fee2/width, server 413, stepStreamingEngine & Token-2022 mintY guard', async () => {
+  // CK-1: autopilot-logger buildDiagnosticDump preserves fee fields & handles >512KB tailJsonl
+  const tmpLog = await mkdtemp(join(tmpdir(), 'ck-log-'));
+  try {
+    const {createAutopilotLogger} = await import('./autopilot-logger.mjs');
+    const logger = createAutopilotLogger({dataDir: tmpLog});
+    const pad = 'x'.repeat(2048);
+    for (let i = 0; i < 290; i++) logger.logEvent('PAD_EV', {i, pad});
+    await logger.flush();
+    const dump = await logger.buildDiagnosticDump({
+      strategyVersion: 'v3.0-meme',
+      summary: {totalNavSol: 100},
+      strategies: [{
+        id: 'balanced', name: 'b', initialVaultSol: 20, totalNavSol: 20.5, netPnlSol: 0.5,
+        netPnlPct: 2.5, totalFeesEarnedSol: 0.8, archivedClosedFeesSol: 0.3,
+        totalSwapSlippageSol: 0.1, totalGasSimulatedSol: 0.05, maxDrawdownPct: -1,
+        activeBotCount: 1, totalRebalances: 1, closedCount: 1, winRatePct: 100,
+      }],
+      activeBots: [], closedBotHistory: [{realizedSol: 0.2}], radarPools: [], portfolioCurve: [],
+    });
+    assert.equal(dump.eventJournal.truncatedWindow, true);
+    assert.ok(dump.eventJournal.records.length > 0 && dump.eventJournal.records[0].type === 'PAD_EV');
+    assert.equal(dump.threeStrategyComparison[0].totalFeesEarnedSol, 0.8);
+  } finally {
+    await rm(tmpLog, {recursive: true, force: true});
+  }
+
+  // CK-2: tx-xray claim_fee2 includes bin_array accounts & empty binRows clamps width <= 70
+  const rawState = await loadExwuuRawState();
+  const baseMkt = await decodeLiveMarketState(rawState, {rootDir: ROOT, idlPath: IDL_PATH});
+  const t22Mkt = {...baseMkt, tokenProgramX: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'};
+  const closeXr = buildLpCloseXray({
+    market: t22Mkt, walletAddress: SIM_WALLET_PUBKEY, positionId: 'ck-pos-1',
+    lowerBinId: t22Mkt.activeId - 3, upperBinId: t22Mkt.activeId + 3, bpsToRemove: 10000,
+  });
+  const claim2 = closeXr.instructions.find(ix => ix.name === 'claim_fee2');
+  assert.ok(claim2, 'Token-2022 LP close must use claim_fee2');
+  assert.ok(claim2.accounts.some(a => a.role.startsWith('bin_array[')), 'claim_fee2 must include bin_array accounts');
+  const openXr = buildLpOpenXray({
+    market: baseMkt, walletAddress: SIM_WALLET_PUBKEY, positionId: 'ck-open-clamp',
+    shape: 'spot', lowerBinId: baseMkt.activeId - 50, upperBinId: baseMkt.activeId + 50,
+    amountXRaw: '0', amountYRaw: '100000000', binRows: [],
+  });
+  const initIx = openXr.instructions.find(ix => ix.name === 'initialize_position');
+  assert.ok(initIx && initIx.decodedArgs.width <= 70, 'empty binRows must clamp initialize_position width <= 70');
+
+  // CK-3: server enforces 413 PAYLOAD_TOO_LARGE on oversized POST bodies
+  const tmpSrv = await mkdtemp(join(tmpdir(), 'ck-srv-'));
+  try {
+    const app = createCockpitApp({
+      rootDir: ROOT, dataDir: tmpSrv, idlPath: IDL_PATH,
+      enableNetworkRpc: false, authToken: 'ck-secret',
+    });
+    const req = Object.assign(Readable.from([Buffer.alloc(260 * 1024, 97)]), {
+      method: 'POST', url: '/api/cockpit/autopilot-config',
+      headers: {host: '127.0.0.1:8791', 'x-cockpit-token': 'ck-secret'},
+      socket: {remoteAddress: '127.0.0.1'},
+    });
+    let status = 0;
+    let bodyStr = '';
+    const res = {
+      writeHead(s) { status = s; },
+      end(b) { bodyStr = String(b || ''); },
+      on() {},
+    };
+    await app.handler(req, res);
+    assert.equal(status, 413);
+    assert.ok(bodyStr.includes('PAYLOAD_TOO_LARGE'));
+    await app.shutdown();
+  } finally {
+    await rm(tmpSrv, {recursive: true, force: true});
+  }
+
+  // CK-4 & CK-5: stepStreamingEngine preserves Engine defaults & auto-hunter blocks Token-2022 risk on mintY
+  const st = {ai: null, seq: 0, lastSec: -1, obsCnt: 0, feeBps: 0};
+  const an = stepStreamingEngine(st, baseMkt, [], {sol: 5, nowMs: Date.now()});
+  assert.ok(an && Array.isArray(an.candidates) && an.candidates.length > 0, 'stepStreamingEngine must produce candidates');
+  const riskyMintY = new PublicKey(Buffer.alloc(32, 205)).toBase58();
+  const riskyMkt = {
+    ...baseMkt, pool: riskyMintY, mintY: WSOL_MINT,
+    hasPermanentDelegateY: true, transferFeeBpsY: 200, receivedAt: Date.now(),
+  };
+  const h2 = createAutoHunterEngine({
+    enableNetworkRpc: true,
+    fetcher: async () => new Response(JSON.stringify({
+      data: [{
+        address: riskyMintY,
+        token_x: {address: baseMkt.mintX, symbol: 'BONK', decimals: 6, holders: 20000, market_cap: 50000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 200000, volume: {'24h': 500000, '30m': 15000}, fees: {'24h': 2500, '30m': 75},
+        bin_step: 20, current_price: baseMkt.activePrice,
+      }],
+    }), {status: 200}),
+    fetchCandles: async () => ({candles: [1, 1.001, 0.999, 1.0005].map(k => ({close: baseMkt.activePrice * k}))}),
+    listLocalPools: async () => [],
+    loadPoolMarket: async () => riskyMkt,
+  });
+  await h2.autonomousTick();
+  const d2 = await h2.getDashboardPayload();
+  assert.equal(d2.activeBots.length, 0, 'auto-hunter must reject pool with Token-2022 permanent delegate/high fee on mintY');
+});
+

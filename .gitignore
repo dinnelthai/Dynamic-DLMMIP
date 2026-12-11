@@ -31,3 +31,7 @@ Thumbs.db
 
 # Jupyter
 .ipynb_checkpoints/
+
+# Rust build artifacts
+rust_core/target/
+

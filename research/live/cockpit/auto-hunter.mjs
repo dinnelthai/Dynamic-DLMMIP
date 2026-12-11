@@ -1,1652 +1,1391 @@
-import {randomUUID} from 'node:crypto';
-import {IntegerKernel as K} from '../../integer.mjs';
-import {Engine} from '../../engine.mjs';
-import {quoteSpotSwap,quoteLpDeposit,inferInterSlotActivity,rawToHuman} from './simulator-core.mjs';
-import {buildLpCloseXray} from './tx-xray.mjs';
+// Five-strategy autonomous DLMM hunter, admission gating, rebalance & checkpoint engine
+import { randomUUID } from 'node:crypto'
+import * as simCore from './simulator-core.mjs'
+import { buildLpCloseXray } from './tx-xray.mjs'
 
-const WSOL_MINT='So11111111111111111111111111111111111111112';
-const METEORA_SOL_REF_USDC='EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-export const NON_MEME_SYMBOLS=new Set(['CBBTC','WBTC','BTC','ZBTC','TBTC','ETH','WETH','WSTETH','SOL','WSOL','PSOL','JLP','USDC','USDT','USDS','PYUSD','FDUSD','EURC','USDG','USD1','USDE','SUSDE','DAI','RAY','JUP','ORCA','JITOSOL','MSOL','BSOL','INF','JUPSOL','DSOL','STSOL','HSOL','VSOL','BNSOL','BONKSOL']);
-export const NON_MEME_MINTS=new Set([
-  WSOL_MINT,METEORA_SOL_REF_USDC,'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
-  '27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4','J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn',
-  'mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So','JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
-  '4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R','orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE'
-]);
-const METEORA_API_BASE='https://dlmm.datapi.meteora.ag';
-const POSITION_RENT_SOL=0.05740608,EST_CLOSE_GAS_SOL=0.0000115,EST_SWAP_GAS_SOL=0.0000105;
+const { quoteSpotSwap, quoteLpDeposit, inferInterSlotActivity, settlePositionBins, stepStreamingEngine } = simCore
+const [WSOL, USDC, METEORA_API] = [
+  'So11111111111111111111111111111111111111112', 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  'https://dlmm.datapi.meteora.ag',
+]
+const [RENT, CLOSE_GAS, SWAP_GAS] = [0.05740608, 0.0000115, 0.0000105]
+export const STRATEGY_VERSION = 'v3.0-meme'
+export const ACCOUNTING_STANDARD = 'SOL'
+export const NON_MEME_SYMBOLS = new Set((
+  'CBBTC WBTC BTC ZBTC TBTC ETH WETH WSTETH SOL WSOL PSOL JLP USDC USDT USDS PYUSD FDUSD EURC ' +
+  'USDG USD1 USDE SUSDE DAI RAY JUP ORCA JITOSOL MSOL BSOL INF JUPSOL DSOL STSOL HSOL VSOL BNSOL BONKSOL'
+).split(' '))
+export const NON_MEME_MINTS = new Set([
+  WSOL, USDC, 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', '27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4',
+  'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn', 'mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So',
+  'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN', '4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R',
+  'orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE',
+])
+export const STRATEGY_SPECS = [
+  { id: 'alpha_portfolio', name: 'Meme 全天候组合', shortLabel: '★Meme组合', accent: 'emerald',
+    tagline: '老狗零滑点偏斜核 + 新狗波峰缩量翼 + 动态波动费翼 + 宽度SOL现金盾', isPortfolioCombo: true,
+    controlGroupFrozen: false, initialVaultSol: 20, maxConcurrentBots: 5, minTvlUsd: 20000, minExitSol: 1.5,
+    maxEntryImpactBps: 80, widthScale: 1.0, rebalanceOutMs: 120000, stopLossPct: -4.5, allowDowntrend: false },
+  { id: 'conservative', name: '老狗宽幅被动对照', shortLabel: '老狗对照', accent: 'cyan',
+    tagline: '冻结对照组 · 纯老狗宽幅被动双边LP基准线', controlGroupFrozen: true, initialVaultSol: 20,
+    maxConcurrentBots: 3, minTvlUsd: 75000, minExitSol: 2.0, maxEntryImpactBps: 95, widthScale: 1.25,
+    rebalanceOutMs: 480000, stopLossPct: -6.0, allowDowntrend: false },
+  { id: 'balanced', name: '老狗零滑点偏斜', shortLabel: '老狗偏斜', accent: 'violet',
+    tagline: '专打老狗 · 波动率目标定宽 + 零Swap换汇库存偏斜/Ask反抽', zeroSwapSkew: true,
+    controlGroupFrozen: false, initialVaultSol: 20, maxConcurrentBots: 3, minTvlUsd: 75000, minExitSol: 2.0,
+    maxEntryImpactBps: 95, widthScale: 1.0, rebalanceOutMs: 180000, stopLossPct: -6.5, allowDowntrend: false },
+  { id: 'aggressive', name: '新狗波峰缩量即撤', shortLabel: '新狗波峰', accent: 'gold',
+    tagline: '专打新狗 · 0开门税纯SOL入场 + 30m加速波峰 + 5m缩量即撤 + 60m硬TTL',
+    singleSidedSol: true, volumeDecayExit: true, maxTtlMs: 3600000, controlGroupFrozen: false, initialVaultSol: 20,
+    maxConcurrentBots: 3, minTvlUsd: 20000, minExitSol: 1.5, maxEntryImpactBps: 90, widthScale: 1.0,
+    rebalanceOutMs: 90000, stopLossPct: -4.5, allowDowntrend: false },
+  { id: 'sol_sniper', name: '动态波动费收割', shortLabel: '波动费收割', accent: 'rose',
+    tagline: '老狗/新狗通吃 · 严拒高静态税 · 0税纯SOL收割Meteora动态波动费窗口',
+    singleSidedSol: true, dynamicFeeHarvest: true, controlGroupFrozen: false, initialVaultSol: 20,
+    maxConcurrentBots: 3, minTvlUsd: 40000, minExitSol: 2.0, maxEntryImpactBps: 80, widthScale: 1.1,
+    rebalanceOutMs: 120000, stopLossPct: -4.5, allowDowntrend: false },
+]
+const SMAP = new Map(STRATEGY_SPECS.map(s => [s.id, s]))
+const PROF_GATES = {
+  conservative: { minS: 15, maxS: 80, minH: 5000, minMc: 5e6, msg: '老狗策略聚焦 15~80bps', vetOnly: true },
+  balanced: { minS: 15, maxS: 80, minH: 5000, minMc: 5e6, msg: '老狗策略聚焦 15~80bps', vetOnly: true },
+  aggressive: { minS: 20, maxS: 200, minH: 400, minMc: 100000, msg: '新狗聚焦 20~200bps', dynCap: 2.2 },
+  sol_sniper: { minS: 15, maxS: 150, minH: 600, minMc: 200000, msg: '聚焦 15~150bps', baseCap: 1.2, dynCap: 3.8 },
+}
+const CP_KEYS = [
+  'cashSol', 'realizedPnlSol', 'totalFeesEarnedSol', 'archivedClosedFeesSol', 'totalGasSimulatedSol',
+  'totalSwapSlippageSol', 'totalRebalances', 'interceptedTxCount', 'peakNavSol', 'maxDrawdownPct',
+]
+const exitDepthSol = m => (!m || m.mintY !== WSOL ? 0 : Number(m.exitDepthQuote) || 0)
+const setBounded = (m, k, v, lim) => {
+  if (m.has(k)) m.delete(k)
+  m.set(k, v)
+  while (m.size > lim) m.delete(m.keys().next().value)
+}
+const pushCap = (a, v, lim) => { a.push(v); if (a.length > lim) a.shift() }
+const unsafeT22 = m => Boolean(
+  m.hasTransferHookX || m.hasPermanentDelegateX || m.isNonTransferableX || (Number(m.transferFeeBpsX) || 0) > 100 ||
+  m.hasTransferHookY || m.hasPermanentDelegateY || m.isNonTransferableY || (Number(m.transferFeeBpsY) || 0) > 100,
+)
 
-export const STRATEGY_VERSION='v3.0-meme';
-export const ACCOUNTING_STANDARD='SOL';
-const ARENA_SCHEMA_VERSION=3;
-
-const MAX_SNAPSHOT_AGE_MS=15000,MAX_POOL_DEPTH_SHARE=0.05,MAX_BIN_SHARE_PCT=25,MAX_VAULTS_PER_ASSET=2;
-const MARKOUT_HORIZON_MS=30000,MARKOUT_RETENTION_MS=240000,TOXIC_MARKOUT_MIN_SAMPLES=3,TOXIC_MARKOUT_BPS=35;
-const snapshotIsFresh=m=>Number.isFinite(m?.receivedAt)&&Date.now()-m.receivedAt<=MAX_SNAPSHOT_AGE_MS;
-
-export function classifyAssetTier({symbolX,mintX='',tvl=0,binStep=100,holders=0,marketCap=0}){
-  const sym=String(symbolX||'').toUpperCase(),mint=String(mintX||'');
-  if(NON_MEME_SYMBOLS.has(sym)||(mint&&NON_MEME_MINTS.has(mint)))return 'NON_MEME';
-  const nTvl=Number(tvl)||0,nBs=Number(binStep??100)||0,nH=Number(holders)||0,nMc=Number(marketCap)||0;
-  const holderOk=nH>=5000||(nH===0&&nMc>=5000000);
-  if(nTvl>=75000&&(nMc>=5000000||nTvl>=300000)&&holderOk&&nBs>=15&&nBs<=80)return 'MEME_VETERAN';
-  return 'MEME_FRESH';
+export function classifyAssetTier({ symbolX, mintX = '', tvl = 0, binStep = 100, holders = 0, marketCap = 0 }) {
+  const sym = String(symbolX || '').toUpperCase()
+  if (NON_MEME_SYMBOLS.has(sym) || (mintX && NON_MEME_MINTS.has(mintX))) return 'NON_MEME'
+  const [t, bs, h, mc] = [Number(tvl) || 0, Number(binStep ?? 100) || 0, Number(holders) || 0, Number(marketCap) || 0]
+  return t >= 75000 && (mc >= 5e6 || t >= 300000) && (h >= 5000 || (h === 0 && mc >= 5e6)) &&
+    bs >= 15 && bs <= 80 ? 'MEME_VETERAN' : 'MEME_FRESH'
 }
 
-export function canonicalAssetKey(item){
-  if(!item)return '';
-  const sym=String(item.symbolX||'').toUpperCase();
-  if(sym==='CBBTC'||sym==='WBTC'||sym==='BTC'||sym==='ZBTC'||sym==='TBTC')return 'BTC_GROUP';
-  if(sym==='ETH'||sym==='WETH'||sym==='WSTETH')return 'ETH_GROUP';
-  return item.mintX?String(item.mintX):sym;
+export function canonicalAssetKey(item) {
+  if (!item) return ''
+  const s = String(item.symbolX || '').toUpperCase()
+  if (['CBBTC', 'WBTC', 'BTC', 'ZBTC', 'TBTC'].includes(s)) return 'BTC_GROUP'
+  if (['ETH', 'WETH', 'WSTETH'].includes(s)) return 'ETH_GROUP'
+  return item.mintX ? String(item.mintX) : s
 }
 
-function marketExitDepthSol(market){
-  if(!market||market.mintY!==WSOL_MINT)return 0;
-  return Number(market.exitDepthQuote)||0;
+export function computeTieredSlotBudget(spec, depSol, freeSlots, tier = 'MEME_FRESH') {
+  if (tier === 'NON_MEME') return 0
+  const eq = depSol / Math.max(1, freeSlots)
+  return tier === 'MEME_VETERAN'
+    ? Math.min(depSol, spec.initialVaultSol * 0.36, eq * 1.25)
+    : Math.min(depSol, spec.initialVaultSol * (spec.id === 'sol_sniper' ? 0.24 : 0.20), eq)
 }
 
-export function computeTieredSlotBudget(spec,deployableSol,freeSlots,assetTier='MEME_FRESH'){
-  if(assetTier==='NON_MEME')return 0;
-  const baseEqual=deployableSol/Math.max(1,freeSlots);
-  if(assetTier==='MEME_VETERAN')return Math.min(deployableSol,spec.initialVaultSol*0.36,baseEqual*1.25);
-  const freshRatio=spec.id==='sol_sniper'?0.24:0.20;
-  return Math.min(deployableSol,spec.initialVaultSol*freshRatio,baseEqual);
-}
-
-export const STRATEGY_SPECS=[
-  {id:'alpha_portfolio',name:'Meme 全天候组合',shortLabel:'★Meme组合',tagline:'老狗零滑点偏斜核 + 新狗波峰缩量翼 + 动态波动费翼 + 宽度SOL现金盾',accent:'emerald',isPortfolioCombo:true,controlGroupFrozen:false,initialVaultSol:20,maxConcurrentBots:5,minTvlUsd:20000,minExitSol:1.5,maxEntryImpactBps:80,widthScale:1.0,rebalanceOutMs:120000,stopLossPct:-4.5,allowDowntrend:false},
-  {id:'conservative',name:'老狗宽幅被动对照',shortLabel:'老狗对照',tagline:'冻结对照组 · 纯老狗(TVL≥$75K/MC≥$5M)宽幅被动双边LP基准线',accent:'cyan',controlGroupFrozen:true,initialVaultSol:20,maxConcurrentBots:3,minTvlUsd:75000,minExitSol:2.0,maxEntryImpactBps:95,widthScale:1.25,rebalanceOutMs:480000,stopLossPct:-6.0,allowDowntrend:false},
-  {id:'balanced',name:'老狗零滑点偏斜',shortLabel:'老狗偏斜',tagline:'专打老狗 · 波动率目标定宽 + Fee>LVR准入 + 零Swap换汇库存偏斜/Ask反抽',accent:'violet',zeroSwapSkew:true,controlGroupFrozen:false,initialVaultSol:20,maxConcurrentBots:3,minTvlUsd:75000,minExitSol:2.0,maxEntryImpactBps:95,widthScale:1.0,rebalanceOutMs:180000,stopLossPct:-6.5,allowDowntrend:false},
-  {id:'aggressive',name:'新狗波峰缩量即撤',shortLabel:'新狗波峰',tagline:'专打新狗 · 0开门税纯SOL入场 + 30m加速波峰 + 5m缩量即撤 + 60m硬TTL',accent:'gold',singleSidedSol:true,volumeDecayExit:true,maxTtlMs:3600000,controlGroupFrozen:false,initialVaultSol:20,maxConcurrentBots:3,minTvlUsd:20000,minExitSol:1.5,maxEntryImpactBps:90,widthScale:1.0,rebalanceOutMs:90000,stopLossPct:-4.5,allowDowntrend:false},
-  {id:'sol_sniper',name:'动态波动费收割',shortLabel:'波动费收割',tagline:'老狗/新狗通吃 · 严拒高静态税 · 0税纯SOL专吃Meteora临时动态波动费飙升窗口',accent:'rose',singleSidedSol:true,dynamicFeeHarvest:true,controlGroupFrozen:false,initialVaultSol:20,maxConcurrentBots:3,minTvlUsd:40000,minExitSol:2.0,maxEntryImpactBps:80,widthScale:1.1,rebalanceOutMs:120000,stopLossPct:-4.5,allowDowntrend:false}
-];
-const STRATEGY_MAP=new Map(STRATEGY_SPECS.map(s=>[s.id,s]));
-
-export function scorePoolCandidate(rawPool,strategyProfile='balanced'){
-  const addr=rawPool?.address,tx=rawPool?.token_x,ty=rawPool?.token_y;
-  if(!addr||!tx?.address||!ty?.address)return null;
-  // 纯 SOL 本位硬门禁：仅准入 Token X / WSOL (Y) 正向池，彻底剔除一切 USDC / USDT 池与反向池
-  if(ty.address!==WSOL_MINT||tx.address===WSOL_MINT)return null;
-  const spec=STRATEGY_MAP.get(strategyProfile)||STRATEGY_MAP.get('balanced');
-  const symbolX=String(tx.symbol||addr.slice(0,4)).trim().slice(0,18),symbolY='SOL';
-  const rawVol24h=rawPool.volume?.['24h']??rawPool.trade_volume_24h,rawFees24h=rawPool.fees?.['24h']??rawPool.fees_24h;
-  const hasCompleteFlowData=rawVol24h!=null&&rawFees24h!=null&&Number.isFinite(Number(rawVol24h))&&Number.isFinite(Number(rawFees24h));
-  const rawVol30m=rawPool.volume?.['30m'],rawFees30m=rawPool.fees?.['30m'];
-  const vol30m=Number(rawVol30m)||0,fees30m=Number(rawFees30m)||0;
-  const tvl=Number(rawPool.tvl)||0,vol24h=Number(rawVol24h)||0,fees24h=Number(rawFees24h)||0;
-  const isNewPulseEligible=(strategyProfile==='aggressive'||strategyProfile==='sol_sniper'||strategyProfile==='alpha_portfolio')&&fees30m>=12&&vol30m>=1500;
-  const effVolDaily=vol24h>0?vol24h:(isNewPulseEligible?vol30m*48:0);
-  const effFeesDaily=fees24h>0?fees24h:(isNewPulseEligible?fees30m*48:0);
-  const binStep=Number(rawPool.pool_config?.bin_step??rawPool.bin_step)||0;
-  const baseFeePct=Number(rawPool.pool_config?.base_fee_pct??rawPool.base_fee_pct)||0,varFeePct=Number(rawPool.dynamic_fee_pct)||0;
-  const dynFeePct=Math.min(100,baseFeePct+varFeePct),currentPrice=Number(rawPool.current_price)||0;
-  const holders=Number(tx.holders)||0,marketCap=Number(tx.market_cap)||0;
-  const assetTier=classifyAssetTier({symbolX,mintX:tx.address,tvl,binStep,holders,marketCap});
-  const feeTvl24hPct=tvl>0?(effFeesDaily/tvl)*100:0,turnover24h=tvl>0?effVolDaily/tvl:0;
-  const has30m=rawPool.fees?.['30m']!=null,impliedDaily=has30m?fees30m*48:effFeesDaily;
-  const liveDailyPct=tvl>0?(impliedDaily/tvl)*100:0;
-  const pulseAccel=fees24h>0?impliedDaily/fees24h:1.0;
-  const reject=(score,rejectReason,zeroMetrics=false)=>({pool:addr,symbolX,symbolY,assetTier,mintX:tx.address,mintY:WSOL_MINT,tvl,vol24h,fees24h,binStep,baseFeePct,varFeePct,dynFeePct,fees30m,vol30m,pulseAccel,currentPrice,feeTvl24hPct:zeroMetrics?0:feeTvl24hPct,turnover24h:zeroMetrics?0:turnover24h,score,stage:'REJECTED',rejectReason});
-  if(rawPool.is_blacklisted===true)return reject(0,'黑名单池已过滤',true);
-  if(NON_MEME_SYMBOLS.has(symbolX.toUpperCase())||NON_MEME_MINTS.has(tx.address)||assetTier==='NON_MEME')return reject(0,'非 Meme 资产（大币/LST/稳定币不纳入纯 Meme 赛马场）',true);
-  if(tvl<spec.minTvlUsd)return reject(Math.round(Math.min(25,(tvl/spec.minTvlUsd)*20)*10)/10,`TVL 低于安全线 ($${Math.round(tvl).toLocaleString()} < $${(spec.minTvlUsd/1000).toFixed(0)}K)`);
-  if((!hasCompleteFlowData&&!isNewPulseEligible)||effVolDaily<=0||effFeesDaily<=0||feeTvl24hPct<0.01)return reject(12,'外部 24h 费率或成交量缺失/近零 (DATA_INCOMPLETE)',true);
-  if(effVolDaily<2500||effFeesDaily<15)return reject(28,'24h 换手与费产出不足 (DEAD_FLOW)');
-  if(tx.freeze_authority_disabled===false)return reject(0,'代币未放弃冻结权限 (FREEZE_RISK)',true);
-  if(!spec.controlGroupFrozen){
-    const slPct=Math.abs(Number(spec.stopLossPct)||5);
-    const alphaSpikeOk=spec.isPortfolioCombo&&baseFeePct<=1.2&&varFeePct>=0.35&&dynFeePct<=3.8;
-    const alphaFreshOk=spec.isPortfolioCombo&&assetTier==='MEME_FRESH'&&dynFeePct<=slPct*0.45;
-    if(spec.dynamicFeeHarvest){
-      if(baseFeePct>slPct*0.45)return reject(16,`池静态基础费率过高 (${baseFeePct.toFixed(2)}% > ${(slPct*0.45).toFixed(2)}% 止损预算上限)`);
-    }else if(!alphaSpikeOk&&!alphaFreshOk){
-      const maxAllowedFeePct=(spec.id==='balanced'||spec.isPortfolioCombo)?(slPct*0.50)/1.5:slPct*0.45;
-      if(dynFeePct>maxAllowedFeePct)return reject(16,`池换汇费率过高 (${dynFeePct.toFixed(2)}% > ${maxAllowedFeePct.toFixed(2)}% 止损预算上限)`);
+export function scorePoolCandidate(raw, prof = 'balanced') {
+  const [addr, tx, ty] = [raw?.address, raw?.token_x, raw?.token_y]
+  if (!addr || !tx?.address || !ty?.address || ty.address !== WSOL || tx.address === WSOL) return null
+  const [spec, symbolX] = [SMAP.get(prof) || SMAP.get('balanced'), String(tx.symbol || addr.slice(0, 4)).trim().slice(0, 18)]
+  const [rV24, rF24, rF30] = [raw.volume?.['24h'] ?? raw.trade_volume_24h, raw.fees?.['24h'] ?? raw.fees_24h, raw.fees?.['30m']]
+  const has24 = rV24 != null && rF24 != null && Number.isFinite(Number(rV24)) && Number.isFinite(Number(rF24))
+  const [v30, f30, tvl, v24, f24] = [Number(raw.volume?.['30m']) || 0, Number(rF30) || 0,
+    Number(raw.tvl) || 0, Number(rV24) || 0, Number(rF24) || 0]
+  const newPulse = ['aggressive', 'sol_sniper', 'alpha_portfolio'].includes(prof) && f30 >= 12 && v30 >= 1500
+  const [effV, effF] = [v24 > 0 ? v24 : newPulse ? v30 * 48 : 0, f24 > 0 ? f24 : newPulse ? f30 * 48 : 0]
+  const binStep = Number(raw.pool_config?.bin_step ?? raw.bin_step) || 0
+  const [baseFeePct, varFeePct] = [Number(raw.pool_config?.base_fee_pct ?? raw.base_fee_pct) || 0,
+    Number(raw.dynamic_fee_pct) || 0]
+  const dynFeePct = Math.min(100, baseFeePct + varFeePct)
+  const [holders, marketCap] = [Number(tx.holders) || 0, Number(tx.market_cap) || 0]
+  const assetTier = classifyAssetTier({ symbolX, mintX: tx.address, tvl, binStep, holders, marketCap })
+  const [feeTvl24hPct, turnover24h, has30] = [tvl > 0 ? (effF / tvl) * 100 : 0, tvl > 0 ? effV / tvl : 0, rF30 != null]
+  const impDay = has30 ? f30 * 48 : effF
+  const [livePct, pulseAccel, currentPrice] = [tvl > 0 ? (impDay / tvl) * 100 : 0,
+    f24 > 0 ? impDay / f24 : 1.0, Number(raw.current_price) || 0]
+  const base = {
+    pool: addr, symbolX, symbolY: 'SOL', assetTier, mintX: tx.address, mintY: WSOL, tvl, vol24h: v24, fees24h: f24,
+    binStep, baseFeePct, varFeePct, dynFeePct, fees30m: f30, vol30m: v30, pulseAccel, currentPrice,
+  }
+  const rej = (score, rejectReason, zero = false) => ({
+    ...base, feeTvl24hPct: zero ? 0 : feeTvl24hPct, turnover24h: zero ? 0 : turnover24h,
+    score, stage: 'REJECTED', rejectReason,
+  })
+  if (raw.is_blacklisted === true) return rej(0, '黑名单池已过滤', true)
+  if (assetTier === 'NON_MEME') return rej(0, '非 Meme 资产硬拦截', true)
+  if (tvl < spec.minTvlUsd) return rej(Math.round(Math.min(25, (tvl / spec.minTvlUsd) * 20) * 10) / 10, 'TVL 低于安全线')
+  if ((!has24 && !newPulse) || effV <= 0 || effF <= 0 || feeTvl24hPct < 0.01) return rej(12, 'DATA_INCOMPLETE', true)
+  if (effV < 2500 || effF < 15) return rej(28, 'DEAD_FLOW')
+  if (tx.freeze_authority_disabled === false) return rej(0, 'FREEZE_RISK', true)
+  if (!spec.controlGroupFrozen) {
+    const sl = Math.abs(Number(spec.stopLossPct) || 5)
+    const aOk = spec.isPortfolioCombo && ((baseFeePct <= 1.2 && varFeePct >= 0.35 && dynFeePct <= 3.8) ||
+      (assetTier === 'MEME_FRESH' && dynFeePct <= sl * 0.45))
+    if (spec.dynamicFeeHarvest && baseFeePct > sl * 0.45) return rej(16, '基础费率超止损预算')
+    const maxB = prof === 'balanced' || spec.isPortfolioCombo ? (sl * 0.5) / 1.5 : sl * 0.45
+    if (!spec.dynamicFeeHarvest && !aOk && dynFeePct > maxB) return rej(16, '池换汇费率超止损预算')
+  }
+  const isVet = assetTier === 'MEME_VETERAN'
+  const gate = PROF_GATES[prof] || (prof === 'alpha_portfolio' ? {
+    minS: isVet ? 15 : 20, maxS: isVet ? 80 : 150, minH: isVet ? 5000 : 400, minMc: isVet ? 5e6 : 100000, msg: '组合步长超限',
+  } : null)
+  if (gate) {
+    if (binStep < gate.minS || binStep > gate.maxS) return rej(20, gate.msg)
+    if (!Number.isFinite(Number(tx.holders)) || Number(tx.holders) < gate.minH) return rej(22, '持币人数不足')
+    if (!Number.isFinite(Number(tx.market_cap)) || Number(tx.market_cap) < gate.minMc) return rej(24, '市值不足')
+    if (gate.vetOnly && !isVet) return rej(21, '仅准入 MEME_VETERAN')
+    if (prof === 'aggressive') {
+      if (dynFeePct > gate.dynCap) return rej(16, '新狗费率过高')
+      if (!(has30 ? f30 >= 12 && v30 >= 1500 && livePct >= 15 && pulseAccel >= 1.0 : feeTvl24hPct >= 15)) {
+        return rej(30, '波峰未达标')
+      }
+    } else if (prof === 'sol_sniper' && (baseFeePct > gate.baseCap || dynFeePct > gate.dynCap)) {
+      return rej(16, '静态或动态费率超限')
+    } else if (prof === 'alpha_portfolio' && !isVet &&
+      ((baseFeePct > 1.2 && dynFeePct > 2.2) || (has30 && (f30 < 10 || livePct < 1.0)))) {
+      return rej(29, '新狗翼条件不足')
     }
   }
-  const checkCap=(minH,minMc,hScore,mScore)=>{
-    const hVal=Number(tx.holders),mcVal=Number(tx.market_cap);
-    if(!Number.isFinite(hVal)||hVal<minH)return reject(hScore,`持币人数缺失或不足 (${Number.isFinite(hVal)?hVal:0} < ${minH})`);
-    if(!Number.isFinite(mcVal)||mcVal<minMc)return reject(mScore,`市值缺失或低于 $${minMc>=1e6?(minMc/1e6).toFixed(0)+'M':(minMc/1e3).toFixed(0)+'K'} 安全线`);
-    return null;
-  };
-  if(strategyProfile==='conservative'||strategyProfile==='balanced'){
-    if(binStep<15||binStep>80)return reject(20,`老狗策略聚焦 15~80bps 区间 (当前 ${binStep}bps)`);
-    const c=checkCap(5000,5000000,22,24);if(c)return c;
-    if(assetTier!=='MEME_VETERAN')return reject(21,'仅准入 MEME_VETERAN 老狗资产 (TVL≥$75K 且 MC≥$5M 或 TVL≥$300K)');
-  }else if(strategyProfile==='aggressive'){
-    if(binStep<20||binStep>200)return reject(20,`新狗波峰聚焦 20~200bps 区间 (当前 ${binStep}bps)`);
-    const c=checkCap(400,100000,18,19);if(c)return c;
-    if(dynFeePct>2.2)return reject(16,`新狗费率过高 (${dynFeePct.toFixed(2)}% > 2.20%)`);
-    const burstOk=has30m?(fees30m>=12&&vol30m>=1500&&liveDailyPct>=15&&pulseAccel>=1.0):(feeTvl24hPct>=15);
-    if(!burstOk)return reject(30,has30m?`30m 加速波峰未达标 (费$${fees30m.toFixed(1)}, 日化${liveDailyPct.toFixed(1)}%, 加速${pulseAccel.toFixed(2)}x)`:`24h 费率爆发力不足 (${feeTvl24hPct.toFixed(1)}% < 15%)`);
-  }else if(strategyProfile==='sol_sniper'){
-    if(binStep<15||binStep>150)return reject(20,`动态波动费收割聚焦 15~150bps (当前 ${binStep}bps)`);
-    const c=checkCap(600,200000,18,19);if(c)return c;
-    if(baseFeePct>1.2)return reject(16,`严拒高静态税池 (baseFee ${baseFeePct.toFixed(2)}% > 1.20%)`);
-    if(dynFeePct>3.8)return reject(16,`总动态费率封顶拦截 (${dynFeePct.toFixed(2)}% > 3.80%)`);
-  }else if(strategyProfile==='alpha_portfolio'){
-    if(assetTier==='MEME_VETERAN'){
-      if(binStep<15||binStep>80)return reject(20,`组合老狗核聚焦 15~80bps (当前 ${binStep}bps)`);
-      const c=checkCap(5000,5000000,22,24);if(c)return c;
-    }else{
-      if(binStep<20||binStep>150)return reject(20,`组合新狗翼聚焦 20~150bps (当前 ${binStep}bps)`);
-      const c=checkCap(400,100000,18,19);if(c)return c;
-      if(baseFeePct>1.2&&dynFeePct>2.2)return reject(16,`组合新狗费率过高 (${dynFeePct.toFixed(2)}% > 2.20%)`);
-      if(has30m&&(fees30m<10||liveDailyPct<1.0))return reject(29,`30m 实时套利流休眠 (${liveDailyPct.toFixed(2)}%/日 < 1.0%/日)`);
-    }
-  }
-  const feeTvlRatio=effFeesDaily/tvl,turnover=effVolDaily/tvl;
-  const concBoost=assetTier==='MEME_VETERAN'?(binStep<=20?2.4:binStep<=50?1.7:1.2):(binStep<=25?1.8:binStep<=80?1.3:1.0);
-  const effYield=Math.min(0.25,feeTvlRatio*concBoost);
-  const feeScore=Math.min(44,Math.sqrt(effYield/0.08)*38+(effYield>0.008?4:0));
-  const depthScore=Math.min(26,Math.max(0,Math.log10(Math.max(1000,tvl))-4)*11.5+4);
-  const turnScore=turnover>50?9:Math.min(18,Math.log1p(turnover)*6.2);
-  const gridScore=binStep>=15&&binStep<=50?16:binStep<=100?13:binStep<=150?9:6;
-  let totalScore=feeScore+depthScore+turnScore+gridScore;
-  if(strategyProfile==='conservative'){
-    totalScore=depthScore*1.4+feeScore*0.85+turnScore*0.75+gridScore*1.05+(assetTier==='MEME_VETERAN'?16:0);
-  }else if(strategyProfile==='balanced'){
-    totalScore=feeScore*1.1+depthScore*1.05+turnScore*0.95+gridScore+(assetTier==='MEME_VETERAN'?14:0)+(binStep>=15&&binStep<=50?6:0);
-  }else if(strategyProfile==='aggressive'){
-    const f30=has30m?fees30m:(effFeesDaily/48),liveDailyYield=Math.min(0.40,((f30*48)/tvl)*concBoost);
-    const pulseFeeScore=Math.min(48,Math.sqrt(liveDailyYield/0.08)*40),accelBonus=pulseAccel>=1.05?Math.min(16,(pulseAccel-0.9)*12):0;
-    totalScore=pulseFeeScore*1.1+turnScore*0.9+depthScore*0.65+gridScore*0.8+accelBonus;
-  }else if(strategyProfile==='sol_sniper'){
-    const f30=has30m?fees30m:(effFeesDaily/48),liveDailyYield=Math.min(0.30,((f30*48)/tvl)*concBoost);
-    const pulseFeeScore=Math.min(44,Math.sqrt(liveDailyYield/0.08)*38),varBonus=varFeePct>=0.35?Math.min(26,12+varFeePct*10):(varFeePct>=0.15?6:0);
-    totalScore=pulseFeeScore*0.95+depthScore*0.85+gridScore*0.9+varBonus+(baseFeePct<=0.5?6:0);
-  }else if(strategyProfile==='alpha_portfolio'){
-    const f30=has30m?fees30m:(fees24h/48),liveDailyRatio=Math.min(0.20,(f30*48)/tvl);
-    const blended=Math.max(feeTvlRatio*0.55+liveDailyRatio*0.45,liveDailyRatio),cm=binStep<=25?2.1:binStep<=50?1.55:1.15;
-    const netEvScore=Math.min(52,Math.sqrt(Math.min(0.22,blended*cm)/0.04)*38)-(binStep/10000)*140;
-    const holderBonus=holders>1000?Math.min(12,Math.log10(holders)*2.4):4;
-    totalScore=netEvScore+depthScore*0.9+holderBonus+(binStep>=15&&binStep<=50?14:8)+(assetTier==='MEME_VETERAN'?10:4)+(varFeePct>=0.25?6:0);
-  }
-  const finalScore=Math.round(Math.max(1,Math.min(99,totalScore))*10)/10;
-  return {pool:addr,symbolX,symbolY,assetTier,mintX:tx.address,mintY:WSOL_MINT,decimalsX:tx.decimals??6,decimalsY:9,tvl,vol24h,fees24h,binStep,baseFeePct,varFeePct,dynFeePct,fees30m,vol30m,pulseAccel,currentPrice,feeTvl24hPct,turnover24h,score:finalScore,stage:finalScore>=46?'QUALIFIED':'WATCHLIST',rejectReason:finalScore>=46?null:'综合费效评分未进前排'};
-}
-
-function buildMiniSpectrum(market,bot){
-  if(!market?.nearbyBins?.length)return [];
-  const botBinMap=new Map((bot?.bins??[]).map(b=>[b.binId,b]));
-  return market.nearbyBins.filter(b=>Math.abs(b.binId-market.activeId)<=16).map(b=>{
-    const bb=botBinMap.get(b.binId),botVal=bb?(bb.currentY||0)+(bb.currentX||0)*market.activePrice:0;
-    return {binId:b.binId,bidSol:Number(b.yHuman.toFixed(4)),askSol:Number((b.xHuman*b.price).toFixed(4)),botSol:Number(botVal.toFixed(4)),isActive:b.binId===market.activeId,inBotRange:bot?b.binId>=bot.lowerBinId&&b.binId<=bot.upperBinId:false};
-  });
-}
-
-function createFreshVaultState(spec){
+  const [fR, cb] = [effF / tvl, isVet ? (binStep <= 20 ? 2.4 : binStep <= 50 ? 1.7 : 1.2)
+    : (binStep <= 25 ? 1.8 : binStep <= 80 ? 1.3 : 1.0)]
+  const [eY, f30v] = [Math.min(0.25, fR * cb), has30 ? f30 : effF / 48]
+  const [fS, dS, tS, gS] = [
+    Math.min(44, Math.sqrt(eY / 0.08) * 38 + (eY > 0.008 ? 4 : 0)),
+    Math.min(26, Math.max(0, Math.log10(Math.max(1000, tvl)) - 4) * 11.5 + 4),
+    turnover24h > 50 ? 9 : Math.min(18, Math.log1p(turnover24h) * 6.2),
+    binStep >= 15 && binStep <= 50 ? 16 : binStep <= 100 ? 13 : binStep <= 150 ? 9 : 6,
+  ]
+  const pSc = (cap, div) => Math.min(cap, Math.sqrt(Math.min(div, ((f30v * 48) / tvl) * cb) / 0.08) * (cap === 48 ? 40 : 38))
+  const tot = prof === 'conservative' ? dS * 1.4 + fS * 0.85 + tS * 0.75 + gS * 1.05 + (isVet ? 16 : 0)
+    : prof === 'balanced' ? fS * 1.1 + dS * 1.05 + tS * 0.95 + gS + (isVet ? 14 : 0) + (binStep <= 50 ? 6 : 0)
+    : prof === 'aggressive' ? pSc(48, 0.4) * 1.1 + tS * 0.9 + dS * 0.65 + gS * 0.8 +
+      (pulseAccel >= 1.05 ? Math.min(16, (pulseAccel - 0.9) * 12) : 0)
+    : prof === 'sol_sniper' ? pSc(44, 0.3) * 0.95 + dS * 0.85 + gS * 0.9 +
+      (varFeePct >= 0.35 ? Math.min(26, 12 + varFeePct * 10) : varFeePct >= 0.15 ? 6 : 0) + (baseFeePct <= 0.5 ? 6 : 0)
+    : prof === 'alpha_portfolio' ? (() => {
+      const [bw, y30] = [binStep <= 25 ? 2.1 : binStep <= 50 ? 1.55 : 1.15, Math.min(0.2, (f30v * 48) / tvl)]
+      const pf = Math.min(52, Math.sqrt(Math.min(0.22, Math.max(fR * 0.55 + y30 * 0.45, y30) * bw) / 0.04) * 38)
+      return pf - (binStep / 10000) * 140 + dS * 0.9 + (holders > 1000 ? Math.min(12, Math.log10(holders) * 2.4) : 4) +
+        (binStep <= 50 ? 14 : 8) + (isVet ? 10 : 4) + (varFeePct >= 0.25 ? 6 : 0)
+    })() : fS + dS + tS + gS
+  const score = Math.round(Math.max(1, Math.min(99, tot)) * 10) / 10
   return {
-    id:spec.id,name:spec.name,shortLabel:spec.shortLabel,tagline:spec.tagline,accent:spec.accent,
-    controlGroupFrozen:Boolean(spec.controlGroupFrozen),
-    maxConcurrentBots:spec.maxConcurrentBots,initialVaultSol:spec.initialVaultSol,cashSol:spec.initialVaultSol,
-    realizedPnlSol:0,totalFeesEarnedSol:0,archivedClosedFeesSol:0,totalGasSimulatedSol:0,totalSwapSlippageSol:0,
-    totalRebalances:0,interceptedTxCount:0,peakNavSol:spec.initialVaultSol,maxDrawdownPct:0,
-    cooldownPools:new Map(),activeBots:new Map(),closedBotHistory:[],sparkline:[]
-  };
+    ...base, decimalsX: tx.decimals ?? 6, decimalsY: 9, feeTvl24hPct, turnover24h, score,
+    stage: score >= 46 ? 'QUALIFIED' : 'WATCHLIST', rejectReason: score >= 46 ? null : '综合费效评分未进前排',
+  }
 }
 
-async function mapWithConcurrency(items,limit,fn){
-  const list=[...items],results=new Array(list.length),workers=Math.max(1,Math.min(limit,list.length));
-  let idx=0;
-  await Promise.all(Array.from({length:workers},async()=>{
-    while(idx<list.length){const i=idx++;results[i]=await fn(list[i],i);}
-  }));
-  return results;
-}
-
-export function createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch=null,primePoolHint=null,listLocalPools,fetchCandles,enableNetworkRpc=true,stopLossCooldownMs=3600000,exitCooldownMs=300000,impactWindowSize=3,shallowPoolDepthSol=20,requireFullImpactWindow=false,rpcConcurrency=3,enableEconomicRebalanceGate=false,enableAskRecovery=false,toxicMarkoutBps=TOXIC_MARKOUT_BPS,toxicMarkoutMinSamples=TOXIC_MARKOUT_MIN_SAMPLES,logger=null,fetcher=fetch}){
-  let startedAt=Date.now(),selectedFocusKey=null,probeCursor=0,allocRotation=0,apiSolUsdHint=180;
-  let scanInFlight=false,stepInFlight=false,activeTickPromise=null,loopTimer=null,lastGlobalScanAt=0,lastCheckpointAt=0,rawPoolCache=[],radarPools=[];
-  const strategyVaults=new Map(STRATEGY_SPECS.map(s=>[s.id,createFreshVaultState(s)]));
-  const impactHistory=new Map(),poolMicroState=new Map(),tickCandleMemo=new Map(),rejectLogLastAt=new Map(),toxicLoggedSlots=new Set();
-  function logThrottledReject(type,key,payload,intervalMs=60000){
-    const now=Date.now(),prev=rejectLogLastAt.get(key)||0;
-    if(now-prev<intervalMs)return;
-    if(rejectLogLastAt.has(key))rejectLogLastAt.delete(key);
-    rejectLogLastAt.set(key,now);
-    while(rejectLogLastAt.size>256)rejectLogLastAt.delete(rejectLogLastAt.keys().next().value);
-    logger?.logEvent(type,payload);
-  }
-  let radarStats={lastScanAt:0,totalScanned:0,solOrientedCount:0,qualifiedCount:0,rpcProbedCount:0,activeBotCount:0,distinctActivePools:0};
-  const fidelityMetrics={
-    liveNetworkMode:Boolean(enableNetworkRpc),accountingStandard:ACCOUNTING_STANDARD,
-    meteoraScanCycles:0,mainnetRpcEvaluations:0,rpcBatchCoalescedCalls:0,
-    causalEngineConnected:true,accumulatorMarkoutActive:true,toxicFlowInterceptions:0,
-    staleArchiveFallbackUsed:false,syntheticLiquidityBailoutUsed:false,dilutedFeeConservationActive:true,
-    constantSumBinConversionActive:true,positionRentLamportsModeled:true,netDeltaRebalanceActive:true,
-    stopLossCooldownActive:true,onchainBroadcastCount:0
-  };
-  const decisionFeed=[],interceptedReceipts=[],portfolioCurve=[],priceTrails=new Map();
-  const isFreshForTrading=m=>!enableNetworkRpc||snapshotIsFresh(m);
-
-  function recordAndCheckImpactStability(spec,pool,slot,impactBps,exitSolDepth){
-    const winN=Math.max(1,Math.round(Number(impactWindowSize)||3));
-    const key=`${spec.id}:${pool}`,arr=impactHistory.get(key)??[];
-    const last=arr[arr.length-1];
-    if(!last||last.slot!==slot||last.impactBps!==impactBps){
-      arr.push({slot,impactBps,at:Date.now()});
-      while(arr.length>winN)arr.shift();
-      if(impactHistory.has(key))impactHistory.delete(key);
-      impactHistory.set(key,arr);
-      while(impactHistory.size>256)impactHistory.delete(impactHistory.keys().next().value);
+const buildMiniSpectrum = (m, bot) => !m?.nearbyBins?.length ? [] : (() => {
+  const bm = new Map((bot?.bins ?? []).map(b => [b.binId, b]))
+  return m.nearbyBins.filter(b => Math.abs(b.binId - m.activeId) <= 16).map(b => {
+    const bb = bm.get(b.binId)
+    return {
+      binId: b.binId, bidSol: +b.yHuman.toFixed(4), askSol: +(b.xHuman * b.price).toFixed(4),
+      botSol: +(bb ? (bb.currentY || 0) + (bb.currentX || 0) * m.activePrice : 0).toFixed(4),
+      isActive: b.binId === m.activeId, inBotRange: bot ? b.binId >= bot.lowerBinId && b.binId <= bot.upperBinId : false,
     }
-    const worstImpactBps=Math.max(...arr.map(x=>x.impactBps));
-    const isShallow=exitSolDepth<Math.max((spec.minExitSol||0)*4,shallowPoolDepthSol);
-    const needed=requireFullImpactWindow||isShallow?winN:1;
-    if(worstImpactBps>spec.maxEntryImpactBps)return {ok:false,reason:'WORST_IMPACT_EXCEEDED',worstImpactBps,samples:arr.length,needed};
-    if(arr.length<needed)return {ok:false,reason:'IMPACT_STABILITY_WARMING',worstImpactBps,samples:arr.length,needed};
-    return {ok:true,worstImpactBps,samples:arr.length,needed};
+  })
+})()
+
+const freshVault = s => ({
+  id: s.id, name: s.name, shortLabel: s.shortLabel, tagline: s.tagline, accent: s.accent,
+  controlGroupFrozen: Boolean(s.controlGroupFrozen), maxConcurrentBots: s.maxConcurrentBots,
+  initialVaultSol: s.initialVaultSol, cashSol: s.initialVaultSol, realizedPnlSol: 0, totalFeesEarnedSol: 0,
+  archivedClosedFeesSol: 0, totalGasSimulatedSol: 0, totalSwapSlippageSol: 0, totalRebalances: 0,
+  interceptedTxCount: 0, peakNavSol: s.initialVaultSol, maxDrawdownPct: 0,
+  cooldownPools: new Map(), activeBots: new Map(), closedBotHistory: [], sparkline: [],
+})
+
+export function createAutoHunterEngine({
+  loadPoolMarket, loadPoolMarketsBatch = null, primePoolHint = null, listLocalPools, fetchCandles,
+  enableNetworkRpc = true, stopLossCooldownMs = 3600000, exitCooldownMs = 300000, impactWindowSize = 3,
+  shallowPoolDepthSol = 20, requireFullImpactWindow = false, enableEconomicRebalanceGate = false,
+  enableAskRecovery = false, toxicMarkoutBps = 35, toxicMarkoutMinSamples = 3, logger = null, fetcher = fetch,
+}) {
+  let [startedAt, focusKey, probeCursor, allocRot, apiSolUsd] = [Date.now(), null, 0, 0, 180]
+  let [scanBusy, stepBusy, activeTickP, loopTimer, lastScanAt, lastCpAt] = [false, false, null, null, 0, 0]
+  let [rawPoolCache, radarPools] = [[], []]
+  const vaults = new Map(STRATEGY_SPECS.map(s => [s.id, freshVault(s)]))
+  const [impHist, microSt, candleMemo, rejLogAt, toxSlots, feed, rxList, curve, trails] = [
+    new Map(), new Map(), new Map(), new Map(), new Set(), [], [], [], new Map(),
+  ]
+  const isFresh = m => !enableNetworkRpc || (Number.isFinite(m?.receivedAt) && Date.now() - m.receivedAt <= 15000)
+  let radarStats = {
+    lastScanAt: 0, totalScanned: 0, solOrientedCount: 0, qualifiedCount: 0,
+    rpcProbedCount: 0, activeBotCount: 0, distinctActivePools: 0,
+  }
+  const fidelity = {
+    liveNetworkMode: Boolean(enableNetworkRpc), accountingStandard: ACCOUNTING_STANDARD, meteoraScanCycles: 0,
+    mainnetRpcEvaluations: 0, rpcBatchCoalescedCalls: 0, causalEngineConnected: true, accumulatorMarkoutActive: true,
+    toxicFlowInterceptions: 0, staleArchiveFallbackUsed: false, syntheticLiquidityBailoutUsed: false,
+    dilutedFeeConservationActive: true, constantSumBinConversionActive: true, positionRentLamportsModeled: true,
+    netDeltaRebalanceActive: true, stopLossCooldownActive: true, onchainBroadcastCount: 0, emptyBinCrossingsIgnored: 0,
+  }
+  const logRej = (type, key, p, ms = 60000) => {
+    const now = Date.now()
+    if (now - (rejLogAt.get(key) || 0) < ms) return
+    setBounded(rejLogAt, key, now, 256)
+    logger?.logEvent(type, p)
   }
 
-  function updatePoolCausalEngine(cand,market){
-    if(!market?.pool||!(market.activePrice>0))return null;
-    const now=Number.isFinite(market.receivedAt)?market.receivedAt:Date.now();
-    let st=poolMicroState.get(market.pool);
-    if(!st){
-      st={prevMarket:null,lastSlot:-1,lastEvalSlot:-1,aiSession:null,sessionFeeBps:0,engineObsCount:0,lastAiTimeSec:-1,aiSeq:0,interSlotCount:0,flowEvents:[],pendingMarkouts:[],bidMarkouts:[],askMarkouts:[],latest:null};
-      poolMicroState.set(market.pool,st);
-      if(poolMicroState.size>80)poolMicroState.delete(poolMicroState.keys().next().value);
+  function checkImpact(spec, pool, slot, impBps, depth) {
+    const [winN, key] = [Math.max(1, Math.round(Number(impactWindowSize) || 3)), `${spec.id}:${pool}`]
+    const arr = impHist.get(key) ?? []
+    const last = arr[arr.length - 1]
+    if (!last || last.slot !== slot || last.impactBps !== impBps) {
+      pushCap(arr, { slot, impactBps: impBps, at: Date.now() }, winN)
+      setBounded(impHist, key, arr, 256)
     }
-    if(st.lastEvalSlot===market.slot&&st.latest)return st.latest;
-    const isNewSlot=!st.prevMarket||market.slot>st.prevMarket.slot;
-    const interSlot=isNewSlot&&st.prevMarket?inferInterSlotActivity(st.prevMarket,market):[];
-    if(interSlot.length){
-      st.interSlotCount+=interSlot.length;
-      const execPx=st.prevMarket?.activePrice>0?(st.prevMarket.activePrice+market.activePrice)/2:market.activePrice;
-      for(const ev of interSlot){
-        st.flowEvents.push({at:now,volumeQuote:ev.volumeQuote||0,side:ev.side});
-        if(ev.source==='ONCHAIN_FEE_ACCUMULATOR'&&execPx>0){
-          st.pendingMarkouts.push({dueAt:now+MARKOUT_HORIZON_MS,slot:market.slot,side:ev.side,execPrice:execPx});
+    const worst = Math.max(...arr.map(x => x.impactBps))
+    const need = requireFullImpactWindow || depth < Math.max((spec.minExitSol || 0) * 4, shallowPoolDepthSol) ? winN : 1
+    const ok = worst <= spec.maxEntryImpactBps && arr.length >= need
+    return {
+      ok, reason: worst > spec.maxEntryImpactBps ? 'WORST_IMPACT_EXCEEDED' : ok ? undefined : 'IMPACT_STABILITY_WARMING',
+      worstImpactBps: worst, samples: arr.length, needed: need,
+    }
+  }
+
+  function updateCausal(cand, m) {
+    if (!m?.pool || !(m.activePrice > 0)) return null
+    const now = Number.isFinite(m.receivedAt) ? m.receivedAt : Date.now()
+    let st = microSt.get(m.pool)
+    if (!st) {
+      st = {
+        prevM: null, lastEval: -1, ai: null, recreateOnFee: true, feeBps: 0, obsCnt: 0,
+        lastSec: -1, seq: 0, interCnt: 0, flows: [], pend: [], bids: [], asks: [], latest: null,
+      }
+      setBounded(microSt, m.pool, st, 80)
+    }
+    if (st.lastEval === m.slot && st.latest) return st.latest
+    const isNew = !st.prevM || m.slot > st.prevM.slot
+    const inter = isNew && st.prevM ? inferInterSlotActivity(st.prevM, m) : []
+    if (inter.length) {
+      st.interCnt += inter.length
+      const px = st.prevM?.activePrice > 0 ? (st.prevM.activePrice + m.activePrice) / 2 : m.activePrice
+      for (const ev of inter) {
+        st.flows.push({ at: now, volumeQuote: ev.volumeQuote || 0, side: ev.side })
+        if (ev.source === 'ONCHAIN_FEE_ACCUMULATOR' && px > 0) {
+          st.pend.push({ dueAt: now + 30000, slot: m.slot, side: ev.side, execPrice: px })
         }
       }
     }
-    const stillPending=[];
-    for(const pm of st.pendingMarkouts){
-      if(now>=pm.dueAt&&market.slot>pm.slot){
-        if(now-pm.dueAt<=MARKOUT_RETENTION_MS&&pm.execPrice>0){
-          const bps=pm.side==='SELL'?((market.activePrice-pm.execPrice)/pm.execPrice)*10000:((pm.execPrice-market.activePrice)/pm.execPrice)*10000;
-          if(pm.side==='SELL')st.bidMarkouts.push({at:now,bps}); else st.askMarkouts.push({at:now,bps});
+    const rem = []
+    for (const pm of st.pend) {
+      if (now >= pm.dueAt && m.slot > pm.slot) {
+        if (now - pm.dueAt <= 240000 && pm.execPrice > 0) {
+          const bps = ((pm.side === 'SELL' ? m.activePrice - pm.execPrice : pm.execPrice - m.activePrice) / pm.execPrice) * 10000
+          const sideArr = pm.side === 'SELL' ? st.bids : st.asks
+          sideArr.push({ at: now, bps })
         }
-      }else stillPending.push(pm);
+      } else rem.push(pm)
     }
-    st.pendingMarkouts=stillPending.slice(-64);
-    const flowCut=now-120000,mkCut=now-MARKOUT_RETENTION_MS;
-    st.flowEvents=st.flowEvents.filter(e=>e.at>=flowCut);
-    st.bidMarkouts=st.bidMarkouts.filter(m=>m.at>=mkCut);
-    st.askMarkouts=st.askMarkouts.filter(m=>m.at>=mkCut);
-    const meanBps=arr=>arr.length?arr.reduce((s,x)=>s+x.bps,0)/arr.length:null;
-    const bidBps=meanBps(st.bidMarkouts),askBps=meanBps(st.askMarkouts);
-    const proxyMarkout={bid:{count:st.bidMarkouts.length,bps:bidBps},ask:{count:st.askMarkouts.length,bps:askBps}};
-    const toxicBid=st.bidMarkouts.length>=toxicMarkoutMinSamples&&Number.isFinite(bidBps)&&bidBps<-toxicMarkoutBps;
-    const toxicAsk=st.askMarkouts.length>=toxicMarkoutMinSamples&&Number.isFinite(askBps)&&askBps<-toxicMarkoutBps;
-    let engineAnalysis=st.latest?.engineAnalysis??null;
-    if(isNewSlot||!st.aiSession){
-      try{
-        const anchorPrice=10**(market.decimalsX-market.decimalsY),initCap=6.0;
-        const curFeeBps=Math.max(1,Math.min(9999,Math.round(market.feeParams.totalFeeBps)));
-        if(!st.aiSession||Math.abs(curFeeBps-(st.sessionFeeBps||0))>=25){
-          const req={entry:'sol',pool:market.pool,meme:0,sol:initCap,initialPrice:market.activePrice,goal:'balanced',horizonSeconds:3600,allowDispose:false};
-          const riskCfg={binStepBps:market.binStep,anchorPrice,referencePrice:market.activePrice,feeBps:curFeeBps,maxLossSol:initCap*0.25,minSolReserve:0.08,maxInventoryRatio:0.78,maxInventoryTokens:Math.max(100,(initCap/Math.max(1e-12,market.activePrice))*4),minDepthSol:Math.min(1.5,Math.max(0.08,(market.exitDepthQuote||0.5)*0.4)),toxicMarkoutBps,toxicMarkoutMinSamples,executionDelaySeconds:0};
-          st.aiSession=Engine.createSession(req,riskCfg,'manual',{streaming:true});
-          st.sessionFeeBps=curFeeBps;
-          st.engineObsCount=0;
-        }
-        const rawSec=Math.floor(now/1000),tSec=rawSec>st.lastAiTimeSec?rawSec:st.lastAiTimeSec+1;
-        st.lastAiTimeSec=tSec; st.aiSeq++;
-        const poolBinsRows=[]; for(const b of market.nearbyBins)if(b.valueInQuote>1e-8)poolBinsRows.push({id:b.binId,externalLiquiditySol:b.valueInQuote});
-        if(poolBinsRows.length)st.aiSession.push({type:'POOL_STATE',id:`ah-ps-${market.slot}-${st.aiSeq}`,t:tSec,bins:poolBinsRows});
-        const flowWindowSec=st.flowEvents.length>=2?Math.max(15,Math.round((now-st.flowEvents[0].at)/1000)):60;
-        const obsFlowSol=st.flowEvents.reduce((s,e)=>s+(e.volumeQuote||0),0);
-        const scaledObsFlowSol=obsFlowSol*(240/Math.max(15,flowWindowSec));
-        const fallbackFlowSol=((cand?.vol24h||0)>0&&(cand?.tvl||0)>0)?Math.max(1.2,((cand.vol24h/1440)*4)/Math.max(1,apiSolUsdHint)):2.0;
-        const buyVol=st.flowEvents.filter(e=>e.side==='BUY').reduce((s,e)=>s+(e.volumeQuote||0),0);
-        const buyImbalance=obsFlowSol>1e-6?(2*buyVol-obsFlowSol)/obsFlowSol:0;
-        st.aiSession.push({
-          type:'MARKET',id:`ah-m-${market.slot}-${st.aiSeq}`,t:tSec,pool:market.pool,references:[],
-          targetReference:{pool:market.pool,price:market.activePrice,depth:Math.max(0.25,market.exitDepthQuote||0.5),basis:'TARGET_BIN_SNAPSHOT',observedAt:tSec,availableAt:tSec},
-          paperTargetMode:true,exitDepth:Math.max(0.25,market.exitDepthQuote||0.5),tokenSafe:true,holderShare:0.2,holderOutflow:0,buyImbalance,
-          flowSol:(flowWindowSec>=45||obsFlowSol>=0.25)?scaledObsFlowSol:fallbackFlowSol,flowWindowSeconds:240,proxyMarkout
-        });
-        st.engineObsCount=(st.engineObsCount||0)+1;
-        interSlot.forEach((sw,idx)=>{
-          const px=Math.max(1e-12,market.activePrice),baseQty=Math.max(1e-8,(sw.volumeQuote||0.01)/px),isBuy=sw.side==='BUY';
-          const mmFee=(baseQty*(market.feeParams.totalFeeBps/10000))*(1-(market.feeParams.protocolShare||500)/10000);
-          const activeExt=Math.max(0.01,market.binMap.get(market.activeId)?.valueInQuote||1);
-          st.aiSession.push({type:'SWAP',id:`ah-sw-${market.slot}-${st.aiSeq}-${idx}`,t:tSec,bin:market.activeId,side:isBuy?'LP_SELL':'LP_BUY',baseQty,externalLiquiditySol:activeExt,mmFeeX:isBuy?0:mmFee,mmFeeY:isBuy?mmFee*px:0});
-        });
-        engineAnalysis=st.aiSession.analyze();
-      }catch(err){logger?.recordError('ENGINE_SESSION_ERR',market.pool,err?.message?.slice(0,120)||'ENGINE_ERR');}
-      st.prevMarket=market; st.lastSlot=market.slot;
+    st.pend = rem.slice(-64)
+    st.flows = st.flows.filter(e => e.at >= now - 120000)
+    st.bids = st.bids.filter(x => x.at >= now - 240000)
+    st.asks = st.asks.filter(x => x.at >= now - 240000)
+    const mean = a => (a.length ? a.reduce((s, x) => s + x.bps, 0) / a.length : null)
+    const [bBps, aBps] = [mean(st.bids), mean(st.asks)]
+    const proxyMarkout = { bid: { count: st.bids.length, bps: bBps }, ask: { count: st.asks.length, bps: aBps } }
+    let engAn = st.latest?.engineAnalysis ?? null
+    if (isNew || !st.ai) {
+      try {
+        const fw = st.flows.length >= 2 ? Math.max(15, Math.round((now - st.flows[0].at) / 1000)) : 60
+        const oFlow = st.flows.reduce((s, e) => s + (e.volumeQuote || 0), 0)
+        const fbFlow = cand?.vol24h > 0 && cand?.tvl > 0 ? Math.max(1.2, ((cand.vol24h / 1440) * 4) / Math.max(1, apiSolUsd)) : 2.0
+        const bVol = st.flows.filter(e => e.side === 'BUY').reduce((s, e) => s + (e.volumeQuote || 0), 0)
+        engAn = stepStreamingEngine(st, m, inter, {
+          sol: 6, maxLossSol: 1.5, minSolReserve: 0.08, maxInventoryRatio: 0.78,
+          minDepthSol: Math.min(1.5, Math.max(0.08, (m.exitDepthQuote || 0.5) * 0.4)),
+          toxicMarkoutBps, toxicMarkoutMinSamples, mode: 'manual', prefix: 'ah', nowMs: now,
+          flowSol: fw >= 45 || oFlow >= 0.25 ? oFlow * (240 / Math.max(15, fw)) : fbFlow,
+          flowWindowSeconds: 240, buyImbalance: oFlow > 1e-6 ? (2 * bVol - oFlow) / oFlow : 0, proxyMarkout,
+        })
+      } catch (e) { logger?.recordError('ENGINE_SESSION_ERR', m.pool, e?.message?.slice(0, 120) || 'ENGINE_ERR') }
+      st.prevM = m
     }
-    st.lastEvalSlot=market.slot;
-    const obsFlowSol=st.flowEvents.reduce((s,e)=>s+(e.volumeQuote||0),0);
-    st.latest={toxicBid,toxicAsk,proxyMarkout,interSlotCount:st.interSlotCount,engineObsCount:st.engineObsCount,obsFlowSol,engineAnalysis};
-    return st.latest;
+    st.lastEval = m.slot
+    return (st.latest = {
+      toxicBid: st.bids.length >= toxicMarkoutMinSamples && Number.isFinite(bBps) && bBps < -toxicMarkoutBps,
+      toxicAsk: st.asks.length >= toxicMarkoutMinSamples && Number.isFinite(aBps) && aBps < -toxicMarkoutBps,
+      proxyMarkout, interSlotCount: st.interCnt, engineObsCount: st.obsCnt,
+      obsFlowSol: st.flows.reduce((s, e) => s + (e.volumeQuote || 0), 0), engineAnalysis: engAn,
+    })
   }
 
-  function applyExitCooldown(vault,spec,pool,pairLabel,cooldownMs,reason){
-    if(!(cooldownMs>0))return;
-    const untilMs=Date.now()+cooldownMs,prev=vault.cooldownPools.get(pool);
-    if(!prev||untilMs>prev.untilMs){
-      vault.cooldownPools.set(pool,{untilMs,reason});
-      logger?.logEvent('POOL_COOLDOWN_LOCKED',{strategyId:spec.id,pool,pair:pairLabel,cooldownMinutes:Number((cooldownMs/60000).toFixed(2)),reason});
+  const addCooldown = (v, s, pool, pair, ms, reason) => {
+    if (!(ms > 0)) return
+    const [untilMs, prev] = [Date.now() + ms, v.cooldownPools.get(pool)]
+    if (!prev || untilMs > prev.untilMs) {
+      v.cooldownPools.set(pool, { untilMs, reason })
+      logger?.logEvent('POOL_COOLDOWN_LOCKED', { strategyId: s.id, pool, pair, cooldownMinutes: +(ms / 60000).toFixed(2), reason })
     }
   }
-
-  function pushThought(level,tag,poolSymbol,message,extra={}){
-    const entry={id:`log-${randomUUID().slice(0,8)}`,timestamp:Date.now(),level,tag,poolSymbol,message,...extra};
-    decisionFeed.unshift(entry);if(decisionFeed.length>160)decisionFeed.length=160;
-    logger?.logEvent(`THOUGHT_${level}`,{tag,poolSymbol,message,...extra});
-    return entry;
+  const pushThought = (level, tag, poolSymbol, message, extra = {}) => {
+    feed.unshift({ id: `log-${randomUUID().slice(0, 8)}`, timestamp: Date.now(), level, tag, poolSymbol, message, ...extra })
+    if (feed.length > 160) feed.length = 160
+    logger?.logEvent(`THOUGHT_${level}`, { tag, poolSymbol, message, ...extra })
   }
-
-  function recordReceipt(vault,rx){
-    vault.interceptedTxCount++;interceptedReceipts.unshift(rx);if(interceptedReceipts.length>100)interceptedReceipts.length=100;
+  const emitRx = (v, s, m, pool, pair, type, summary, xray) => {
+    const rx = {
+      id: `rx-${randomUUID().slice(0, 8)}`, strategyId: s.id, strategyLabel: s.shortLabel,
+      timestamp: Date.now(), slot: m.slot, pool, pair, type, summary, xray,
+    }
+    v.interceptedTxCount++
+    rxList.unshift(rx)
+    if (rxList.length > 100) rxList.length = 100
     logger?.logTrade({
-      receiptId:rx.id,strategyId:vault.id,strategyLabel:vault.shortLabel,slot:rx.slot,pool:rx.pool,pair:rx.pair,
-      tradeType:rx.type,summary:rx.summary,packetBytes:rx.xray?.packetBytes,messageHash:rx.xray?.messageHash,
-      computeUnits:rx.xray?.computeUnits,feeSol:rx.xray?.estimatedNetworkFeeSol,
-      instructions:(rx.xray?.instructions??[]).map(i=>`${i.programLabel}::${i.name}`),
-      strategyCashSolAfter:Number(vault.cashSol.toFixed(6))
-    });
+      receiptId: rx.id, strategyId: v.id, strategyLabel: v.shortLabel, slot: rx.slot, pool: rx.pool, pair: rx.pair,
+      tradeType: rx.type, summary: rx.summary, packetBytes: xray?.packetBytes, messageHash: xray?.messageHash,
+      computeUnits: xray?.computeUnits, feeSol: xray?.estimatedNetworkFeeSol,
+      instructions: (xray?.instructions ?? []).map(i => `${i.programLabel}::${i.name}`),
+      strategyCashSolAfter: +v.cashSol.toFixed(6),
+    })
+  }
+  const pushClosed = (v, s, b, recSol, realSol, reason, stranded = 0, slip = 0) => {
+    const row = {
+      id: b.id, strategyId: s.id, strategyLabel: s.shortLabel, pool: b.pool, symbolX: b.symbolX, symbolY: 'SOL',
+      assetTier: b.assetTier || null, sleeveRole: b.sleeveRole || null, regime: b.regime || null, shape: b.shape,
+      lowerBinId: b.lowerBinId, upperBinId: b.upperBinId, openedAt: b.openedAt, closedAt: Date.now(),
+      holdMinutes: +((Date.now() - b.openedAt) / 60000).toFixed(1), allocatedSol: b.allocatedSol,
+      recoveredSol: recSol, realizedSol: realSol, exitSlippageSol: +slip.toFixed(6), strandedTokenX: stranded,
+      feesEarnedSol: Number.isFinite(b.earnedFeesSol) ? b.earnedFeesSol : (b.unclaimedFeeSol || 0),
+      rebalanceCount: b.rebalanceCount || 0, passiveFillCount: b.passiveFillCount || 0, exitReason: reason,
+    }
+    v.closedBotHistory.unshift(row)
+    logger?.logEvent('BOT_CLOSED_SUMMARY', row)
+    while (v.closedBotHistory.length > 50) v.archivedClosedFeesSol += v.closedBotHistory.pop()?.feesEarnedSol || 0
   }
 
-  function pushClosedHistory(vault,spec,bot,recoveredSol,realizedSol,exitReason,strandedTokenX=0,exitSlippageSol=0){
-    const earnedFeeSol=Number.isFinite(bot.earnedFeesSol)?bot.earnedFeesSol:(bot.unclaimedFeeSol||0);
-    const holdMinutes=Number(((Date.now()-bot.openedAt)/60000).toFixed(1));
-    const row={
-      id:bot.id,strategyId:spec.id,strategyLabel:spec.shortLabel,pool:bot.pool,symbolX:bot.symbolX,symbolY:'SOL',
-      assetTier:bot.assetTier||null,sleeveRole:bot.sleeveRole||null,regime:bot.regime||null,shape:bot.shape,
-      lowerBinId:bot.lowerBinId,upperBinId:bot.upperBinId,openedAt:bot.openedAt,closedAt:Date.now(),
-      holdMinutes,allocatedSol:bot.allocatedSol,recoveredSol,realizedSol,
-      feesEarnedSol:earnedFeeSol,exitSlippageSol:Number(exitSlippageSol.toFixed(6)),strandedTokenX,
-      rebalanceCount:bot.rebalanceCount||0,passiveFillCount:bot.passiveFillCount||0,exitReason
-    };
-    vault.closedBotHistory.unshift(row);
-    logger?.logEvent('BOT_CLOSED_SUMMARY',row);
-    while(vault.closedBotHistory.length>50){
-      const dropped=vault.closedBotHistory.pop();
-      vault.archivedClosedFeesSol=(vault.archivedClosedFeesSol||0)+(dropped?.feesEarnedSol||0);
+  function vaultSummary(v) {
+    let [dep, openPnl, uncl, rent, coreArb, pulseSniper, alphaBoost] = [0, 0, 0, 0, 0, 0, 0]
+    for (const b of v.activeBots.values()) {
+      dep += b.currentValueSol
+      openPnl += b.pnlSol
+      uncl += b.unclaimedFeeSol
+      rent += b.lockedRentSol || 0
+      if (b.sleeveRole === 'CORE_ARB') coreArb++
+      else if (b.sleeveRole === 'PULSE_SNIPER') pulseSniper++
+      else if (b.sleeveRole === 'ALPHA_BOOST') alphaBoost++
+    }
+    const nav = v.cashSol + dep
+    if (nav > v.peakNavSol) v.peakNavSol = nav
+    const dd = v.peakNavSol > 0 ? ((nav - v.peakNavSol) / v.peakNavSol) * 100 : 0
+    if (dd < v.maxDrawdownPct) v.maxDrawdownPct = dd
+    const [net, closed] = [nav - v.initialVaultSol, v.closedBotHistory]
+    const [pct, fric] = [v.initialVaultSol > 0 ? (net / v.initialVaultSol) * 100 : 0,
+      (v.totalGasSimulatedSol || 0) + (v.totalSwapSlippageSol || 0)]
+    const wins = closed.filter(c => c.realizedSol > 0).length
+    return {
+      id: v.id, name: v.name, shortLabel: v.shortLabel, tagline: v.tagline, accent: v.accent,
+      accountingStandard: ACCOUNTING_STANDARD, isPortfolioCombo: Boolean(SMAP.get(v.id)?.isPortfolioCombo),
+      controlGroupFrozen: Boolean(SMAP.get(v.id)?.controlGroupFrozen),
+      sleeveBreakdown: { coreArb, pulseSniper, alphaBoost, breadthState: v.lastBreadthState || 'RISK_ON' },
+      maxConcurrentBots: v.maxConcurrentBots, activeBotCount: v.activeBots.size, initialVaultSol: v.initialVaultSol,
+      cashSol: v.cashSol, deployedSol: dep, lockedRentSol: rent, lockedRentIncludedInDeployed: true,
+      rentModel: 'DEDUCTED_FROM_CASH_IN_ALLOCATED', utilizationPct: nav > 0 ? (dep / nav) * 100 : 0, totalNavSol: nav,
+      netPnlSol: net, netPnlPct: pct, alphaVsSolHodlSol: net, alphaVsSolHodlPct: pct, realizedPnlSol: v.realizedPnlSol,
+      openUnrealizedPnlSol: openPnl, totalFeesEarnedSol: v.totalFeesEarnedSol,
+      archivedClosedFeesSol: v.archivedClosedFeesSol || 0, unclaimedFeesSol: uncl,
+      totalGasSimulatedSol: v.totalGasSimulatedSol, totalSwapSlippageSol: v.totalSwapSlippageSol,
+      totalFrictionSol: fric, netFeeAfterFrictionSol: v.totalFeesEarnedSol - fric,
+      feeCoverageRatio: fric > 1e-9 ? +(v.totalFeesEarnedSol / fric).toFixed(3) : null,
+      totalRebalances: v.totalRebalances, interceptedTxCount: v.interceptedTxCount, maxDrawdownPct: v.maxDrawdownPct,
+      closedCount: closed.length, winRatePct: closed.length > 0 ? (wins / closed.length) * 100 : null,
+      sparkline: v.sparkline, benchmarks: {
+        sol: { navSol: nav, netPnlSol: net, netPnlPct: pct, maxDrawdownPct: v.maxDrawdownPct },
+        alphaVsHodl: { vsSolSol: net, vsSolPct: pct },
+      },
     }
   }
 
-  function computeVaultSummary(vault){
-    let deployedSol=0,openUnrealizedPnlSol=0,unclaimedFeesSol=0,lockedRentSol=0,coreArb=0,pulseSniper=0,alphaBoost=0;
-    for(const bot of vault.activeBots.values()){
-      deployedSol+=bot.currentValueSol;openUnrealizedPnlSol+=bot.pnlSol;unclaimedFeesSol+=bot.unclaimedFeeSol;lockedRentSol+=bot.lockedRentSol||0;
-      if(bot.sleeveRole==='CORE_ARB')coreArb++;else if(bot.sleeveRole==='PULSE_SNIPER')pulseSniper++;else if(bot.sleeveRole==='ALPHA_BOOST')alphaBoost++;
+  const aggSummary = list => {
+    const sum = k => list.reduce((s, v) => s + (v[k] || 0), 0)
+    const [init, nav, dep, fees, gas, slip] = [sum('initialVaultSol'), sum('totalNavSol'), sum('deployedSol'),
+      sum('totalFeesEarnedSol'), sum('totalGasSimulatedSol'), sum('totalSwapSlippageSol')]
+    const [net, ldr] = [nav - init, [...list].sort((a, b) => b.netPnlPct - a.netPnlPct)[0]]
+    const pct = init > 0 ? (net / init) * 100 : 0
+    return {
+      running: true, mode: 'THREE_STRATEGY_AUTONOMOUS_ARENA', strategyVersion: STRATEGY_VERSION,
+      accountingStandard: ACCOUNTING_STANDARD, leaderStrategyId: ldr?.id ?? 'balanced',
+      leaderStrategyLabel: ldr?.shortLabel ?? '老狗偏斜', initialVaultSol: init, cashSol: sum('cashSol'),
+      deployedSol: dep, utilizationPct: nav > 0 ? (dep / nav) * 100 : 0, totalNavSol: nav, netPnlSol: net,
+      netPnlPct: pct, alphaVsSolHodlSol: net, alphaVsSolHodlPct: pct, realizedPnlSol: sum('realizedPnlSol'),
+      openUnrealizedPnlSol: sum('openUnrealizedPnlSol'), totalFeesEarnedSol: fees,
+      unclaimedFeesSol: sum('unclaimedFeesSol'), totalGasSimulatedSol: gas, totalSwapSlippageSol: slip,
+      totalFrictionSol: gas + slip, netFeeAfterFrictionSol: fees - (gas + slip),
+      totalRebalances: sum('totalRebalances'), interceptedTxCount: sum('interceptedTxCount'),
+      activeBotCount: sum('activeBotCount'), maxConcurrentBots: sum('maxConcurrentBots'),
     }
-    const totalNavSol=vault.cashSol+deployedSol;
-    if(totalNavSol>vault.peakNavSol)vault.peakNavSol=totalNavSol;
-    const ddPct=vault.peakNavSol>0?((totalNavSol-vault.peakNavSol)/vault.peakNavSol)*100:0;
-    if(ddPct<vault.maxDrawdownPct)vault.maxDrawdownPct=ddPct;
-    const netPnlSol=totalNavSol-vault.initialVaultSol,netPnlPct=vault.initialVaultSol>0?(netPnlSol/vault.initialVaultSol)*100:0;
-    const totalFrictionSol=(vault.totalGasSimulatedSol||0)+(vault.totalSwapSlippageSol||0);
-    const netFeeAfterFrictionSol=vault.totalFeesEarnedSol-totalFrictionSol;
-    const feeCoverageRatio=totalFrictionSol>1e-9?Number((vault.totalFeesEarnedSol/totalFrictionSol).toFixed(3)):null;
-    const closed=vault.closedBotHistory,wins=closed.filter(c=>c.realizedSol>0).length;
-    const alphaVsSolHodlSol=netPnlSol,alphaVsSolHodlPct=netPnlPct;
-    return {
-      id:vault.id,name:vault.name,shortLabel:vault.shortLabel,tagline:vault.tagline,accent:vault.accent,
-      accountingStandard:ACCOUNTING_STANDARD,
-      isPortfolioCombo:Boolean(STRATEGY_MAP.get(vault.id)?.isPortfolioCombo),
-      controlGroupFrozen:Boolean(STRATEGY_MAP.get(vault.id)?.controlGroupFrozen),
-      sleeveBreakdown:{coreArb,pulseSniper,alphaBoost,breadthState:vault.lastBreadthState||'RISK_ON'},
-      maxConcurrentBots:vault.maxConcurrentBots,activeBotCount:vault.activeBots.size,initialVaultSol:vault.initialVaultSol,
-      cashSol:vault.cashSol,deployedSol,lockedRentSol,lockedRentIncludedInDeployed:true,rentModel:'DEDUCTED_FROM_CASH_IN_ALLOCATED',
-      utilizationPct:totalNavSol>0?(deployedSol/totalNavSol)*100:0,
-      totalNavSol,netPnlSol,netPnlPct,
-      alphaVsSolHodlSol,alphaVsSolHodlPct,
-      realizedPnlSol:vault.realizedPnlSol,openUnrealizedPnlSol,totalFeesEarnedSol:vault.totalFeesEarnedSol,
-      archivedClosedFeesSol:vault.archivedClosedFeesSol||0,unclaimedFeesSol,
-      totalGasSimulatedSol:vault.totalGasSimulatedSol,totalSwapSlippageSol:vault.totalSwapSlippageSol,
-      totalFrictionSol,netFeeAfterFrictionSol,feeCoverageRatio,
-      totalRebalances:vault.totalRebalances,interceptedTxCount:vault.interceptedTxCount,maxDrawdownPct:vault.maxDrawdownPct,
-      closedCount:closed.length,winRatePct:closed.length>0?(wins/closed.length)*100:null,sparkline:vault.sparkline,
-      benchmarks:{
-        sol:{navSol:totalNavSol,netPnlSol,netPnlPct,maxDrawdownPct:vault.maxDrawdownPct},
-        alphaVsHodl:{vsSolSol:alphaVsSolHodlSol,vsSolPct:alphaVsSolHodlPct}
-      }
-    };
   }
 
-  function getAggregateSummary(list){
-    const sumK=k=>list.reduce((s,v)=>s+(v[k]||0),0);
-    const initialVaultSol=sumK('initialVaultSol'),totalNavSol=sumK('totalNavSol'),deployedSol=sumK('deployedSol'),netPnlSol=totalNavSol-initialVaultSol;
-    const totalFeesEarnedSol=sumK('totalFeesEarnedSol'),totalGasSimulatedSol=sumK('totalGasSimulatedSol'),totalSwapSlippageSol=sumK('totalSwapSlippageSol');
-    const totalFrictionSol=totalGasSimulatedSol+totalSwapSlippageSol,netFeeAfterFrictionSol=totalFeesEarnedSol-totalFrictionSol;
-    const leader=[...list].sort((a,b)=>b.netPnlPct-a.netPnlPct)[0];
-    return {
-      running:true,mode:'THREE_STRATEGY_AUTONOMOUS_ARENA',strategyVersion:STRATEGY_VERSION,accountingStandard:ACCOUNTING_STANDARD,
-      leaderStrategyId:leader?.id??'balanced',leaderStrategyLabel:leader?.shortLabel??'老狗偏斜',
-      initialVaultSol,cashSol:sumK('cashSol'),deployedSol,utilizationPct:totalNavSol>0?(deployedSol/totalNavSol)*100:0,
-      totalNavSol,netPnlSol,netPnlPct:initialVaultSol>0?(netPnlSol/initialVaultSol)*100:0,
-      alphaVsSolHodlSol:netPnlSol,alphaVsSolHodlPct:initialVaultSol>0?(netPnlSol/initialVaultSol)*100:0,
-      realizedPnlSol:sumK('realizedPnlSol'),openUnrealizedPnlSol:sumK('openUnrealizedPnlSol'),
-      totalFeesEarnedSol,unclaimedFeesSol:sumK('unclaimedFeesSol'),
-      totalGasSimulatedSol,totalSwapSlippageSol,totalFrictionSol,netFeeAfterFrictionSol,
-      totalRebalances:sumK('totalRebalances'),interceptedTxCount:sumK('interceptedTxCount'),
-      activeBotCount:sumK('activeBotCount'),maxConcurrentBots:sumK('maxConcurrentBots')
-    };
-  }
-
-  async function persistCheckpointIfDue(force=false){
-    if(!logger||(!force&&Date.now()-lastCheckpointAt<25000))return;
-    lastCheckpointAt=Date.now();
-    try{
-      const vaults={},strategyBenchmarks={};
-      for(const [id,v] of strategyVaults.entries()){
-        const savedClosed=v.closedBotHistory.slice(0,50);
-        const prunedFees=v.closedBotHistory.slice(50).reduce((s,c)=>s+(c?.feesEarnedSol||0),0);
-        const summary=computeVaultSummary(v);
-        strategyBenchmarks[id]={controlGroupFrozen:summary.controlGroupFrozen,benchmarks:summary.benchmarks};
-        vaults[id]={
-          cashSol:v.cashSol,realizedPnlSol:v.realizedPnlSol,totalFeesEarnedSol:v.totalFeesEarnedSol,
-          archivedClosedFeesSol:(v.archivedClosedFeesSol||0)+prunedFees,
-          totalGasSimulatedSol:v.totalGasSimulatedSol,totalSwapSlippageSol:v.totalSwapSlippageSol,
-          totalRebalances:v.totalRebalances,interceptedTxCount:v.interceptedTxCount,
-          peakNavSol:v.peakNavSol,maxDrawdownPct:v.maxDrawdownPct,
-          cooldownPools:Object.fromEntries(v.cooldownPools.entries()),activeBots:[...v.activeBots.values()],
-          closedBotHistory:savedClosed,sparkline:v.sparkline.slice(-120)
-        };
+  async function persistCp(force = false) {
+    if (!logger || (!force && Date.now() - lastCpAt < 25000)) return
+    lastCpAt = Date.now()
+    try {
+      const [vs, sb] = [{}, {}]
+      for (const [id, v] of vaults.entries()) {
+        const sum = vaultSummary(v)
+        sb[id] = { controlGroupFrozen: sum.controlGroupFrozen, benchmarks: sum.benchmarks }
+        const tailFees = v.closedBotHistory.slice(50).reduce((s, c) => s + (c?.feesEarnedSol || 0), 0)
+        vs[id] = {
+          ...Object.fromEntries(CP_KEYS.map(k => [k, v[k]])),
+          archivedClosedFeesSol: (v.archivedClosedFeesSol || 0) + tailFees,
+          cooldownPools: Object.fromEntries(v.cooldownPools), activeBots: [...v.activeBots.values()],
+          closedBotHistory: v.closedBotHistory.slice(0, 50), sparkline: v.sparkline.slice(-120),
+        }
       }
       await logger.saveCheckpoint({
-        arenaSchemaVersion:ARENA_SCHEMA_VERSION,strategyVersion:STRATEGY_VERSION,accountingStandard:ACCOUNTING_STANDARD,
-        startedAt,fidelityMetrics,strategyBenchmarks,vaults,
-        portfolioCurve:portfolioCurve.slice(-240),decisionFeed:decisionFeed.slice(0,80),interceptedReceipts:interceptedReceipts.slice(0,60)
-      });
-    }catch{}
+        arenaSchemaVersion: 3, strategyVersion: STRATEGY_VERSION, accountingStandard: ACCOUNTING_STANDARD, startedAt,
+        fidelityMetrics: fidelity, strategyBenchmarks: sb, vaults: vs, portfolioCurve: curve.slice(-240),
+        decisionFeed: feed.slice(0, 80), interceptedReceipts: rxList.slice(0, 60),
+      })
+    } catch {}
   }
 
-  async function restoreCheckpoint(){
-    if(!logger)return false;
-    const cp=await logger.loadCheckpoint();
-    if(!cp||cp.arenaSchemaVersion!==ARENA_SCHEMA_VERSION||cp.accountingStandard!==ACCOUNTING_STANDARD||!cp.vaults||cp.strategyVersion!==STRATEGY_VERSION)return false;
-    startedAt=cp.startedAt||Date.now();
-    if(cp.fidelityMetrics&&typeof cp.fidelityMetrics==='object'){
-      for(const k of ['meteoraScanCycles','mainnetRpcEvaluations','rpcBatchCoalescedCalls','toxicFlowInterceptions','onchainBroadcastCount','emptyBinCrossingsIgnored']){
-        if(Number.isFinite(cp.fidelityMetrics[k]))fidelityMetrics[k]=cp.fidelityMetrics[k];
-      }
-      for(const k of ['staleArchiveFallbackUsed','syntheticLiquidityBailoutUsed']){
-        if(typeof cp.fidelityMetrics[k]==='boolean')fidelityMetrics[k]=cp.fidelityMetrics[k];
-      }
-    }
-    let restoredBots=0;
-    for(const spec of STRATEGY_SPECS){
-      const sv=cp.vaults[spec.id],v=strategyVaults.get(spec.id);if(!sv||!v)continue;
-      Object.assign(v,{
-        cashSol:sv.cashSol??spec.initialVaultSol,realizedPnlSol:sv.realizedPnlSol||0,
-        totalFeesEarnedSol:sv.totalFeesEarnedSol||0,archivedClosedFeesSol:sv.archivedClosedFeesSol||0,
-        totalGasSimulatedSol:sv.totalGasSimulatedSol||0,totalSwapSlippageSol:sv.totalSwapSlippageSol||0,
-        totalRebalances:sv.totalRebalances||0,interceptedTxCount:sv.interceptedTxCount||0,
-        peakNavSol:sv.peakNavSol||spec.initialVaultSol,maxDrawdownPct:sv.maxDrawdownPct||0
-      });
-      v.cooldownPools.clear();
-      for(const [p,cd] of Object.entries(sv.cooldownPools??{}))if(cd?.untilMs>Date.now())v.cooldownPools.set(p,cd);
-      v.activeBots.clear();
-      for(const b of sv.activeBots??[])if(b?.pool&&b?.mintY!==METEORA_SOL_REF_USDC){
-        if(!Number.isFinite(b.earnedFeesSol))b.earnedFeesSol=Number.isFinite(b.unclaimedFeeSol)?b.unclaimedFeeSol:0;
-        if(!Number.isFinite(b.carryoverX))b.carryoverX=0;
-        if(!Number.isFinite(b.carryoverY))b.carryoverY=0;
-        v.activeBots.set(b.pool,b);restoredBots++;
-      }
-      v.closedBotHistory.splice(0,v.closedBotHistory.length,...(sv.closedBotHistory??[]));
-      v.sparkline.splice(0,v.sparkline.length,...(sv.sparkline??[]));
-    }
-    portfolioCurve.splice(0,portfolioCurve.length,...(cp.portfolioCurve??[]));
-    decisionFeed.splice(0,decisionFeed.length,...(cp.decisionFeed??[]));
-    interceptedReceipts.splice(0,interceptedReceipts.length,...(cp.interceptedReceipts??[]));
-    pushThought('BRAIN','纯SOL本位断点恢复','SYSTEM',`已从磁盘恢复五大纯 Meme (*/SOL) 策略金库及 ${restoredBots} 个在途影子 LP 仓位`);
-    return true;
-  }
-
-  async function getMemoizedTrendFeatures(pool,market){
-    const memoKey=`${pool}:${market.slot}`,hit=tickCandleMemo.get(memoKey);
-    if(hit)return hit;
-    const trail=priceTrails.get(pool)??[];
-    if(!trail.length||trail[trail.length-1].slot!==market.slot){
-      trail.push({t:market.receivedAt,price:market.activePrice,slot:market.slot});
-      if(trail.length>40)trail.shift();
-      if(priceTrails.has(pool))priceTrails.delete(pool);
-      priceTrails.set(pool,trail);
-      while(priceTrails.size>96)priceTrails.delete(priceTrails.keys().next().value);
-    }
-    let returns=[],fromCandles=false;
-    try{
-      const candles=(await fetchCandles(pool,'5m',market))?.candles??[];
-      for(let i=1;i<candles.length;i++)if(candles[i-1].close>0&&candles[i].close>0)returns.push(Math.log(candles[i].close/candles[i-1].close));
-      if(returns.length>=3)fromCandles=true;
-    }catch{}
-    let volScale=1;
-    if(!fromCandles&&trail.length>=2){
-      returns=[];let dtSum=0,dtCnt=0;
-      for(let i=1;i<trail.length;i++){
-        if(trail[i-1].price>0&&trail[i].price>0)returns.push(Math.log(trail[i].price/trail[i-1].price));
-        const dt=((trail[i].t||0)-(trail[i-1].t||0))/1000;
-        if(dt>=2){dtSum+=dt;dtCnt++;}
-      }
-      if(dtCnt>0)volScale=Math.min(12,Math.max(0.5,Math.sqrt(300/(dtSum/dtCnt))));
-    }
-    const recentRets=returns.slice(-12),netTrend=recentRets.reduce((s,r)=>s+r,0),absSum=recentRets.reduce((s,r)=>s+Math.abs(r),0);
-    const efficiency=absSum>1e-9?Math.abs(netTrend)/absSum:0,stepDrop=recentRets.length?Math.min(...recentRets):0;
-    const volatilityPct=recentRets.length?Math.sqrt(recentRets.reduce((s,r)=>s+r*r,0)/recentRets.length)*volScale*100:0.8;
-    const out={netTrend,absSum,efficiency,stepDrop,volatilityPct,fromCandles};
-    tickCandleMemo.set(memoKey,out);
-    return out;
-  }
-
-  function computeExpectedNetEvDaily({cand,market,halfWidthBins,volatilityPct,isSingleSidedSol,askRecovery=false,dynamicFeeHarvest=false}){
-    const sigma5m=Math.max(0.0005,(Number(volatilityPct)||0)/100);
-    const sigmaDay=Math.min(3.5,sigma5m*Math.sqrt(288));
-    const halfWidthFrac=Math.max(1,halfWidthBins)*(Math.max(1,market.binStep)/10000);
-    const binCount=isSingleSidedSol?Math.max(1,halfWidthBins):Math.max(2,halfWidthBins*2+1);
-    const lvrDaily=((sigmaDay*sigmaDay)/(4*halfWidthFrac))*(isSingleSidedSol?2:1);
-    const liveDailyRatio=Math.max(0,(cand.pulseDailyYieldPct||cand.feeTvl24hPct||0)/100);
-    const concMult=Math.min(3.5,Math.max(1.0,((cand.tvl||0)>=250000?36:24)/Math.max(4,binCount)));
-    const protoKeep=1-Math.min(0.5,(market.feeParams?.protocolShare??500)/10000);
-    const baseFeeBps=Number(market.feeParams?.baseFeeBps)||0,totalFeeBps=Number(market.feeParams?.totalFeeBps)||0;
-    const varFeeBps=Math.max(0,totalFeeBps-baseFeeBps);
-    const dynFeeScale=dynamicFeeHarvest?Math.min(1.75,1.0+(varFeeBps*0.15)/Math.max(1,baseFeeBps||market.binStep||10)):1.0;
-    const feeDaily=liveDailyRatio*concMult*protoKeep*(isSingleSidedSol?0.5:1.0)*dynFeeScale;
-    const rebsPerDay=Math.min(48,(sigmaDay/halfWidthFrac)**2);
-    const effRebFeeBps=dynamicFeeHarvest?(baseFeeBps||market.binStep||10):(totalFeeBps||market.binStep||10);
-    const feeFrac=Math.max(0,effRebFeeBps/10000);
-    const rebCostDaily=rebsPerDay*feeFrac*(isSingleSidedSol?(askRecovery?0.15:0.5):0.5);
-    const netEvDaily=feeDaily-lvrDaily-rebCostDaily;
-    return {
-      feeDailyPct:feeDaily*100,lvrDailyPct:lvrDaily*100,rebCostDailyPct:rebCostDaily*100,
-      netEvDailyPct:netEvDaily*100,positiveEv:netEvDaily>0
-    };
-  }
-
-  async function evaluate6LayerAdmission(spec,cand,market,sleeveOverride=null){
-    const isDynHarvest=Boolean(spec.dynamicFeeHarvest||sleeveOverride==='ALPHA_BOOST');
-    const baseFlags={zeroSwapSkew:Boolean(spec.zeroSwapSkew||sleeveOverride==='CORE_ARB'),volumeDecayExit:Boolean(spec.volumeDecayExit||sleeveOverride==='PULSE_SNIPER'),dynamicFeeHarvest:isDynHarvest,maxTtlMs:sleeveOverride==='PULSE_SNIPER'?3600000:(Number(spec.maxTtlMs)||0)};
-    if(market.mintY!==WSOL_MINT||market.mintX===WSOL_MINT){
-      return {admitted:false,regime:'NON_SOL_QUOTE_BLOCKED',volatilityPct:0,efficiency:0,netTrendPct:0,...baseFlags,reason:'非纯 */SOL 计价池，已按纯 SOL 本位规则硬拦截'};
-    }
-    const assetTier=cand.assetTier||classifyAssetTier({symbolX:cand.symbolX,mintX:market.mintX,tvl:cand.tvl,binStep:market.binStep,holders:cand.holders,marketCap:cand.marketCap});
-    if(assetTier==='NON_MEME'||NON_MEME_SYMBOLS.has(String(cand.symbolX||'').toUpperCase())||NON_MEME_MINTS.has(market.mintX)){
-      return {admitted:false,regime:'NON_MEME_BLOCKED',volatilityPct:0,efficiency:0,netTrendPct:0,...baseFlags,reason:'非 Meme 资产（大币/LST/稳定币），纯 Meme 赛马场硬拦截'};
-    }
-    const {netTrend,absSum,efficiency,stepDrop,volatilityPct,fromCandles}=await getMemoizedTrendFeatures(cand.pool,market);
-    const micro=updatePoolCausalEngine(cand,market);
-    const exitSolDepth=marketExitDepthSol(market),totalPoolSolSide=market.totalPoolY||0;
-    if(exitSolDepth<spec.minExitSol&&totalPoolSolSide<spec.minExitSol){
-      return {admitted:false,regime:'SHALLOW_EXIT',volatilityPct,efficiency,netTrendPct:netTrend*100,...baseFlags,reason:`[${spec.shortLabel}] SOL 退出深度 ${exitSolDepth.toFixed(3)} SOL < ${spec.minExitSol} SOL`};
-    }
-    if(stepDrop < -0.18||(netTrend < -0.25&&efficiency>0.68)){
-      return {admitted:false,regime:'STRESS_DUMP',volatilityPct,efficiency,netTrendPct:netTrend*100,...baseFlags,reason:`M02 暴跌毒流门禁拦截 (累计 ${(netTrend*100).toFixed(1)}%, 效率 ${efficiency.toFixed(2)})`};
-    }
-    const engFlags=micro?.engineAnalysis?.flags??[];
-    const hasToxicBid=!spec.controlGroupFrozen&&(micro?.toxicBid||engFlags.includes('TOXIC_BID'));
-    const hasSlowBleed=!spec.controlGroupFrozen&&engFlags.includes('SLOW_BLEED_STRESS');
-    if(hasToxicBid){
-      const toxKey=`${cand.pool}:${market.slot}`;
-      if(!toxicLoggedSlots.has(toxKey)){
-        toxicLoggedSlots.add(toxKey);
-        if(toxicLoggedSlots.size>256)toxicLoggedSlots.delete(toxicLoggedSlots.values().next().value);
-        fidelityMetrics.toxicFlowInterceptions++;
-      }
-      const mkBps=micro?.proxyMarkout?.bid?.bps;
-      return {admitted:false,regime:'TOXIC_BID_DEFENSE',volatilityPct,efficiency,netTrendPct:netTrend*100,...baseFlags,reason:`[${spec.shortLabel}] M02 30s 链上累加器毒流门禁拦截 (Markout ${Number.isFinite(mkBps)?mkBps.toFixed(1):'-35'}bps)`};
-    }
-    if(hasSlowBleed&&!spec.allowDowntrend){
-      return {admitted:false,regime:'SLOW_BLEED_DEFENSE',volatilityPct,efficiency,netTrendPct:netTrend*100,...baseFlags,reason:`[${spec.shortLabel}] 六层因果引擎识别 30m 慢性阴跌失血 (SLOW_BLEED_STRESS)`};
-    }
-    const engAction=micro?.engineAnalysis?.action?.type,engReason=micro?.engineAnalysis?.reason;
-    const isWarmupOnly=engFlags.includes('REGIME_WARMUP_PROVISIONAL')||['WARMUP_OR_INSUFFICIENT_FEATURES','DEAD_RANGE_HOLD_OR_WAIT','REFERENCE_UNAVAILABLE'].includes(engReason);
-    const isGenericMarginOnly=(engReason==='BASELINE_WINS_OR_MARGIN'||engReason==='BASELINE_UNAVAILABLE_NO_DEPLOYMENT')&&engFlags.length===0&&micro?.engineAnalysis?.regime!=='STRESS';
-    if(!spec.controlGroupFrozen&&(micro?.engineObsCount??0)>=3&&engAction==='NO_LP'&&!isWarmupOnly&&!isGenericMarginOnly){
-      return {admitted:false,regime:'ENGINE_NO_LP_VETO',volatilityPct,efficiency,netTrendPct:netTrend*100,...baseFlags,reason:`[${spec.shortLabel}] 六层因果引擎否决入场 (${engReason||'NO_LP'})`};
-    }
-    const baseFeeBps=Number(market.feeParams?.baseFeeBps)||0,varFeeBps=Number(market.feeParams?.variableFeeBps)||0,totalFeeBps=Number(market.feeParams?.totalFeeBps)||(baseFeeBps+varFeeBps);
-    if(isDynHarvest&&(baseFeeBps>120||varFeeBps<Math.max(35,baseFeeBps*0.5)||totalFeeBps>380)){
-      return {admitted:false,regime:'NO_DYNAMIC_FEE_WINDOW',volatilityPct,efficiency,netTrendPct:netTrend*100,...baseFlags,reason:`[${spec.shortLabel}] 无 Meteora 动态波动费窗口 (base=${baseFeeBps.toFixed(1)}bps, var=${varFeeBps.toFixed(1)}bps, total=${totalFeeBps.toFixed(1)}bps)`};
-    }
-    const sigma5m=Math.max(0.0005,volatilityPct/100);
-    const W_target=Math.max(0.025,Math.min(0.12,sigma5m*Math.sqrt(36)));
-    const volBaseHalf=Math.max(4,Math.min(30,Math.round(W_target/(Math.max(1,market.binStep)/10000))));
-    const passiveBaseHalf=Math.max(4,Math.min(30,Math.round(450/Math.max(1,market.binStep))));
-    const isVolTargeted=Boolean(spec.zeroSwapSkew||sleeveOverride==='CORE_ARB');
-    let regime='HEALTHY_RANGE',baseHalf=isVolTargeted?volBaseHalf:passiveBaseHalf;
-    let halfWidth=Math.max(3,Math.min(33,Math.round(baseHalf*spec.widthScale))),shape='curve';
-    if(efficiency>0.58&&netTrend>0.04){regime='UPTREND';shape=spec.id==='aggressive'?'spot':'bid_ask';halfWidth=Math.min(isVolTargeted?30:26,halfWidth+2);}
-    else if((efficiency>0.52&&netTrend < -0.025)||netTrend < -0.045){regime='DOWNTREND_DEFENSIVE';shape='bid_ask';halfWidth=Math.min(isVolTargeted?30:28,halfWidth+3);}
-    else if(fromCandles&&absSum<0.015){regime='TIGHT_RANGE';shape=spec.id==='aggressive'?'spot':'curve';halfWidth=Math.max(isVolTargeted?4:3,Math.round(halfWidth*0.8));}
-    else shape=spec.id==='conservative'?'curve':spec.id==='aggressive'?'spot':cand.turnover24h>6?'spot':'curve';
-
-    const engSel=!spec.controlGroupFrozen&&micro?.interSlotCount>=2&&micro?.engineAnalysis?.selected?.feasible?micro.engineAnalysis.selected:null;
-    const engShape=engSel?.action?.spec?.shape;
-    if(engShape&&['spot','curve','bid_ask','hybrid'].includes(engShape)&&regime!=='DOWNTREND_DEFENSIVE')shape=engShape;
-
-    const liveYieldPct=cand.pulseDailyYieldPct||cand.feeTvl24hPct;
-    if(spec.isPortfolioCombo){
-      const role=sleeveOverride||'CORE_ARB';
-      if(role==='PULSE_SNIPER'||role==='ALPHA_BOOST'){
-        const isPulse=role==='PULSE_SNIPER';
-        if(isPulse&&!(liveYieldPct>=15&&(cand.pulseAccel??1)>=1.0&&(cand.baseFeePct??0)<=2.2)){
-          return {
-            admitted:false,regime:'NO_PULSE_BURST',shape:'spot',singleSidedSol:true,sleeveRole:role,sleeveLabel:'新狗波峰翼',
-            zeroSwapSkew:false,volumeDecayExit:true,dynamicFeeHarvest:false,maxTtlMs:3600000,
-            volatilityPct,efficiency,netTrendPct:netTrend*100,
-            reason:`[组合·新狗波峰翼] 脉冲条件未达标 (日化${liveYieldPct.toFixed(1)}%, 加速${(cand.pulseAccel??1).toFixed(2)}x, baseFee ${(cand.baseFeePct??0).toFixed(2)}%)`
-          };
+  async function restoreCp() {
+    const cp = await logger?.loadCheckpoint()
+    if (!cp || cp.arenaSchemaVersion !== 3 || cp.accountingStandard !== ACCOUNTING_STANDARD ||
+      !cp.vaults || cp.strategyVersion !== STRATEGY_VERSION) return false
+    startedAt = cp.startedAt || Date.now()
+    if (cp.fidelityMetrics && typeof cp.fidelityMetrics === 'object') {
+      for (const [k, v] of Object.entries(cp.fidelityMetrics)) {
+        if ((k in fidelity) && (typeof fidelity[k] === 'boolean' ? typeof v === 'boolean' : Number.isFinite(v))) {
+          fidelity[k] = v
         }
-        const ladderBins=Math.max(4,Math.min(16,Math.round(480/Math.max(10,market.binStep))));
-        const loBin=market.activeId-ladderBins,hiBin=market.activeId-1;
-        const singleSolShape=enableAskRecovery?'bid_ask':'spot';
-        const ev=computeExpectedNetEvDaily({cand,market,halfWidthBins:ladderBins,volatilityPct,isSingleSidedSol:true,askRecovery:enableAskRecovery,dynamicFeeHarvest:!isPulse});
-        const trendAdmitted=regime!=='DOWNTREND_DEFENSIVE',admitted=trendAdmitted&&ev.positiveEv;
-        const outRegime=!trendAdmitted?regime:(!ev.positiveEv?'NO_LP_NEGATIVE_EV':regime);
-        const sleeveLabel=isPulse?'新狗波峰翼':'动态波动费翼';
+      }
+    }
+    for (const s of STRATEGY_SPECS) {
+      const [sv, v] = [cp.vaults[s.id], vaults.get(s.id)]
+      if (!sv || !v) continue
+      for (const k of CP_KEYS) v[k] = k === 'cashSol' || k === 'peakNavSol' ? (sv[k] ?? s.initialVaultSol) : (sv[k] || 0)
+      v.cooldownPools.clear()
+      for (const [p, cd] of Object.entries(sv.cooldownPools ?? {})) if (cd?.untilMs > Date.now()) v.cooldownPools.set(p, cd)
+      v.activeBots.clear()
+      for (const b of sv.activeBots ?? []) {
+        if (b?.pool && b?.mintY !== USDC) {
+          v.activeBots.set(b.pool, {
+            ...b, earnedFeesSol: Number.isFinite(b.earnedFeesSol) ? b.earnedFeesSol : (b.unclaimedFeeSol || 0),
+            carryoverX: Number.isFinite(b.carryoverX) ? b.carryoverX : 0,
+            carryoverY: Number.isFinite(b.carryoverY) ? b.carryoverY : 0,
+          })
+        }
+      }
+      v.closedBotHistory.splice(0, v.closedBotHistory.length, ...(sv.closedBotHistory ?? []))
+      v.sparkline.splice(0, v.sparkline.length, ...(sv.sparkline ?? []))
+    }
+    curve.splice(0, curve.length, ...(cp.portfolioCurve ?? []))
+    feed.splice(0, feed.length, ...(cp.decisionFeed ?? []))
+    rxList.splice(0, rxList.length, ...(cp.interceptedReceipts ?? []))
+    return true
+  }
+
+  async function getTrend(pool, m) {
+    const [mk, hit] = [`${pool}:${m.slot}`, candleMemo.get(`${pool}:${m.slot}`)]
+    if (hit) return hit
+    const tr = trails.get(pool) ?? []
+    if (!tr.length || tr[tr.length - 1].slot !== m.slot) {
+      pushCap(tr, { t: m.receivedAt, price: m.activePrice, slot: m.slot }, 40)
+      setBounded(trails, pool, tr, 96)
+    }
+    let [rets, fromC, vScale] = [[], false, 1]
+    try {
+      const cs = (await fetchCandles(pool, '5m', m))?.candles ?? []
+      for (let i = 1; i < cs.length; i++) {
+        if (cs[i - 1].close > 0 && cs[i].close > 0) rets.push(Math.log(cs[i].close / cs[i - 1].close))
+      }
+      fromC = rets.length >= 3
+    } catch {}
+    if (!fromC && tr.length >= 2) {
+      rets = []
+      let [dtS, dtC] = [0, 0]
+      for (let i = 1; i < tr.length; i++) {
+        if (tr[i - 1].price > 0 && tr[i].price > 0) rets.push(Math.log(tr[i].price / tr[i - 1].price))
+        const dt = ((tr[i].t || 0) - (tr[i - 1].t || 0)) / 1000
+        if (dt >= 2) [dtS, dtC] = [dtS + dt, dtC + 1]
+      }
+      if (dtC > 0) vScale = Math.min(12, Math.max(0.5, Math.sqrt(300 / (dtS / dtC))))
+    }
+    const r = rets.slice(-12)
+    const [netTrend, absSum] = [r.reduce((s, x) => s + x, 0), r.reduce((s, x) => s + Math.abs(x), 0)]
+    const out = {
+      netTrend, absSum, efficiency: absSum > 1e-9 ? Math.abs(netTrend) / absSum : 0,
+      stepDrop: r.length ? Math.min(...r) : 0, fromCandles: fromC,
+      volatilityPct: r.length ? Math.sqrt(r.reduce((s, x) => s + x * x, 0) / r.length) * vScale * 100 : 0.8,
+    }
+    candleMemo.set(mk, out)
+    return out
+  }
+
+  function calcNetEv({ cand, market, hw, volPct, singleSol, askRec = false, dynHarv = false }) {
+    const sigD = Math.min(3.5, Math.max(0.0005, (Number(volPct) || 0) / 100) * Math.sqrt(288))
+    const [hwF, bins] = [Math.max(1, hw) * (Math.max(1, market.binStep) / 10000),
+      singleSol ? Math.max(1, hw) : Math.max(2, hw * 2 + 1)]
+    const [lvr, conc] = [((sigD * sigD) / (4 * hwF)) * (singleSol ? 2 : 1),
+      Math.min(3.5, Math.max(1.0, ((cand.tvl || 0) >= 250000 ? 36 : 24) / Math.max(4, bins)))]
+    const keep = 1 - Math.min(0.5, (market.feeParams?.protocolShare ?? 500) / 10000)
+    const [bf, tf] = [Number(market.feeParams?.baseFeeBps) || 0, Number(market.feeParams?.totalFeeBps) || 0]
+    const dScale = dynHarv ? Math.min(1.75, 1.0 + (Math.max(0, tf - bf) * 0.15) / Math.max(1, bf || market.binStep || 10)) : 1.0
+    const feeD = Math.max(0, (cand.pulseDailyYieldPct || cand.feeTvl24hPct || 0) / 100) * conc * keep * (singleSol ? 0.5 : 1.0) * dScale
+    const rebRate = Math.max(0, (dynHarv ? bf || market.binStep || 10 : tf || market.binStep || 10) / 10000)
+    const rebD = Math.min(48, (sigD / hwF) ** 2) * rebRate * (singleSol && askRec ? 0.15 : 0.5)
+    return {
+      feeDailyPct: feeD * 100, lvrDailyPct: lvr * 100, rebCostDailyPct: rebD * 100,
+      netEvDailyPct: (feeD - lvr - rebD) * 100, positiveEv: feeD - lvr - rebD > 0,
+    }
+  }
+
+  async function evalAdmission(spec, cand, m, sleeve = null) {
+    const dynHarv = Boolean(spec.dynamicFeeHarvest || sleeve === 'ALPHA_BOOST')
+    const baseF = {
+      zeroSwapSkew: Boolean(spec.zeroSwapSkew || sleeve === 'CORE_ARB'),
+      volumeDecayExit: Boolean(spec.volumeDecayExit || sleeve === 'PULSE_SNIPER'),
+      dynamicFeeHarvest: dynHarv, maxTtlMs: sleeve === 'PULSE_SNIPER' ? 3600000 : (Number(spec.maxTtlMs) || 0),
+    }
+    const block = (regime, reason, extra = {}) => ({
+      admitted: false, regime, volatilityPct: 0, efficiency: 0, netTrendPct: 0, ...baseF, reason, ...extra,
+    })
+    if (m.mintY !== WSOL || m.mintX === WSOL) return block('NON_SOL_QUOTE_BLOCKED', '非纯 */SOL 计价池')
+    if (unsafeT22(m)) return block('TOKEN_2022_RISK_BLOCKED', 'Token-2022 高危扩展拦截')
+    const tier = cand.assetTier || classifyAssetTier({
+      symbolX: cand.symbolX, mintX: m.mintX, tvl: cand.tvl, binStep: m.binStep,
+      holders: cand.holders, marketCap: cand.marketCap,
+    })
+    if (tier === 'NON_MEME') return block('NON_MEME_BLOCKED', '非 Meme 资产硬拦截')
+    const { netTrend, absSum, efficiency, stepDrop, volatilityPct, fromCandles } = await getTrend(cand.pool, m)
+    const [micro, depth, trendEx] = [updateCausal(cand, m), exitDepthSol(m),
+      { volatilityPct, efficiency, netTrendPct: netTrend * 100 }]
+    if (depth < spec.minExitSol && (m.totalPoolY || 0) < spec.minExitSol) return block('SHALLOW_EXIT', 'SOL 退出深度不足', trendEx)
+    if (stepDrop < -0.18 || (netTrend < -0.25 && efficiency > 0.68)) return block('STRESS_DUMP', 'M02 暴跌毒流拦截', trendEx)
+    const flags = micro?.engineAnalysis?.flags ?? []
+    if (!spec.controlGroupFrozen && (micro?.toxicBid || flags.includes('TOXIC_BID'))) {
+      const tk = `${cand.pool}:${m.slot}`
+      if (!toxSlots.has(tk)) {
+        toxSlots.add(tk)
+        if (toxSlots.size > 256) toxSlots.delete(toxSlots.values().next().value)
+        fidelity.toxicFlowInterceptions++
+      }
+      return block('TOXIC_BID_DEFENSE', 'M02 30s 毒流门禁拦截', trendEx)
+    }
+    if (!spec.controlGroupFrozen && flags.includes('SLOW_BLEED_STRESS') && !spec.allowDowntrend) {
+      return block('SLOW_BLEED_DEFENSE', '慢性阴跌拦截', trendEx)
+    }
+    const [ea, er] = [micro?.engineAnalysis?.action?.type, micro?.engineAnalysis?.reason]
+    const ignoreNoLp = flags.includes('REGIME_WARMUP_PROVISIONAL') ||
+      ['WARMUP_OR_INSUFFICIENT_FEATURES', 'DEAD_RANGE_HOLD_OR_WAIT', 'REFERENCE_UNAVAILABLE'].includes(er) ||
+      ((er === 'BASELINE_WINS_OR_MARGIN' || er === 'BASELINE_UNAVAILABLE_NO_DEPLOYMENT') &&
+        !flags.length && micro?.engineAnalysis?.regime !== 'STRESS')
+    if (!spec.controlGroupFrozen && (micro?.obsCnt ?? 0) >= 3 && ea === 'NO_LP' && !ignoreNoLp) {
+      return block('ENGINE_NO_LP_VETO', '因果引擎否决入场', trendEx)
+    }
+    const [bf, vf] = [Number(m.feeParams?.baseFeeBps) || 0, Number(m.feeParams?.variableFeeBps) || 0]
+    const tf = Number(m.feeParams?.totalFeeBps) || bf + vf
+    if (dynHarv && (bf > 120 || vf < Math.max(35, bf * 0.5) || tf > 380)) {
+      return block('NO_DYNAMIC_FEE_WINDOW', '无动态波动费窗口', trendEx)
+    }
+    const wTgt = Math.max(0.025, Math.min(0.12, Math.max(0.0005, volatilityPct / 100) * Math.sqrt(36)))
+    const [volHw, pasHw, isVolTgt] = [
+      Math.max(4, Math.min(30, Math.round(wTgt / (Math.max(1, m.binStep) / 10000)))),
+      Math.max(4, Math.min(30, Math.round(450 / Math.max(1, m.binStep)))),
+      Boolean(spec.zeroSwapSkew || sleeve === 'CORE_ARB'),
+    ]
+    let [regime, hw, shape] = ['HEALTHY_RANGE', Math.max(3, Math.min(33, Math.round((isVolTgt ? volHw : pasHw) * spec.widthScale))), 'curve']
+    if (efficiency > 0.58 && netTrend > 0.04) {
+      regime = 'UPTREND'; shape = spec.id === 'aggressive' ? 'spot' : 'bid_ask'
+      hw = Math.min(isVolTgt ? 30 : 26, hw + 2)
+    } else if ((efficiency > 0.52 && netTrend < -0.025) || netTrend < -0.045) {
+      regime = 'DOWNTREND_DEFENSIVE'; shape = 'bid_ask'; hw = Math.min(isVolTgt ? 30 : 28, hw + 3)
+    } else if (fromCandles && absSum < 0.015) {
+      regime = 'TIGHT_RANGE'; shape = spec.id === 'aggressive' ? 'spot' : 'curve'
+      hw = Math.max(isVolTgt ? 4 : 3, Math.round(hw * 0.8))
+    } else shape = spec.id === 'conservative' ? 'curve' : spec.id === 'aggressive' ? 'spot' : cand.turnover24h > 6 ? 'spot' : 'curve'
+    const engSel = !spec.controlGroupFrozen && micro?.interSlotCount >= 2 && micro?.engineAnalysis?.selected?.feasible
+      ? micro.engineAnalysis.selected : null
+    if (['spot', 'curve', 'bid_ask', 'hybrid'].includes(engSel?.action?.spec?.shape) && regime !== 'DOWNTREND_DEFENSIVE') {
+      shape = engSel.action.spec.shape
+    }
+    const [liveY, role] = [cand.pulseDailyYieldPct || cand.feeTvl24hPct, spec.isPortfolioCombo ? (sleeve || 'CORE_ARB') : null]
+    if (role === 'PULSE_SNIPER' && !(liveY >= 15 && (cand.pulseAccel ?? 1) >= 1.0 && (cand.baseFeePct ?? 0) <= 2.2)) {
+      return block('NO_PULSE_BURST', '脉冲未达标', { singleSidedSol: true, sleeveRole: role, sleeveLabel: '新狗波峰翼', ...trendEx })
+    }
+    if (role === 'CORE_ARB' && tier !== 'MEME_VETERAN') {
+      return block('NON_VETERAN_FOR_CORE', '仅准入 MEME_VETERAN', { sleeveRole: role, sleeveLabel: '老狗偏斜核', ...trendEx })
+    }
+    const sSol = role ? role !== 'CORE_ARB' : Boolean(spec.singleSidedSol)
+    const effHw = sSol ? Math.max(4, Math.min(16, Math.round(480 / Math.max(10, m.binStep)))) : (role === 'CORE_ARB' ? volHw : hw)
+    const effShape = sSol ? (enableAskRecovery ? 'bid_ask' : 'spot') : shape
+    const ev = calcNetEv({ cand, market: m, hw: effHw, volPct: volatilityPct, singleSol: sSol, askRec: enableAskRecovery, dynHarv })
+    const tOk = role === 'CORE_ARB' ? regime !== 'DOWNTREND_DEFENSIVE' && netTrend > -0.04
+      : (regime !== 'DOWNTREND_DEFENSIVE' || spec.allowDowntrend)
+    const admitted = tOk && (spec.controlGroupFrozen || ev.positiveEv)
+    const outReg = !tOk ? regime : !admitted ? 'NO_LP_NEGATIVE_EV' : regime
+    const [loBin, hiBin] = sSol ? [m.activeId - effHw, m.activeId - 1] : [m.activeId - effHw, m.activeId + effHw]
+    return {
+      admitted, regime: outReg, shape: effShape, singleSidedSol: sSol, sleeveRole: role,
+      sleeveLabel: role === 'CORE_ARB' ? '老狗偏斜核' : role === 'PULSE_SNIPER' ? '新狗波峰翼'
+        : role === 'ALPHA_BOOST' ? '动态波动费翼' : null,
+      ...baseF, lowerBinId: loBin, upperBinId: hiBin, ...trendEx, evMetrics: ev,
+      layers: {
+        l1Depth: `[${spec.shortLabel}] #${m.activeId} · 深度 ${depth.toFixed(1)} SOL`, l2Regime: `${outReg} · ${tier}`,
+        l3Budget: sSol ? '100%纯SOL单边' : `分级配额 (${tier})`,
+        l4Forecast: `波动 ${volatilityPct.toFixed(2)}% · Fee ${ev.feeDailyPct.toFixed(2)}%/d`,
+        l5Utility: `${effShape.toUpperCase()} [${loBin}~${hiBin}]`, l6Ledger: '纯SOL本位 Q64 精确账本',
+      },
+      reason: admitted ? `[${spec.shortLabel}] ${effShape.toUpperCase()} [${loBin}~${hiBin}]` : `[${spec.shortLabel}] ${outReg}`,
+    }
+  }
+
+  async function scanGlobalPools(force = false) {
+    if (scanBusy || (!force && Date.now() - lastScanAt < 40000 && radarPools.length > 0)) return
+    scanBusy = true
+    try {
+      let raw = []
+      if (enableNetworkRpc) {
+        const urls = [
+          `${METEORA_API}/pools?page=1&page_size=80&sort_by=fee_24h:desc`,
+          `${METEORA_API}/pools?page=1&page_size=80&query=${WSOL}&sort_by=volume_24h:desc`,
+          `${METEORA_API}/pools?page=1&page_size=80&query=${WSOL}&sort_by=fee_30m:desc&filter_by=tvl%3E%3D5000`,
+          `${METEORA_API}/pools?page=1&page_size=80&query=${WSOL}&sort_by=fee_tvl_ratio_30m:desc&filter_by=tvl%3E%3D5000`,
+        ]
+        const res = await Promise.allSettled(urls.map(async u => {
+          const r = await fetcher(u, { signal: AbortSignal.timeout(8500), redirect: 'error' })
+          if (!r.ok) throw new Error('HTTP')
+          const p = await r.json()
+          return p?.data || p?.pairs || []
+        }))
+        for (const r of res) if (r.status === 'fulfilled') raw.push(...r.value)
+        if (raw.length) [rawPoolCache, fidelity.meteoraScanCycles] = [raw, fidelity.meteoraScanCycles + 1]
+        else raw = rawPoolCache
+      } else {
+        raw = (await listLocalPools()).filter(lp => !lp.symbolY || lp.symbolY === 'SOL').map(lp => ({
+          address: lp.pool, token_x: {
+            address: lp.mintX || '11111111111111111111111111111111', symbol: lp.symbolX || lp.pool.slice(0, 4),
+            decimals: 6, holders: lp.holders ?? 6000, market_cap: lp.marketCap ?? 6e6,
+          },
+          token_y: { address: WSOL, symbol: 'SOL', decimals: 9 }, tvl: lp.tvlUsd || 55000,
+          volume: { '24h': lp.volume24hUsd || 180000 }, fees: { '24h': lp.fees24hUsd || 620 },
+          bin_step: lp.binStep || 50, dynamic_fee_pct: (lp.dynamicFeeBps || 50) / 100, current_price: lp.activePrice || 0.001,
+        }))
+      }
+      const solRef = raw.filter(it => it?.token_x?.address === WSOL && it?.token_y?.address === USDC && Number(it.current_price) > 0)
+        .sort((a, b) => (Number(b.tvl) || 0) - (Number(a.tvl) || 0))[0]
+      if (solRef) apiSolUsd = Number(solRef.current_price)
+      const [seen, scored] = [new Set(), []]
+      for (const item of raw) {
+        if (!item?.address || seen.has(item.address)) continue
+        seen.add(item.address)
+        const bal = scorePoolCandidate(item, 'balanced')
+        if (!bal) continue
+        const allS = Object.fromEntries(STRATEGY_SPECS.map(s => [s.id, s.id === 'balanced' ? bal : scorePoolCandidate(item, s.id)]))
+        const f30 = Number(item.fees?.['30m']) || 0
+        const pDay = bal.tvl > 0 && f30 > 0 ? ((f30 * 48) / bal.tvl) * 100 : bal.feeTvl24hPct
+        const sb = Object.fromEntries(STRATEGY_SPECS.map(s => [s.id, allS[s.id]?.stage === 'QUALIFIED' ? allS[s.id].score : 0]))
+        const qr = Object.values(allS).find(x => x?.stage === 'QUALIFIED') || bal
+        scored.push({
+          ...qr, score: Math.max(qr.score || 0, ...Object.values(sb)),
+          holders: item.token_x?.holders ?? null, marketCap: item.token_x?.market_cap ?? null,
+          pulseDailyYieldPct: pDay, scoresByStrategy: sb, stage: qr.stage === 'QUALIFIED' ? 'QUALIFIED' : bal.stage,
+        })
+      }
+      scored.sort((a, b) => b.score - a.score)
+      const [prevMap, activeSet, picked] = [new Map(radarPools.map(p => [p.pool, p])), new Set(), new Map()]
+      for (const s of STRATEGY_SPECS) for (const p of vaults.get(s.id).activeBots.keys()) activeSet.add(p)
+      for (const p of scored) if (activeSet.has(p.pool) && picked.size < 45) picked.set(p.pool, p)
+      for (const tier of ['MEME_VETERAN', 'MEME_FRESH']) {
+        let n = 0
+        for (const p of scored) {
+          if (p.assetTier === tier && p.stage === 'QUALIFIED' && !picked.has(p.pool) && n < 12 && picked.size < 45) {
+            picked.set(p.pool, p)
+            n++
+          }
+        }
+      }
+      for (const p of scored) if (picked.size < 45 && !picked.has(p.pool)) picked.set(p.pool, p)
+      radarPools = [...picked.values()].sort((a, b) => b.score - a.score).map(p => {
+        primePoolHint?.(p.pool, p)
+        const [old, act] = [prevMap.get(p.pool), STRATEGY_SPECS.filter(s => vaults.get(s.id).activeBots.has(p.pool)).map(s => s.id)]
         return {
-          admitted,regime:outRegime,shape:singleSolShape,singleSidedSol:true,sleeveRole:role,sleeveLabel,
-          zeroSwapSkew:false,volumeDecayExit:isPulse,dynamicFeeHarvest:!isPulse,maxTtlMs:isPulse?3600000:0,
-          lowerBinId:loBin,upperBinId:hiBin,volatilityPct,efficiency,netTrendPct:netTrend*100,evMetrics:ev,
-          expectedFee4hSol:((liveYieldPct/100)/6)*3.2*1.4,cvar95Sol:Math.max(0.003,(volatilityPct/100)*0.7*3.2),utilitySol:engSel?.utility??0.02,
-          layers:{l1Depth:`[组合·${sleeveLabel}] #${market.activeId} (${market.binStep}bps) · 买盘深度 ${exitSolDepth.toFixed(1)} SOL`,l2Regime:`${outRegime} · ${isPulse?`30m脉冲 ${liveYieldPct.toFixed(2)}%/日`:`波动费 +${varFeeBps.toFixed(1)}bps`} · ${assetTier}`,l3Budget:`${sleeveLabel} 100%纯SOL (0开门税/0买币敞口)`,l4Forecast:`波动 ${volatilityPct.toFixed(2)}% · Fee ${ev.feeDailyPct.toFixed(2)}%/d vs LVR+Reb ${(ev.lvrDailyPct+ev.rebCostDailyPct).toFixed(2)}%/d`,l5Utility:`${singleSolShape.toUpperCase()} [${loBin}~${hiBin}] · ${isPulse?'5m缩量即撤+60mTTL':'波动费衰减即撤'}`,l6Ledger:'纯SOL本位三翼协同 + 宽度SOL现金盾'},
-          reason:!trendAdmitted?`[组合·${sleeveLabel}] 趋势转弱防守空仓`:(!ev.positiveEv?`[${spec.shortLabel}] 数学期望为负 (Fee ${ev.feeDailyPct.toFixed(2)}%/d <= LVR ${ev.lvrDailyPct.toFixed(2)}%/d + 调仓 ${ev.rebCostDailyPct.toFixed(2)}%/d)，默认 NO_LP 持有纯 SOL`:`[组合·${sleeveLabel}] 0税纯SOL [${loBin}~${hiBin}]`)
-        };
+          ...p, onChainSlot: old?.onChainSlot ?? null, exitDepthSol: old?.exitDepthSol ?? null,
+          regime: old?.regime ?? null, layers: old?.layers ?? null,
+          gateNote: old?.gateNote ?? p.rejectReason, activeStrategies: act, botActive: act.length > 0,
+        }
+      })
+      lastScanAt = Date.now()
+      radarStats = {
+        lastScanAt, totalScanned: seen.size, solOrientedCount: scored.length,
+        qualifiedCount: radarPools.filter(p => p.stage === 'QUALIFIED').length,
+        rpcProbedCount: radarPools.filter(p => p.onChainSlot).length,
+        activeBotCount: activeSet.size, distinctActivePools: activeSet.size,
       }
-      if(assetTier!=='MEME_VETERAN'){
-        return {
-          admitted:false,regime:'NON_VETERAN_FOR_CORE',shape:'curve',singleSidedSol:false,sleeveRole:'CORE_ARB',sleeveLabel:'老狗偏斜核',
-          zeroSwapSkew:true,volumeDecayExit:false,dynamicFeeHarvest:false,maxTtlMs:0,
-          volatilityPct,efficiency,netTrendPct:netTrend*100,
-          reason:`[组合·老狗偏斜核] 仅准入 MEME_VETERAN 老狗资产 (当前 ${assetTier})`
-        };
+    } finally { scanBusy = false }
+  }
+
+  function markBot(v, b, m) {
+    const prevSlot = b.lastSlot
+    const st = settlePositionBins(b, m, { onEmptyCrossed: () => { fidelity.emptyBinCrossingsIgnored++ } })
+    if (!st.skippedStale) {
+      b.accruedFeeX += st.addedFeeX; b.accruedFeeY += st.addedFeeYQuote
+      const dFee = st.addedFeeXQuote + st.addedFeeYQuote
+      b.earnedFeesSol = (b.earnedFeesSol || 0) + dFee
+      v.totalFeesEarnedSol += dFee
+      b.passiveFillCount += st.fills.length
+    }
+    const [cX, cY, isAsk] = [st.currentX, st.currentY, Boolean(b.singleSidedSol && b.askRecoveryMode)]
+    const inRng = b.singleSidedSol
+      ? (isAsk ? m.activeId >= b.lowerBinId - 3 && m.activeId <= b.upperBinId
+        : m.activeId >= b.lowerBinId && m.activeId <= b.upperBinId + 3)
+      : (m.activeId >= b.lowerBinId && m.activeId <= b.upperBinId)
+    if (inRng) [b.outOfRangeSince, b.economicHoldCount] = [null, 0]
+    else if (!b.outOfRangeSince) b.outOfRangeSince = Date.now()
+    Object.assign(b, {
+      currentX: cX, currentY: cY, inRange: inRng, lastSlot: m.slot, currentPrice: m.activePrice,
+      activeId: m.activeId, exitDepthSol: exitDepthSol(m), dynamicFeeBps: m.feeParams.totalFeeBps,
+    })
+    const [feeV, carV, liqV] = [b.accruedFeeX * m.activePrice + b.accruedFeeY,
+      (b.carryoverX || 0) * m.activePrice + (b.carryoverY || 0), cX * m.activePrice + cY]
+    b.unclaimedFeeMarkToMarketSol = feeV
+    b.unclaimedFeeSol = Number.isFinite(b.earnedFeesSol) ? b.earnedFeesSol : 0
+    let [exitC, baseC] = [CLOSE_GAS, CLOSE_GAS]
+    const totX = cX + b.accruedFeeX + (b.carryoverX || 0)
+    if (totX > 0 && m.activePrice > 0) {
+      const [ideal, sq] = [totX * m.activePrice, quoteSpotSwap(m, { side: 'SELL', amountIn: totX, slippageBps: 200 })]
+      if (sq.feasible && sq.amountOut > 0) {
+        b.infeasibleExitTicks = 0
+        const swC = Math.max(0, ideal - sq.amountOut)
+        const varFeeQ = Math.max(0, ((Number(m.feeParams?.variableFeeBps) || 0) / 10000) * sq.amountInUsed * m.activePrice)
+        exitC += swC + SWAP_GAS; baseC += Math.max(0, swC - varFeeQ) + SWAP_GAS
+      } else {
+        if (m.slot !== prevSlot) b.infeasibleExitTicks = (b.infeasibleExitTicks || 0) + 1
+        const bh = Math.min(ideal * 0.25, ideal * ((Number(m.feeParams?.baseFeeBps) || m.binStep || 50) + 500) / 10000)
+        const pen = b.infeasibleExitTicks >= 3 ? ideal : b.infeasibleExitTicks <= 1 ? bh
+          : Math.min(ideal * 0.6, Math.max(ideal * 0.4, bh * 2))
+        exitC += pen + SWAP_GAS; baseC = exitC
       }
-      const coreHalf=volBaseHalf;
-      const coreShape=engShape&&['spot','curve','bid_ask','hybrid'].includes(engShape)?engShape:'curve';
-      const ev=computeExpectedNetEvDaily({cand,market,halfWidthBins:coreHalf,volatilityPct,isSingleSidedSol:false});
-      const trendAdmitted=regime!=='DOWNTREND_DEFENSIVE'&&netTrend > -0.04,admitted=trendAdmitted&&ev.positiveEv;
-      const outRegime=!trendAdmitted?regime:(!ev.positiveEv?'NO_LP_NEGATIVE_EV':regime);
-      return {
-        admitted,regime:outRegime,shape:coreShape,singleSidedSol:false,sleeveRole:'CORE_ARB',sleeveLabel:'老狗偏斜核',
-        zeroSwapSkew:true,volumeDecayExit:false,dynamicFeeHarvest:false,maxTtlMs:0,
-        lowerBinId:market.activeId-coreHalf,upperBinId:market.activeId+coreHalf,volatilityPct,efficiency,netTrendPct:netTrend*100,evMetrics:ev,
-        expectedFee4hSol:((liveYieldPct/100)/6)*4.8*2.1,cvar95Sol:Math.max(0.004,(volatilityPct/100)*0.9*4.8),utilitySol:engSel?.utility??0.03,
-        layers:{l1Depth:`[组合·老狗偏斜核] #${market.activeId} (${market.binStep}bps) · 买盘深度 ${exitSolDepth.toFixed(1)} SOL`,l2Regime:`${outRegime} · 老狗波动目标定宽 W=${(W_target*100).toFixed(1)}% · 趋势 ${(netTrend*100).toFixed(2)}%`,l3Budget:`超配老狗偏斜核 (${assetTier}) · 零Swap库存偏斜`,l4Forecast:`聚拢 ±${coreHalf} 格 · Fee ${ev.feeDailyPct.toFixed(2)}%/d vs LVR+Reb ${(ev.lvrDailyPct+ev.rebCostDailyPct).toFixed(2)}%/d`,l5Utility:`${coreShape.toUpperCase()} [±${coreHalf}格] · 零滑点Ask/Bid切换 + SOL止损 ${spec.stopLossPct}%`,l6Ledger:'纯SOL本位零滑点偏斜 + 宽度SOL现金盾'},
-        reason:!trendAdmitted?'[组合·老狗偏斜核] 趋势偏弱观望':(!ev.positiveEv?`[${spec.shortLabel}] 数学期望为负 (Fee ${ev.feeDailyPct.toFixed(2)}%/d <= LVR ${ev.lvrDailyPct.toFixed(2)}%/d + 调仓 ${ev.rebCostDailyPct.toFixed(2)}%/d)，默认 NO_LP 持有纯 SOL`:`[组合·老狗偏斜核] ${coreShape.toUpperCase()} [±${coreHalf}格]`)
-      };
+    } else b.infeasibleExitTicks = 0
+    b.estExitCostSol = exitC
+    b.currentValueSol = Math.max(0, liqV + feeV + carV + (b.lockedRentSol || 0) - exitC)
+    b.solRatioPct = (cY / Math.max(1e-9, liqV)) * 100
+    b.pnlSol = b.currentValueSol - b.allocatedSol; b.pnlPct = (b.pnlSol / b.allocatedSol) * 100
+    b.peakPnlPct = Math.max(b.peakPnlPct ?? b.pnlPct, b.pnlPct)
+    const cb = Number.isFinite(b.costBasisSol) && b.costBasisSol > 0 ? b.costBasisSol : b.allocatedSol
+    const slPnl = Math.max(0, liqV + feeV + carV + (b.lockedRentSol || 0) - baseC) - b.allocatedSol
+    b.riskPnlPct = cb > 0 ? (((b.cumulativeRealizedSol || 0) + slPnl) / cb) * 100 : (slPnl / b.allocatedSol) * 100
+    b.miniSpectrum = buildMiniSpectrum(m, b)
+    b.sparkline = b.sparkline ?? []
+    if (!b.sparkline.length || b.sparkline[b.sparkline.length - 1].slot !== m.slot) {
+      pushCap(b.sparkline, { slot: m.slot, nav: +b.currentValueSol.toFixed(5) }, 36)
     }
-    if(spec.singleSidedSol){
-      const ladderBins=Math.max(4,Math.min(16,Math.round(480/Math.max(10,market.binStep))));
-      const loBin=market.activeId-ladderBins,hiBin=market.activeId-1;
-      const singleSolShape=enableAskRecovery?'bid_ask':'spot';
-      const ev=computeExpectedNetEvDaily({cand,market,halfWidthBins:ladderBins,volatilityPct,isSingleSidedSol:true,askRecovery:enableAskRecovery,dynamicFeeHarvest:Boolean(spec.dynamicFeeHarvest)});
-      const slotCapital=spec.initialVaultSol/spec.maxConcurrentBots,expectedFee4h=((liveYieldPct/100)/24)*4*slotCapital*1.35,cvar95Loss=Math.max(0.004,(volatilityPct/100)*0.85*slotCapital);
-      const trendAdmitted=regime!=='DOWNTREND_DEFENSIVE',admitted=trendAdmitted&&(!spec.controlGroupFrozen?ev.positiveEv:true);
-      const outRegime=!trendAdmitted?regime:(!admitted?'NO_LP_NEGATIVE_EV':regime);
-      return {
-        admitted,regime:outRegime,shape:singleSolShape,singleSidedSol:true,
-        zeroSwapSkew:Boolean(spec.zeroSwapSkew),volumeDecayExit:Boolean(spec.volumeDecayExit),dynamicFeeHarvest:Boolean(spec.dynamicFeeHarvest),maxTtlMs:Number(spec.maxTtlMs)||0,
-        lowerBinId:loBin,upperBinId:hiBin,volatilityPct,efficiency,netTrendPct:netTrend*100,evMetrics:ev,
-        expectedFee4hSol:expectedFee4h,cvar95Sol:cvar95Loss,utilitySol:engSel?.utility??(expectedFee4h-0.3*cvar95Loss),
-        layers:{l1Depth:`[${spec.shortLabel}] Active #${market.activeId} (${market.binStep}bps) · 退出深度 ${exitSolDepth.toFixed(2)} SOL`,l2Regime:`${outRegime} · ${spec.dynamicFeeHarvest?`波动费 +${varFeeBps.toFixed(1)}bps`:`30m脉冲 ${liveYieldPct.toFixed(2)}%/日`} · 趋势 ${(netTrend*100).toFixed(2)}%`,l3Budget:`100%纯SOL单边挂单 · 0 山寨买币敞口 · 0 进场换汇税 (${assetTier})`,l4Forecast:`波动振幅 ${volatilityPct.toFixed(2)}% · Fee ${ev.feeDailyPct.toFixed(2)}%/d vs LVR+Reb ${(ev.lvrDailyPct+ev.rebCostDailyPct).toFixed(2)}%/d · ${ladderBins} 格`,l5Utility:`${singleSolShape==='spot'?'均匀阶梯 SPOT':'倒金字塔 BID_ASK'} [${loBin}~${hiBin}] · 纯SOL止损 ${spec.stopLossPct}%`,l6Ledger:spec.dynamicFeeHarvest?'纯SOL单边捕动态波动费窗口 + 费率回落即撤':'纯SOL波峰接针 + 缩量即撤 + 60m硬TTL'},
-        reason:!trendAdmitted?`[${spec.shortLabel}] 趋势单边走弱 (${(netTrend*100).toFixed(1)}%)，观望不接飞刀`:(!admitted?`[${spec.shortLabel}] 数学期望为负 (Fee ${ev.feeDailyPct.toFixed(2)}%/d <= LVR ${ev.lvrDailyPct.toFixed(2)}%/d + 调仓 ${ev.rebCostDailyPct.toFixed(2)}%/d)，默认 NO_LP 持有纯 SOL`:`[${spec.shortLabel}] 100%纯SOL阶梯挂单 [${loBin}~${hiBin}] (0开门税)`)
-      };
+  }
+
+  const makeBotRec = (s, c, m, adm, lpQ, {
+    idPrefix = 'bot', alloc, basis, cumReal = 0, reb = 0, upTrails = 0, openedAt = Date.now(),
+    pk30 = 0, pkObs = 0, carX = 0, imp = 0, askRec = false, sSol = false,
+  } = {}) => {
+    const [liqV, rows] = [lpQ.deployedValueQuote, lpQ.bins.map(b => (b.toJSON ? b.toJSON() : { ...b }))]
+    const val = liqV + carX * m.activePrice + RENT
+    const bot = {
+      id: `${idPrefix}-${s.id.slice(0, 3)}-${randomUUID().slice(0, 6)}`, botKey: `${s.id}:${c.pool}`,
+      strategyId: s.id, strategyName: s.name, strategyLabel: s.shortLabel, strategyAccent: s.accent, pool: c.pool,
+      symbolX: c.symbolX, symbolY: 'SOL', assetTier: c.assetTier || 'MEME_FRESH', binStep: m.binStep, openedAt,
+      openedSlot: m.slot, lastSlot: m.slot, lastEvaluatedSlot: m.slot, lastRebalanceAt: Date.now(),
+      outOfRangeSince: null, rebalanceCount: reb, consecutiveUpTrails: upTrails, passiveFillCount: 0,
+      shape: lpQ.shape, regime: adm.regime, layers: adm.layers, lowerBinId: lpQ.lowerBinId,
+      upperBinId: lpQ.upperBinId, binCount: lpQ.binCount, allocatedSol: alloc, costBasisSol: basis,
+      cumulativeRealizedSol: cumReal, lockedRentSol: RENT, singleSidedSol: sSol,
+      zeroSwapSkew: Boolean(adm.zeroSwapSkew ?? s.zeroSwapSkew),
+      volumeDecayExit: Boolean(adm.volumeDecayExit ?? s.volumeDecayExit),
+      dynamicFeeHarvest: Boolean(adm.dynamicFeeHarvest ?? s.dynamicFeeHarvest),
+      maxTtlMs: Number(adm.maxTtlMs ?? s.maxTtlMs) || 0, entryFlow30mUsd: Number(c.fees30m) || 0,
+      peakFlow30mUsd: Math.max(Number(c.fees30m) || 0, pk30),
+      peakObsFlowSol: Math.max(Number(microSt.get(c.pool)?.latest?.obsFlowSol) || 0, pkObs),
+      sleeveRole: adm.sleeveRole || null, sleeveLabel: adm.sleeveLabel || null, peakPnlPct: 0, entryImpactBps: imp,
+      initialEntryPrice: m.activePrice, askRecoveryMode: askRec, currentX: lpQ.deployedX, currentY: lpQ.deployedY,
+      currentValueSol: val, solRatioPct: liqV > 0 ? (lpQ.deployedY / liqV) * 100 : 100, carryoverX: carX,
+      carryoverY: 0, accruedFeeX: 0, accruedFeeY: 0, earnedFeesSol: 0, unclaimedFeeSol: 0,
+      unclaimedFeeMarkToMarketSol: 0, pnlSol: val - alloc, pnlPct: ((val - alloc) / alloc) * 100,
+      inRange: sSol && !askRec ? (m.activeId >= lpQ.lowerBinId && m.activeId <= lpQ.upperBinId + 1) : true,
+      activeId: m.activeId, currentPrice: m.activePrice, exitDepthSol: exitDepthSol(m),
+      dynamicFeeBps: m.feeParams.totalFeeBps, poolScore: c.scoresByStrategy?.[s.id] || c.score, poolTvlUsd: c.tvl,
+      poolVol24hUsd: c.vol24h, poolFeeTvl24hPct: c.feeTvl24hPct,
+      bins: rows.map(b => ({ ...b, currentX: b.xHuman, currentY: b.yHuman })),
+      miniSpectrum: [], sparkline: [{ slot: m.slot, nav: +val.toFixed(5) }],
     }
-    const ev=computeExpectedNetEvDaily({cand,market,halfWidthBins:halfWidth,volatilityPct,isSingleSidedSol:false});
-    const slotCapital=spec.initialVaultSol/spec.maxConcurrentBots,cb=spec.id==='conservative'?0.85:1.0;
-    const expectedFee4h=((cand.feeTvl24hPct/100)/24)*4*slotCapital*cb,cvar95Loss=Math.max(0.005,(volatilityPct/100)*1.4*slotCapital);
-    const trendAdmitted=regime!=='DOWNTREND_DEFENSIVE'||spec.allowDowntrend,admitted=trendAdmitted&&(spec.controlGroupFrozen||ev.positiveEv);
-    const outRegime=!trendAdmitted?regime:(!admitted?'NO_LP_NEGATIVE_EV':regime);
+    bot.miniSpectrum = buildMiniSpectrum(m, bot)
+    return bot
+  }
+
+  function closeBot(s, v, b, m, reason, isReb = false) {
+    markBot(v, b, m)
+    const pair = `${b.symbolX}/SOL`
+    const cx = buildLpCloseXray({ market: m, positionId: b.id, lowerBinId: b.lowerBinId, upperBinId: b.upperBinId, bpsToRemove: 10000 })
+    v.totalGasSimulatedSol += cx.estimatedNetworkFeeSol
+    let [rec, str, slip] = [
+      (b.lockedRentSol || 0) - cx.estimatedNetworkFeeSol + b.currentY + b.accruedFeeY + (b.carryoverY || 0), 0, 0,
+    ]
+    const totX = b.currentX + b.accruedFeeX + (b.carryoverX || 0)
+    if (totX > 0) {
+      const sq = quoteSpotSwap(m, { side: 'SELL', amountIn: totX, slippageBps: 200 })
+      if (sq.feasible && sq.amountOut > sq.xray.estimatedNetworkFeeSol) {
+        slip = Math.max(0, sq.amountInUsed * m.activePrice - sq.amountOut)
+        v.totalSwapSlippageSol += slip; rec += sq.amountOut - sq.xray.estimatedNetworkFeeSol
+        v.totalGasSimulatedSol += sq.xray.estimatedNetworkFeeSol; str = Math.max(0, sq.unfilledIn || 0)
+        emitRx(v, s, m, b.pool, pair, 'AUTO_SELL_SWEEP', `[${s.shortLabel}] 平仓卖出 ${sq.amountOut.toFixed(4)} SOL`, sq.xray)
+      } else str = totX
+    }
+    const [dCash, real] = [Math.max(-v.cashSol, rec), Math.max(-v.cashSol, rec) - b.allocatedSol]
+    v.cashSol += dCash; v.realizedPnlSol += real; v.activeBots.delete(b.pool)
+    emitRx(v, s, m, b.pool, pair, isReb ? 'AUTO_REBALANCE_EXIT' : 'AUTO_LP_EXIT', `[${s.shortLabel}] ${reason}`, cx)
+    pushClosed(v, s, b, Math.max(0, dCash), real, reason, str, slip)
+    pushThought(isReb ? 'EXEC' : 'RISK', `${s.shortLabel}·撤池`, pair, reason)
+    return Math.max(0, dCash)
+  }
+
+  const exitAndCool = async (s, v, b, m, reason, cdMs, cdReason, exited) => {
+    closeBot(s, v, b, m, reason)
+    exited?.add(`${s.id}:${b.pool}`)
+    if (cdMs > 0) addCooldown(v, s, b.pool, `${b.symbolX}/SOL`, cdMs, cdReason)
+    await persistCp(true)
+  }
+
+  const closeFunds = (b, m) => {
+    const cx = buildLpCloseXray({ market: m, positionId: b.id, lowerBinId: b.lowerBinId, upperBinId: b.upperBinId, bpsToRemove: 10000 })
     return {
-      admitted,regime:outRegime,shape,
-      zeroSwapSkew:Boolean(spec.zeroSwapSkew),volumeDecayExit:Boolean(spec.volumeDecayExit),dynamicFeeHarvest:Boolean(spec.dynamicFeeHarvest),maxTtlMs:Number(spec.maxTtlMs)||0,
-      lowerBinId:market.activeId-halfWidth,upperBinId:market.activeId+halfWidth,volatilityPct,efficiency,netTrendPct:netTrend*100,evMetrics:ev,
-      expectedFee4hSol:expectedFee4h,cvar95Sol:cvar95Loss,utilitySol:engSel?.utility??(expectedFee4h-0.35*cvar95Loss),
-      layers:{l1Depth:`[${spec.shortLabel}] Active #${market.activeId} (${market.binStep}bps) · 退出深度 ${exitSolDepth.toFixed(2)} SOL`,l2Regime:`${outRegime} · ${isVolTargeted?`目标定宽 W=${(W_target*100).toFixed(1)}%`:'宽幅被动对照'} · 趋势 ${(netTrend*100).toFixed(2)}%`,l3Budget:`分级配额 (${assetTier}) · 冲击阈值 ≤${spec.maxEntryImpactBps}bps`,l4Forecast:`波动振幅 ${volatilityPct.toFixed(2)}% · Fee ${ev.feeDailyPct.toFixed(2)}%/d vs LVR+Reb ${(ev.lvrDailyPct+ev.rebCostDailyPct).toFixed(2)}%/d`,l5Utility:`胜出形态 ${shape.toUpperCase()} [±${halfWidth}格] · ${spec.zeroSwapSkew?'零滑点库存偏斜':'被动对照'} · 止损 ${spec.stopLossPct}%`,l6Ledger:'纯SOL本位 Q64 恒定和分仓 + 真实池深稀释计费 + 0.0574 SOL 租金闭环'},
-      reason:!trendAdmitted?`[${spec.shortLabel}] 单边阴跌 (${(netTrend*100).toFixed(1)}%)，M02 门禁防御空仓`:(!admitted?`[${spec.shortLabel}] 数学期望为负 (Fee ${ev.feeDailyPct.toFixed(2)}%/d <= LVR ${ev.lvrDailyPct.toFixed(2)}%/d + 调仓 ${ev.rebCostDailyPct.toFixed(2)}%/d)，默认 NO_LP 持有纯 SOL`:`[${spec.shortLabel}] 准入通过 [${outRegime}] · ${shape.toUpperCase()} [±${halfWidth}格]`)
-    };
+      cx, avY: b.currentY + b.accruedFeeY + (b.carryoverY || 0) + (b.lockedRentSol || 0) - cx.estimatedNetworkFeeSol,
+      avX: b.currentX + b.accruedFeeX + (b.carryoverX || 0),
+    }
   }
 
-  async function scanGlobalPools(force=false){
-    if(scanInFlight||(!force&&Date.now()-lastGlobalScanAt<40000&&radarPools.length>0))return;
-    scanInFlight=true;const t0=Date.now();
-    try{
-      let rawItems=[];
-      if(enableNetworkRpc){
-        const urls=[
-          `${METEORA_API_BASE}/pools?page=1&page_size=80&sort_by=fee_24h:desc`,
-          `${METEORA_API_BASE}/pools?page=1&page_size=80&query=${WSOL_MINT}&sort_by=volume_24h:desc`,
-          `${METEORA_API_BASE}/pools?page=1&page_size=80&query=${WSOL_MINT}&sort_by=fee_30m:desc&filter_by=tvl%3E%3D5000`,
-          `${METEORA_API_BASE}/pools?page=1&page_size=80&query=${WSOL_MINT}&sort_by=fee_tvl_ratio_30m:desc&filter_by=tvl%3E%3D5000`
-        ];
-        let fetchErr=null;
-        for(const u of urls){
-          try{
-            const res=await fetcher(u,{signal:AbortSignal.timeout(8500),redirect:'error'});
-            if(res.ok){
-              const p=await res.json(),list=Array.isArray(p?.data)?p.data:Array.isArray(p?.pairs)?p.pairs:[];
-              if(list.length){rawItems.push(...list);fetchErr=null;}
-            }else if(!rawItems.length)fetchErr=`METEORA_HTTP_${res.status}`;
-          }catch(e){if(!rawItems.length)fetchErr=e.message||'METEORA_FETCH_ERR';}
-        }
-        if(fetchErr&&!rawItems.length)logger?.logEvent('SCAN_API_ERR',{error:fetchErr,durationMs:Date.now()-t0});
-        if(rawItems.length){rawPoolCache=rawItems;fidelityMetrics.meteoraScanCycles++;}else if(rawPoolCache.length)rawItems=rawPoolCache;
-      }else{
-        rawItems=(await listLocalPools()).filter(lp=>!lp.symbolY||lp.symbolY==='SOL').map(lp=>({address:lp.pool,token_x:{address:lp.mintX||'11111111111111111111111111111111',symbol:lp.symbolX||lp.pool.slice(0,4),decimals:6,holders:lp.holders??6000,market_cap:lp.marketCap??6000000},token_y:{address:WSOL_MINT,symbol:'SOL',decimals:9},tvl:lp.tvlUsd||55000,volume:{'24h':lp.volume24hUsd||180000},fees:{'24h':lp.fees24hUsd||620},bin_step:lp.binStep||50,dynamic_fee_pct:(lp.dynamicFeeBps||50)/100,current_price:lp.activePrice||0.001}));
-      }
-      // 仅用于把外部 API 美元成交量折算为 Engine 冷启动 SOL 流量（不进账本、不涉任何 USDC 交易）
-      const solRef=rawItems.filter(it=>it?.token_x?.address===WSOL_MINT&&it?.token_y?.address===METEORA_SOL_REF_USDC&&Number(it.current_price)>0).sort((a,b)=>(Number(b.tvl)||0)-(Number(a.tvl)||0))[0];
-      if(solRef&&Number(solRef.current_price)>0)apiSolUsdHint=Number(solRef.current_price);
-
-      const seen=new Set(),masterScored=[];
-      for(const item of rawItems){
-        if(!item?.address||seen.has(item.address))continue;
-        seen.add(item.address);
-        const bal=scorePoolCandidate(item,'balanced');if(!bal)continue;
-        const alp=scorePoolCandidate(item,'alpha_portfolio'),con=scorePoolCandidate(item,'conservative'),agg=scorePoolCandidate(item,'aggressive'),snp=scorePoolCandidate(item,'sol_sniper');
-        const fees30m=Number(item.fees?.['30m'])||0,pulseDailyYieldPct=bal.tvl>0&&fees30m>0?((fees30m*48)/bal.tvl)*100:bal.feeTvl24hPct;
-        const scoresByStrategy={alpha_portfolio:alp?.stage==='QUALIFIED'?alp.score:0,conservative:con?.stage==='QUALIFIED'?con.score:0,balanced:bal.stage==='QUALIFIED'?bal.score:0,aggressive:agg?.stage==='QUALIFIED'?agg.score:0,sol_sniper:snp?.stage==='QUALIFIED'?snp.score:0};
-        const qualRow=[bal,alp,con,agg,snp].find(x=>x?.stage==='QUALIFIED')||bal;
-        const anyQual=qualRow.stage==='QUALIFIED';
-        const pulseAccel=qualRow.pulseAccel??(bal.fees24h>0&&fees30m>0?(fees30m*48)/bal.fees24h:1.0);
-        masterScored.push({...qualRow,score:Math.max(qualRow.score||0,...Object.values(scoresByStrategy)),holders:item.token_x?.holders??null,marketCap:item.token_x?.market_cap??null,pulseDailyYieldPct,pulseAccel,fees30m:qualRow.fees30m??fees30m,baseFeePct:qualRow.baseFeePct??0,varFeePct:qualRow.varFeePct??0,scoresByStrategy,stage:anyQual?'QUALIFIED':bal.stage});
-      }
-      masterScored.sort((a,b)=>b.score-a.score);
-      const prevMap=new Map(radarPools.map(p=>[p.pool,p]));
-      const activePoolsSet=new Set();
-      for(const s of STRATEGY_SPECS)for(const p of strategyVaults.get(s.id).activeBots.keys())activePoolsSet.add(p);
-      const picked=new Map();
-      for(const p of masterScored)if(activePoolsSet.has(p.pool)&&picked.size<45)picked.set(p.pool,p);
-      let vetAdded=0;for(const p of masterScored)if(p.assetTier==='MEME_VETERAN'&&p.stage==='QUALIFIED'&&!picked.has(p.pool)&&vetAdded<12&&picked.size<45){picked.set(p.pool,p);vetAdded++;}
-      let freshAdded=0;for(const p of masterScored)if(p.assetTier==='MEME_FRESH'&&p.stage==='QUALIFIED'&&!picked.has(p.pool)&&freshAdded<12&&picked.size<45){picked.set(p.pool,p);freshAdded++;}
-      for(const p of masterScored){if(picked.size>=45)break;if(!picked.has(p.pool))picked.set(p.pool,p);}
-      radarPools=[...picked.values()].sort((a,b)=>b.score-a.score).map(p=>{
-        primePoolHint?.(p.pool,p);
-        const old=prevMap.get(p.pool),activeStrategies=STRATEGY_SPECS.filter(s=>strategyVaults.get(s.id).activeBots.has(p.pool)).map(s=>s.id);
-        return {...p,onChainSlot:old?.onChainSlot??null,exitDepthSol:old?.exitDepthSol??null,regime:old?.regime??null,layers:old?.layers??null,gateNote:old?.gateNote??p.rejectReason,activeStrategies,botActive:activeStrategies.length>0};
-      });
-      lastGlobalScanAt=Date.now();
-      const qualified=radarPools.filter(p=>p.stage==='QUALIFIED'),distinctPools=new Set();
-      let activeBotCount=0;
-      for(const s of STRATEGY_SPECS)for(const k of strategyVaults.get(s.id).activeBots.keys()){activeBotCount++;distinctPools.add(k);}
-      radarStats={lastScanAt:lastGlobalScanAt,totalScanned:seen.size,solOrientedCount:masterScored.length,qualifiedCount:qualified.length,rpcProbedCount:radarPools.filter(p=>p.onChainSlot).length,activeBotCount,distinctActivePools:distinctPools.size};
-      logger?.logEvent('SCAN_CYCLE_OK',{durationMs:Date.now()-t0,totalScanned:radarStats.totalScanned,solOriented:masterScored.length,qualified:qualified.length});
-      const topNames=qualified.slice(0,3).map(p=>`${p.symbolX}/SOL(${p.score})`).join(' · ');
-      pushThought('SCAN','纯SOL猎池脉冲扫描','GLOBAL',`Meteora 全网去重扫描 ${radarStats.totalScanned} 池（纯 */SOL 池 ${masterScored.length} 个）→ 筛出 ${qualified.length} 个候选池${topNames?'：'+topNames:''}`);
-    }finally{scanInFlight=false;}
+  function commitRebalance(s, v, b, c, m, adm, lpQ, {
+    dCash, newAlloc, carX, gas, slip = 0, imp = 0, closedReason, rxType, rxMsg, cx = null, sq = null, askRec = false,
+  }) {
+    const [pair, effRec] = [`${c.symbolX}/SOL`, dCash + newAlloc]
+    const [real, basis] = [effRec - b.allocatedSol, Number.isFinite(b.costBasisSol) && b.costBasisSol > 0 ? b.costBasisSol : b.allocatedSol]
+    v.cashSol += dCash; v.realizedPnlSol += real; v.totalRebalances++
+    v.totalGasSimulatedSol += gas; v.totalSwapSlippageSol += slip; v.activeBots.delete(b.pool)
+    if (cx) emitRx(v, s, m, b.pool, pair, 'AUTO_REBALANCE_EXIT', closedReason, cx)
+    if (sq?.xray) emitRx(v, s, m, b.pool, pair, 'AUTO_NET_SWAP', '净额换汇', sq.xray)
+    pushClosed(v, s, b, effRec, real, closedReason, 0, slip)
+    const nb = makeBotRec(s, c, m, askRec ? { ...b, shape: 'spot' } : adm, lpQ, {
+      alloc: newAlloc, basis, cumReal: (b.cumulativeRealizedSol || 0) + real, reb: (b.rebalanceCount || 0) + 1,
+      pk30: b.peakFlow30mUsd, pkObs: b.peakObsFlowSol, carX, imp, askRec, sSol: askRec || Boolean(b.singleSidedSol),
+    })
+    if (!askRec) { nb.sleeveRole = b.sleeveRole || null; nb.sleeveLabel = b.sleeveLabel || null }
+    v.activeBots.set(c.pool, nb)
+    emitRx(v, s, m, c.pool, pair, rxType, rxMsg, lpQ.xray)
+    return true
   }
 
-  function markBotToMarket(vault,bot,market){
-    const prevActiveId=bot.activeId??market.activeId;
-    let curX=0,curY=0;
-    for(const b of bot.bins){
-      const mb=market.binMap.get(b.binId),priceQ64=BigInt(b.priceQ64Raw||mb?.priceQ64Raw||K.Q),botLiqQ64=BigInt(b.virtualLiquidityQ64||'0');
-      const extSupply=mb?BigInt(mb.liquiditySupplyRaw||'0'):0n;
-      const extX=mb?BigInt(mb.amountXRaw||'0'):0n,extY=mb?BigInt(mb.amountYRaw||'0'):0n,extValQ64=extY*K.Q+extX*priceQ64;
-      let botShare=BigInt(b.shareRaw||'0');
-      if(botShare===0n&&botLiqQ64>0n&&extSupply>0n&&extValQ64>0n){botShare=(extSupply*botLiqQ64)/extValQ64;b.shareRaw=botShare.toString();}
-      if(botLiqQ64>0n&&priceQ64>0n){
-        if(b.binId<market.activeId){b.currentX=0;b.currentY=rawToHuman(botLiqQ64/K.Q,market.decimalsY);}
-        else if(b.binId>market.activeId){b.currentY=0;b.currentX=rawToHuman(botLiqQ64/priceQ64,market.decimalsX);}
-        else{
-          const yValQ64=extValQ64>0n?(botLiqQ64*(extY*K.Q))/extValQ64:botLiqQ64/2n;
-          b.currentY=rawToHuman(yValQ64/K.Q,market.decimalsY);
-          b.currentX=rawToHuman((botLiqQ64-yValQ64)/priceQ64,market.decimalsX);
-        }
+  function rebalanceBot(s, v, b, c, m, adm, reason) {
+    if (!isFresh(m)) return false
+    markBot(v, b, m)
+    const pair = `${c.symbolX}/SOL`
+    const { cx, avY: baseY, avX: baseX } = closeFunds(b, m)
+    const [cGas, resRent] = [cx.estimatedNetworkFeeSol, RENT + 0.00025]
+    let [avY, avX, preGas, preSlip] = [baseY, baseX, 0, 0]
+    if (avY < resRent + 0.00004 && avX > 0 && m.activePrice > 0) {
+      const pq = quoteSpotSwap(m, {
+        side: 'SELL', amountIn: Math.min(avX * 0.5, ((resRent - avY + 0.0006) / m.activePrice) * 1.05), slippageBps: 150,
+      })
+      if (pq.feasible && pq.amountOut > 0) {
+        avX = Math.max(0, avX - pq.amountInUsed); preGas = pq.xray.estimatedNetworkFeeSol
+        avY += pq.amountOut - preGas; preSlip = Math.max(0, pq.amountInUsed * m.activePrice - pq.amountOut)
       }
-      if(mb&&extSupply===0n&&botLiqQ64>0n){
-        b.checkpointFeeXRaw=mb.feeXPerTokenRaw;
-        b.checkpointFeeYRaw=mb.feeYPerTokenRaw;
-        b.lastExtSupplyRaw='0';
-      }else if(mb&&extSupply>0n&&botLiqQ64>0n){
-        const prevExtSupply=BigInt(b.lastExtSupplyRaw||'0');
-        if(prevExtSupply===0n&&b.lastExtSupplyRaw==='0'){
-          b.checkpointFeeXRaw=mb.feeXPerTokenRaw;
-          b.checkpointFeeYRaw=mb.feeYPerTokenRaw;
-          b.lastExtSupplyRaw=extSupply.toString();
-        }else{
-          const effExtSupply=prevExtSupply>0n&&prevExtSupply<extSupply?prevExtSupply:extSupply;
-          const dGx=BigInt(mb.feeXPerTokenRaw)-BigInt(b.checkpointFeeXRaw||mb.feeXPerTokenRaw);
-          const dGy=BigInt(mb.feeYPerTokenRaw)-BigInt(b.checkpointFeeYRaw||mb.feeYPerTokenRaw);
-          const num=botShare>0n?botShare:botLiqQ64,den=botShare>0n?(effExtSupply+botShare):(extValQ64>0n?extValQ64+botLiqQ64:0n);
-          const binValSol=(b.currentY||0)+(b.currentX||0)*market.activePrice;
-          const maxTickFeeSol=Math.max(0.05*Math.max(0.01,binValSol),0.005);
-          if(dGx>0n&&den>0n){
-            const rawFx=(effExtSupply*dGx*num)/(den<<128n),addFx=rawToHuman(rawFx,market.decimalsX);
-            if(rawFx>0n&&addFx>0){
-              const rawFeeSol=addFx*market.activePrice,addFeeSol=Math.min(rawFeeSol,maxTickFeeSol);
-              const cappedFx=rawFeeSol>0?addFx*(addFeeSol/rawFeeSol):0;
-              bot.accruedFeeX+=cappedFx;bot.earnedFeesSol=(bot.earnedFeesSol||0)+addFeeSol;vault.totalFeesEarnedSol+=addFeeSol;
-              b.checkpointFeeXRaw=mb.feeXPerTokenRaw;
-            }
-          }else if(dGx<0n)b.checkpointFeeXRaw=mb.feeXPerTokenRaw;
-          if(dGy>0n&&den>0n){
-            const rawFy=(effExtSupply*dGy*num)/(den<<128n),addFy=rawToHuman(rawFy,market.decimalsY);
-            if(rawFy>0n&&addFy>0){
-              const addFeeSol=Math.min(addFy,maxTickFeeSol);
-              bot.accruedFeeY+=addFeeSol;bot.earnedFeesSol=(bot.earnedFeesSol||0)+addFeeSol;vault.totalFeesEarnedSol+=addFeeSol;
-              b.checkpointFeeYRaw=mb.feeYPerTokenRaw;
-            }
-          }else if(dGy<0n)b.checkpointFeeYRaw=mb.feeYPerTokenRaw;
-          b.lastExtSupplyRaw=extSupply.toString();
-        }
-      }
-      const nowSide=b.binId<market.activeId?'BID':b.binId>market.activeId?'ASK':'ACTIVE';
-      if(b.lastActiveSide&&b.lastActiveSide!==nowSide){
-        const crossed=(prevActiveId<b.binId&&market.activeId>b.binId)||(prevActiveId>b.binId&&market.activeId<b.binId);
-        if(extSupply===0n&&crossed&&botLiqQ64>0n)fidelityMetrics.emptyBinCrossingsIgnored=(fidelityMetrics.emptyBinCrossingsIgnored||0)+1;
-        bot.passiveFillCount++;
-      }
-      b.lastActiveSide=nowSide;curX+=b.currentX;curY+=b.currentY;
     }
-    const prevSlot=bot.lastSlot;
-    const isAskLadder=Boolean(bot.singleSidedSol&&bot.askRecoveryMode);
-    const nowInRange=bot.singleSidedSol?(isAskLadder?market.activeId>=bot.lowerBinId-3&&market.activeId<=bot.upperBinId:market.activeId>=bot.lowerBinId&&market.activeId<=bot.upperBinId+3):(market.activeId>=bot.lowerBinId&&market.activeId<=bot.upperBinId);
-    if(nowInRange){bot.outOfRangeSince=null;bot.economicHoldCount=0;}else if(!bot.outOfRangeSince)bot.outOfRangeSince=Date.now();
-    Object.assign(bot,{currentX:curX,currentY:curY,inRange:nowInRange,lastSlot:market.slot,currentPrice:market.activePrice,activeId:market.activeId,exitDepthSol:marketExitDepthSol(market),dynamicFeeBps:market.feeParams.totalFeeBps});
-
-    const feeValSol=bot.accruedFeeX*market.activePrice+bot.accruedFeeY;
-    const carryValSol=(bot.carryoverX||0)*market.activePrice+(bot.carryoverY||0);
-    const liqOnlyValSol=curX*market.activePrice+curY;
-    bot.unclaimedFeeMarkToMarketSol=feeValSol;
-    bot.unclaimedFeeSol=Number.isFinite(bot.earnedFeesSol)?bot.earnedFeesSol:0;
-
-    let estExitCostSol=EST_CLOSE_GAS_SOL,baseExitCostSol=EST_CLOSE_GAS_SOL;
-    const totalTokenX=curX+bot.accruedFeeX+(bot.carryoverX||0);
-    if(totalTokenX>0&&market.activePrice>0){
-      const idealSol=totalTokenX*market.activePrice,sq=quoteSpotSwap(market,{side:'SELL',amountIn:totalTokenX,slippageBps:200});
-      if(sq.feasible&&sq.amountOut>0){
-        bot.infeasibleExitTicks=0;
-        const swapExitCostSol=Math.max(0,idealSol-sq.amountOut);
-        estExitCostSol+=swapExitCostSol+EST_SWAP_GAS_SOL;
-        const transientVarFeeSol=Math.max(0,((Number(market.feeParams?.variableFeeBps)||0)/10000)*sq.amountInUsed*market.activePrice);
-        baseExitCostSol+=Math.max(0,swapExitCostSol-transientVarFeeSol)+EST_SWAP_GAS_SOL;
-      }else{
-        if(market.slot!==prevSlot)bot.infeasibleExitTicks=(bot.infeasibleExitTicks||0)+1;
-        if(bot.infeasibleExitTicks<3){
-          const baseHaircut=Math.min(idealSol*0.25,idealSol*((Number(market.feeParams?.baseFeeBps)||market.binStep||50)+500)/10000);
-          const estHaircut=bot.infeasibleExitTicks<=1?baseHaircut:Math.min(idealSol*0.60,Math.max(idealSol*0.40,baseHaircut*2));
-          estExitCostSol+=estHaircut+EST_SWAP_GAS_SOL;
-          baseExitCostSol=estExitCostSol;
-        }else{
-          estExitCostSol+=idealSol+EST_SWAP_GAS_SOL;
-          baseExitCostSol=estExitCostSol;
+    const failReb = msg => {
+      closeBot(s, v, b, m, `${reason}（${msg}）`)
+      addCooldown(v, s, b.pool, pair, exitCooldownMs, msg)
+      return false
+    }
+    const lpQ = quoteLpDeposit(m, {
+      lowerBinId: adm.lowerBinId, upperBinId: adm.upperBinId, shape: adm.shape,
+      solAmount: Math.max(0, avY - resRent - 0.00004), tokenAmount: avX,
+      autoBalance: true, slippageBps: 150, maxBinSharePct: 25,
+    })
+    const imp = lpQ.autoSwapQuote?.priceImpactBps ?? 0
+    if (!lpQ.feasible || imp > s.maxEntryImpactBps * 1.35) return failReb('深度受限')
+    const sq = lpQ.autoSwapQuote
+    const [swGas, oGas] = [(sq?.xray?.estimatedNetworkFeeSol || 0) + preGas, lpQ.xray.estimatedNetworkFeeSol]
+    const postY = avY + (sq?.receivedSol || 0) - (sq?.swappedSol || 0) - (sq?.xray?.estimatedNetworkFeeSol || 0)
+    const postX = avX + (sq?.receivedToken || 0) - (sq?.swappedToken || 0)
+    if (postX + 1e-9 < lpQ.deployedX) return failReb('代币超配')
+    const [carX, dCash] = [Math.max(0, postX - lpQ.deployedX), postY - lpQ.deployedY - RENT - oGas]
+    if (dCash < -1e-9) return failReb('自融资不足')
+    const swSlip = preSlip + (sq ? (sq.side === 'BUY'
+      ? Math.max(0, sq.swappedSol - sq.receivedToken * m.activePrice)
+      : Math.max(0, sq.swappedToken * m.activePrice - sq.receivedSol)) : 0)
+    const newAlloc = lpQ.deployedValueQuote + carX * m.activePrice + RENT
+    if (enableEconomicRebalanceGate && !s.controlGroupFrozen) {
+      const [rCost, f24] = [swSlip + cGas + swGas + oGas, c.feeTvl24hPct || 0]
+      const ld = Math.max(0.0001, Math.max(f24 * 0.85, f24 * 0.5 + (c.pulseDailyYieldPct || f24) * 0.5) / 100)
+      const hwF = Math.max(1, (lpQ.binCount || 12) / 2) * (Math.max(1, m.binStep || 10) / 10000)
+      const dw = Math.max(0.25, Math.min(4, ((hwF / Math.max(0.0025, (Number(adm.volatilityPct) || 0) / 100)) ** 2) * (5 / 60)))
+      const hor = (b.rebalanceCount || 0) >= 1
+        ? Math.min(dw, Math.max(0.25, 0.5 * dw + 0.5 * Math.max(0.15, (Date.now() - b.openedAt) / 3600000))) : dw
+      const mult = Math.min(4, Math.max(1.2, ((c.tvl || 0) >= 250000 ? 48 : 28) / Math.max(4, lpQ.binCount || 12)))
+      if (ld * (hor / 24) * newAlloc * mult < rCost * 1.5) {
+        b.economicHoldCount = (b.economicHoldCount || 0) + 1; b.lastRebalanceAt = Date.now()
+        const effMs = b.binStep <= 10 ? Math.max(s.rebalanceOutMs, 180000) : Math.max(s.rebalanceOutMs, 120000)
+        if (b.economicHoldCount >= 2 || (b.outOfRangeSince && Date.now() - b.outOfRangeSince >= effMs * 3)) {
+          return failReb('经济门禁')
         }
+        return false
       }
-    }else bot.infeasibleExitTicks=0;
-    bot.estExitCostSol=estExitCostSol;
-    bot.currentValueSol=Math.max(0,liqOnlyValSol+feeValSol+carryValSol+(bot.lockedRentSol||0)-estExitCostSol);
-    bot.solRatioPct=(curY/Math.max(1e-9,liqOnlyValSol))*100;
-    bot.pnlSol=bot.currentValueSol-bot.allocatedSol;
-    bot.pnlPct=(bot.pnlSol/bot.allocatedSol)*100;
-    bot.peakPnlPct=Math.max(bot.peakPnlPct??bot.pnlPct,bot.pnlPct);
-    const cb=Number.isFinite(bot.costBasisSol)&&bot.costBasisSol>0?bot.costBasisSol:bot.allocatedSol;
-    const slValueSol=Math.max(0,liqOnlyValSol+feeValSol+carryValSol+(bot.lockedRentSol||0)-baseExitCostSol);
-    const slPnlSol=slValueSol-bot.allocatedSol;
-    bot.riskPnlPct=cb>0?(((bot.cumulativeRealizedSol||0)+slPnlSol)/cb)*100:(slPnlSol/bot.allocatedSol)*100;
-
-    bot.miniSpectrum=buildMiniSpectrum(market,bot);
-    bot.sparkline=bot.sparkline??[];
-    const lastSp=bot.sparkline[bot.sparkline.length-1];
-    if(!lastSp||lastSp.slot!==market.slot){bot.sparkline.push({slot:market.slot,nav:Number(bot.currentValueSol.toFixed(5))});if(bot.sparkline.length>36)bot.sparkline.shift();}
+    }
+    return commitRebalance(s, v, b, c, m, adm, lpQ, {
+      dCash, newAlloc, carX, gas: cGas + swGas + oGas, slip: swSlip, imp,
+      closedReason: `${reason}（净额移仓）`, rxType: 'AUTO_REBALANCE_OPEN', rxMsg: reason, cx, sq,
+    })
   }
 
-  function autonomousCloseBot(spec,vault,bot,market,reasonLabel,isRebalance=false){
-    markBotToMarket(vault,bot,market);
-    const pairLabel=`${bot.symbolX}/SOL`;
-    const closeXray=buildLpCloseXray({market,positionId:bot.id,lowerBinId:bot.lowerBinId,upperBinId:bot.upperBinId,bpsToRemove:10000});
-    vault.totalGasSimulatedSol+=closeXray.estimatedNetworkFeeSol;
-    let recoveredSol=(bot.lockedRentSol||0)-closeXray.estimatedNetworkFeeSol+bot.currentY+bot.accruedFeeY+(bot.carryoverY||0);
-    let strandedTokenX=0,exitSlippageSol=0;
-    const totalToken=bot.currentX+bot.accruedFeeX+(bot.carryoverX||0);
-    if(totalToken>0){
-      const sq=quoteSpotSwap(market,{side:'SELL',amountIn:totalToken,slippageBps:200});
-      if(sq.feasible&&sq.amountOut>sq.xray.estimatedNetworkFeeSol){
-        exitSlippageSol=Math.max(0,sq.amountInUsed*market.activePrice-sq.amountOut);
-        vault.totalSwapSlippageSol+=exitSlippageSol;
-        recoveredSol+=sq.amountOut-sq.xray.estimatedNetworkFeeSol;
-        vault.totalGasSimulatedSol+=sq.xray.estimatedNetworkFeeSol;
-        strandedTokenX=Math.max(0,sq.unfilledIn||0);
-        recordReceipt(vault,{id:`rx-${randomUUID().slice(0,8)}`,strategyId:spec.id,strategyLabel:spec.shortLabel,timestamp:Date.now(),slot:market.slot,pool:bot.pool,pair:pairLabel,type:'AUTO_SELL_SWEEP',summary:`[${spec.shortLabel}·平仓换回SOL] ${pairLabel} · 真实扫Bid盘收回 ${sq.amountOut.toFixed(4)} SOL (冲击 ${sq.priceImpactBps.toFixed(0)}bps)`,xray:sq.xray});
-      }else strandedTokenX=totalToken;
-      if(strandedTokenX>0)logger?.logEvent('EXIT_LIQUIDITY_CRUNCH',{strategyId:spec.id,pool:bot.pool,pair:pairLabel,strandedTokenX});
-    }
-    const netCashDelta=Math.max(-vault.cashSol,recoveredSol),realized=netCashDelta-bot.allocatedSol;
-    vault.cashSol+=netCashDelta;vault.realizedPnlSol+=realized;vault.activeBots.delete(bot.pool);
-    recordReceipt(vault,{id:`rx-${randomUUID().slice(0,8)}`,strategyId:spec.id,strategyLabel:spec.shortLabel,timestamp:Date.now(),slot:market.slot,pool:bot.pool,pair:pairLabel,type:isRebalance?'AUTO_REBALANCE_EXIT':'AUTO_LP_EXIT',summary:`[${spec.shortLabel}·${isRebalance?'移仓撤单':'平仓结算'}] ${pairLabel} · 收回 ${Math.max(0,netCashDelta).toFixed(4)} SOL (${realized>=0?'+':''}${realized.toFixed(4)} SOL)`,xray:closeXray});
-    pushClosedHistory(vault,spec,bot,Math.max(0,netCashDelta),realized,reasonLabel,strandedTokenX,exitSlippageSol);
-    pushThought(isRebalance?'EXEC':'RISK',`${spec.shortLabel}·${isRebalance?'动态移仓':'自动撤池'}`,pairLabel,`${reasonLabel} → 结转 ${Math.max(0,netCashDelta).toFixed(4)} SOL (${realized>=0?'+':''}${realized.toFixed(4)} SOL)`);
-    return Math.max(0,netCashDelta);
+  function askRecRebalance(s, v, b, c, m, reason) {
+    if (!isFresh(m)) return false
+    markBot(v, b, m)
+    const { cx, avY, avX } = closeFunds(b, m)
+    if (avX <= 1e-9) return false
+    const lad = Math.max(5, Math.min(14, Math.round(520 / Math.max(8, m.binStep))))
+    const lpQ = quoteLpDeposit(m, {
+      lowerBinId: m.activeId + 1, upperBinId: m.activeId + lad, shape: 'spot',
+      solAmount: 0, tokenAmount: avX, autoBalance: false, slippageBps: 100, maxBinSharePct: 25,
+    })
+    const dustX = Math.max(0, avX - lpQ.deployedX)
+    if (!lpQ.feasible || dustX > avX * 0.35) return false
+    const [oGas, dCash] = [lpQ.xray.estimatedNetworkFeeSol, avY - RENT - lpQ.xray.estimatedNetworkFeeSol]
+    if (v.cashSol + dCash < 0.02) return false
+    return commitRebalance(s, v, b, c, m, b, lpQ, {
+      dCash, newAlloc: lpQ.deployedValueQuote + dustX * m.activePrice + RENT, carX: dustX,
+      gas: cx.estimatedNetworkFeeSol + oGas, closedReason: `${reason}（Ask反抽）`,
+      rxType: 'AUTO_ASK_RECOVERY', rxMsg: 'Ask反抽卖墙', askRec: true,
+    })
   }
 
-  function autonomousRebalanceBot(spec,vault,bot,cand,market,admission,reasonLabel){
-    if(!isFreshForTrading(market))return false;
-    markBotToMarket(vault,bot,market);
-    const pairLabel=`${cand.symbolX}/SOL`;
-    const closeXray=buildLpCloseXray({market,positionId:bot.id,lowerBinId:bot.lowerBinId,upperBinId:bot.upperBinId,bpsToRemove:10000});
-    const closeGas=closeXray.estimatedNetworkFeeSol,reserveForRentAndOpenGas=POSITION_RENT_SOL+0.00025;
-    let availSolY=bot.currentY+bot.accruedFeeY+(bot.carryoverY||0)+(bot.lockedRentSol||0)-closeGas;
-    let availTokenX=bot.currentX+bot.accruedFeeX+(bot.carryoverX||0);
-    let preSellGas=0,preSellSlip=0;
-    if(availSolY<reserveForRentAndOpenGas+0.00004&&availTokenX>0&&market.activePrice>0){
-      const deficitSol=reserveForRentAndOpenGas-availSolY+0.0006;
-      const preQ=quoteSpotSwap(market,{side:'SELL',amountIn:Math.min(availTokenX*0.5,(deficitSol/market.activePrice)*1.05),slippageBps:150});
-      if(preQ.feasible&&preQ.amountOut>0){
-        availTokenX=Math.max(0,availTokenX-preQ.amountInUsed);
-        preSellGas=preQ.xray.estimatedNetworkFeeSol;
-        availSolY+=preQ.amountOut-preSellGas;
-        preSellSlip=Math.max(0,preQ.amountInUsed*market.activePrice-preQ.amountOut);
+  function openBot(s, v, c, m, adm, allocSol, prevReb = 0, {
+    consecutiveUpTrails = 0, prevCostBasisSol = null, prevCumulativeRealizedSol = 0,
+    prevOpenedAt = null, prevPeakFlow30mUsd = 0, prevPeakObsFlowSol = 0,
+  } = {}) {
+    if (!isFresh(m) || m.mintY !== WSOL || m.mintX === WSOL || unsafeT22(m)) return false
+    const [sSol, dynH, bf] = [Boolean(s.singleSidedSol || adm.singleSidedSol),
+      Boolean(s.dynamicFeeHarvest || adm.dynamicFeeHarvest), Number(m.feeParams?.baseFeeBps) || 0]
+    if (dynH && bf > 120) return false
+    const [pDep, impB] = [Math.max(0.5, m.totalPoolY + m.totalPoolX * m.activePrice),
+      Math.max(1, Math.ceil(s.maxEntryImpactBps / Math.max(4, m.binStep)))]
+    let nearS = 0
+    for (let k = 0; k <= impB; k++) nearS += (m.binMap.get(m.activeId + k)?.xHuman || 0) * (m.binMap.get(m.activeId + k)?.price || 0)
+    const totBud = Math.min(allocSol, Math.max(0.25, pDep * 0.05),
+      !sSol && nearS > 0 ? Math.max(0.22, nearS * 1.45 + RENT) : allocSol)
+    const netDep = totBud - RENT
+    if (totBud > v.cashSol - 0.04 || netDep < 0.15) return false
+    const lpQ = quoteLpDeposit(m, {
+      lowerBinId: adm.lowerBinId, upperBinId: adm.upperBinId, shape: adm.shape,
+      solAmount: netDep, tokenAmount: 0, autoBalance: !sSol, slippageBps: 100, maxBinSharePct: 25,
+    })
+    if (!lpQ.feasible || lpQ.deployedValueQuote < 0.15) return false
+    const [depth, slBps, pFee] = [exitDepthSol(m), Math.abs(Number(s.stopLossPct) || 5) * 100,
+      Number(m.feeParams?.totalFeeBps) || 0]
+    if (sSol && m.activePrice > 0) {
+      const ep = quoteSpotSwap(m, { side: 'SELL', amountIn: lpQ.deployedValueQuote / m.activePrice, slippageBps: 200 })
+      const ok = ep.feasible && !ep.partialFill && !((ep.unfilledIn || 0) > 1e-6)
+      const [pImp, pCost] = [ok ? ep.priceImpactBps : 9999,
+        ok ? (dynH ? bf + ep.priceImpactBps : (Number(ep.totalExecutionCostBps) || pFee + ep.priceImpactBps)) : 9999]
+      if (!s.controlGroupFrozen && ok && (pCost > slBps * 0.45 || (dynH && pFee + pImp > slBps * 0.9))) {
+        logRej('POOL_FEE_EXCEEDS_STOP_BUDGET', `fee:${s.id}:${c.pool}`, { strategyId: s.id, pool: c.pool })
+        return false
       }
+      if (!ok || !checkImpact(s, c.pool, m.slot, pImp, depth).ok) return false
     }
-    const lpQ=quoteLpDeposit(market,{lowerBinId:admission.lowerBinId,upperBinId:admission.upperBinId,shape:admission.shape,solAmount:Math.max(0,availSolY-reserveForRentAndOpenGas-0.00004),tokenAmount:availTokenX,autoBalance:true,slippageBps:150,maxBinSharePct:MAX_BIN_SHARE_PCT});
-    const netImpact=lpQ.autoSwapQuote?.priceImpactBps??0;
-    if(!lpQ.feasible||netImpact>spec.maxEntryImpactBps*1.35){
-      autonomousCloseBot(spec,vault,bot,market,`${reasonLabel}（净额重配深度受限，退回 SOL 轮动新池）`,false);
-      applyExitCooldown(vault,spec,bot.pool,pairLabel,exitCooldownMs,'净额重配深度受限撤池冷却');
-      return false;
+    if (Math.max(0, ...lpQ.bins.filter(b => b.shareRaw && b.shareRaw !== '0').map(b => b.poolSharePct || 0)) > 25) return false
+    const eImp = lpQ.autoSwapQuote?.priceImpactBps ?? 0
+    if (!sSol) {
+      if (!s.controlGroupFrozen && 1.5 * pFee + 0.5 * eImp > slBps * 0.5) {
+        logRej('POOL_FEE_EXCEEDS_STOP_BUDGET', `fee:${s.id}:${c.pool}`, { strategyId: s.id, pool: c.pool })
+        return false
+      }
+      if (!checkImpact(s, c.pool, m.slot, eImp, depth).ok) return false
+    } else if (eImp > s.maxEntryImpactBps) return false
+    const sq = lpQ.autoSwapQuote
+    const gas = lpQ.xray.estimatedNetworkFeeSol + (sq?.xray?.estimatedNetworkFeeSol || 0)
+    const slip = sq ? Math.max(0, sq.swappedSol - sq.receivedToken * m.activePrice) : 0
+    if (!sSol && slip > 0) {
+      const f24 = c.feeTvl24hPct || 0
+      const ld = Math.max(0.0001, Math.max(f24 * 0.85, f24 * 0.5 + (c.pulseDailyYieldPct || f24) * 0.5) / 100)
+      const mult = Math.min(4.5, Math.max(1.3, ((c.tvl || 0) >= 250000 ? 48 : 28) / Math.max(4, lpQ.binCount || 12)))
+      if (ld * totBud * mult < slip * 2.3) return false
     }
-    const swapQ=lpQ.autoSwapQuote,autoSwapGas=swapQ?.xray?.estimatedNetworkFeeSol||0,swapGas=autoSwapGas+preSellGas,openGas=lpQ.xray.estimatedNetworkFeeSol;
-    const postSwapY=availSolY+(swapQ?.receivedSol||0)-(swapQ?.swappedSol||0)-autoSwapGas;
-    const postSwapX=availTokenX+(swapQ?.receivedToken||0)-(swapQ?.swappedToken||0);
-    const carryoverFeeX=Math.max(0,postSwapX-lpQ.deployedX);
-    const netCashDelta=postSwapY-lpQ.deployedY-POSITION_RENT_SOL-openGas;
-    if(netCashDelta < -1e-9){
-      autonomousCloseBot(spec,vault,bot,market,`${reasonLabel}（自融资 SOL 不足覆盖租金，平仓回笼）`,false);
-      applyExitCooldown(vault,spec,bot.pool,pairLabel,exitCooldownMs,'自融资租金不足撤池冷却');
-      return false;
-    }
-    let swapSlippageSol=preSellSlip;
-    if(swapQ)swapSlippageSol+=swapQ.side==='BUY'?Math.max(0,swapQ.swappedSol-swapQ.receivedToken*market.activePrice):Math.max(0,swapQ.swappedToken*market.activePrice-swapQ.receivedSol);
-    const newAllocatedSol=lpQ.deployedValueQuote+carryoverFeeX*market.activePrice+POSITION_RENT_SOL;
+    if ((sq?.receivedToken ?? 0) + 1e-9 < lpQ.deployedX) return false
+    const [carX, spent] = [Math.max(0, (sq?.receivedToken ?? 0) - lpQ.deployedX),
+      lpQ.deployedY + (sq?.swappedSol ?? 0) + RENT + gas]
+    if (spent > v.cashSol) return false
+    v.cashSol = Math.max(0, v.cashSol - spent); v.totalGasSimulatedSol += gas; v.totalSwapSlippageSol += slip
+    const effB = Number.isFinite(prevCostBasisSol) && prevCostBasisSol > 0
+      ? (spent < prevCostBasisSol * 0.85 ? Math.min(prevCostBasisSol, spent * 1.15) : prevCostBasisSol) : spent
+    const bot = makeBotRec(s, c, m, adm, lpQ, {
+      alloc: spent, basis: effB, cumReal: Number(prevCumulativeRealizedSol) || 0, reb: prevReb, upTrails: consecutiveUpTrails,
+      openedAt: Number.isFinite(prevOpenedAt) && prevOpenedAt > 0 ? prevOpenedAt : Date.now(),
+      pk30: prevPeakFlow30mUsd, pkObs: prevPeakObsFlowSol, carX, imp: eImp, sSol,
+    })
+    v.activeBots.set(c.pool, bot)
+    if (!focusKey) focusKey = bot.botKey
+    emitRx(v, s, m, c.pool, `${c.symbolX}/SOL`, prevReb > 0 ? 'AUTO_REBALANCE_OPEN' : 'AUTO_LP_OPEN', 'LP开仓', lpQ.xray)
+    return true
+  }
 
-    if(enableEconomicRebalanceGate&&!spec.controlGroupFrozen){
-      const rebCostSol=swapSlippageSol+closeGas+swapGas+openGas;
-      const f24=cand.feeTvl24hPct||0,fPulse=cand.pulseDailyYieldPct||f24,liveDailyYield=Math.max(0.0001,Math.max(f24*0.85,f24*0.5+fPulse*0.5)/100);
-      const concMult=Math.min(4.0,Math.max(1.2,((cand.tvl||0)>=250000?48:28)/Math.max(4,lpQ.binCount||12)));
-      // First-passage Brownian dwell time E[tau] = (W / sigma_5m)^2 * (5/60)h, bounded in [0.25h, 4h]
-      const halfWidthFrac=Math.max(1,(lpQ.binCount||12)/2)*(Math.max(1,market.binStep||10)/10000);
-      const sigma5m=Math.max(0.0025,(Number(admission.volatilityPct)||0)/100);
-      const physDwellHours=Math.max(0.25,Math.min(4,((halfWidthFrac/sigma5m)**2)*(5/60)));
-      const obsHours=Math.max(0.15,(Date.now()-(bot.openedAt||Date.now()))/3600000);
-      const expHorizonHours=(bot.rebalanceCount||0)>=1?Math.min(physDwellHours,Math.max(0.25,0.5*physDwellHours+0.5*obsHours)):physDwellHours;
-      const expGain4hSol=liveDailyYield*(expHorizonHours/24)*newAllocatedSol*concMult;
-      if(expGain4hSol<rebCostSol*1.5){
-        bot.economicHoldCount=(bot.economicHoldCount||0)+1;
-        bot.lastRebalanceAt=Date.now();
-        const effRebMs=bot.binStep<=10?Math.max(spec.rebalanceOutMs,180000):Math.max(spec.rebalanceOutMs,120000);
-        const outDurationMs=bot.outOfRangeSince?Date.now()-bot.outOfRangeSince:0;
-        logger?.logEvent('REBALANCE_ECONOMIC_GATE_HOLD',{strategyId:spec.id,pool:bot.pool,pair:pairLabel,holdCount:bot.economicHoldCount,expHorizonHours:Number(expHorizonHours.toFixed(3)),expGain4hSol:Number(expGain4hSol.toFixed(6)),rebCostSol:Number(rebCostSol.toFixed(6))});
-        if(bot.economicHoldCount>=2||outDurationMs>=effRebMs*3){
-          autonomousCloseBot(spec,vault,bot,market,`${reasonLabel}（经济门禁连续拦截 ${bot.economicHoldCount} 次，主动撤池轮动）`,false);
-          applyExitCooldown(vault,spec,bot.pool,pairLabel,exitCooldownMs,'经济门禁连续拦截撤池冷却');
+  function reopenSingleSided(s, v, b, c, m, adm, closeMsg, cdReason, exited, openOpts = {}) {
+    const basis = Number.isFinite(b.costBasisSol) && b.costBasisSol > 0 ? b.costBasisSol : b.allocatedSol
+    const rec = closeBot(s, v, b, m, closeMsg, true)
+    const rSol = Math.min(rec, Math.max(0, v.cashSol - 0.0405))
+    if (adm.admitted && !c._fallback && rSol >= 0.35 && openBot(s, v, c, m, adm, rSol,
+      (b.rebalanceCount || 0) + 1, {
+        prevCostBasisSol: basis, prevCumulativeRealizedSol: (b.cumulativeRealizedSol || 0) + (rec - b.allocatedSol),
+        ...openOpts,
+      })) v.totalRebalances++
+    else { exited.add(`${s.id}:${b.pool}`); addCooldown(v, s, b.pool, `${b.symbolX}/SOL`, exitCooldownMs, cdReason) }
+  }
+
+  function canOpenPool(s, v, c, ck, exited, now) {
+    if (v.activeBots.has(c.pool) || exited.has(`${s.id}:${c.pool}`)) return false
+    const cd = v.cooldownPools.get(c.pool)
+    if (cd) { if (now < cd.untilMs) return false; v.cooldownPools.delete(c.pool) }
+    if ((c.scoresByStrategy?.[s.id] ?? 0) < 46 || c.tvl < s.minTvlUsd) return false
+    if ([...v.activeBots.values()].some(b => canonicalAssetKey(b) === ck)) return false
+    const globalC = STRATEGY_SPECS.filter(x => x.id !== s.id && !x.controlGroupFrozen &&
+      [...vaults.get(x.id).activeBots.values()].some(b => canonicalAssetKey(b) === ck)).length
+    return s.controlGroupFrozen || globalC < 2
+  }
+
+  const allBots = () => STRATEGY_SPECS.flatMap(s => [...vaults.get(s.id).activeBots.values()])
+  const findBot = fk => (!fk ? null : fk.includes(':')
+    ? (vaults.get(fk.split(':')[0])?.activeBots.get(fk.split(':')[1]) ?? null)
+    : (STRATEGY_SPECS.map(s => vaults.get(s.id).activeBots.get(fk)).find(Boolean) ?? null))
+
+  async function autonomousTick() {
+    if (stepBusy) return activeTickP
+    stepBusy = true; allocRot++; candleMemo.clear()
+    return (activeTickP = (async () => {
+      try {
+        const [now, activeSet, exited, tickMkts] = [Date.now(), new Set(), new Set(), new Map()]
+        for (const v of vaults.values()) {
+          for (const [p, cd] of v.cooldownPools) if (!cd || now >= cd.untilMs) v.cooldownPools.delete(p)
         }
-        return false;
-      }
-    }
-    const effectiveRecoveredSol=netCashDelta+newAllocatedSol,realized=effectiveRecoveredSol-bot.allocatedSol,nextReb=(bot.rebalanceCount||0)+1;
-    vault.cashSol+=netCashDelta;vault.realizedPnlSol+=realized;vault.totalRebalances++;
-    vault.totalGasSimulatedSol+=closeGas+swapGas+openGas;vault.totalSwapSlippageSol+=swapSlippageSol;
-    vault.activeBots.delete(bot.pool);
-    recordReceipt(vault,{id:`rx-${randomUUID().slice(0,8)}`,strategyId:spec.id,strategyLabel:spec.shortLabel,timestamp:Date.now(),slot:market.slot,pool:bot.pool,pair:pairLabel,type:'AUTO_REBALANCE_EXIT',summary:`[${spec.shortLabel}·移仓撤旧仓] ${pairLabel} · 原币留存结转估值 ${effectiveRecoveredSol.toFixed(4)} SOL (${realized>=0?'+':''}${realized.toFixed(4)} SOL)`,xray:closeXray});
-    if(swapQ?.xray){
-      const desc=swapQ.side==='SELL'?`仅卖出差额 ${swapQ.swappedToken.toFixed(3)} ${bot.symbolX} → ${swapQ.receivedSol.toFixed(4)} SOL`:`仅换入差额 ${swapQ.swappedSol.toFixed(4)} SOL → ${swapQ.receivedToken.toFixed(3)} ${bot.symbolX}`;
-      recordReceipt(vault,{id:`rx-${randomUUID().slice(0,8)}`,strategyId:spec.id,strategyLabel:spec.shortLabel,timestamp:Date.now(),slot:market.slot,pool:bot.pool,pair:pairLabel,type:'AUTO_NET_SWAP',summary:`[${spec.shortLabel}·移仓净额换汇] ${pairLabel} · ${desc} (纯冲击 ${netImpact.toFixed(0)}bps)`,xray:swapQ.xray});
-    }
-    pushClosedHistory(vault,spec,bot,effectiveRecoveredSol,realized,`${reasonLabel}（净额换汇自融资移仓）`,0,swapSlippageSol);
-    const liqOnlyValSol=lpQ.deployedValueQuote;
-    const origCostBasis=Number.isFinite(bot.costBasisSol)&&bot.costBasisSol>0?bot.costBasisSol:bot.allocatedSol;
-    const newBot={
-      id:`bot-${spec.id.slice(0,3)}-${randomUUID().slice(0,6)}`,botKey:`${spec.id}:${cand.pool}`,
-      strategyId:spec.id,strategyName:spec.name,strategyLabel:spec.shortLabel,strategyAccent:spec.accent,
-      pool:cand.pool,symbolX:cand.symbolX,symbolY:'SOL',assetTier:cand.assetTier||bot.assetTier||'MEME_FRESH',
-      binStep:market.binStep,openedAt:Date.now(),openedSlot:market.slot,lastSlot:market.slot,lastRebalanceAt:Date.now(),outOfRangeSince:null,
-      rebalanceCount:nextReb,passiveFillCount:0,shape:lpQ.shape,regime:admission.regime,layers:admission.layers,
-      lowerBinId:lpQ.lowerBinId,upperBinId:lpQ.upperBinId,binCount:lpQ.binCount,allocatedSol:newAllocatedSol,
-      costBasisSol:origCostBasis,cumulativeRealizedSol:(bot.cumulativeRealizedSol||0)+realized,
-      lockedRentSol:POSITION_RENT_SOL,singleSidedSol:Boolean(bot.singleSidedSol),
-      zeroSwapSkew:Boolean(bot.zeroSwapSkew??spec.zeroSwapSkew),volumeDecayExit:Boolean(bot.volumeDecayExit),dynamicFeeHarvest:Boolean(bot.dynamicFeeHarvest),maxTtlMs:Number(bot.maxTtlMs)||0,
-      entryFlow30mUsd:bot.entryFlow30mUsd||0,peakFlow30mUsd:bot.peakFlow30mUsd||0,peakObsFlowSol:bot.peakObsFlowSol||0,
-      sleeveRole:bot.sleeveRole||null,sleeveLabel:bot.sleeveLabel||null,
-      peakPnlPct:0,entryImpactBps:netImpact,initialEntryPrice:market.activePrice,
-      currentX:lpQ.deployedX,currentY:lpQ.deployedY,currentValueSol:newAllocatedSol,
-      solRatioPct:liqOnlyValSol>0?(lpQ.deployedY/liqOnlyValSol)*100:50,
-      carryoverX:carryoverFeeX,carryoverY:0,accruedFeeX:0,accruedFeeY:0,earnedFeesSol:0,unclaimedFeeSol:0,unclaimedFeeMarkToMarketSol:0,
-      pnlSol:0,pnlPct:0,inRange:true,activeId:market.activeId,currentPrice:market.activePrice,
-      exitDepthSol:marketExitDepthSol(market),dynamicFeeBps:market.feeParams.totalFeeBps,
-      poolScore:cand.scoresByStrategy?.[spec.id]||cand.score,poolTvlUsd:cand.tvl,poolVol24hUsd:cand.vol24h,poolFeeTvl24hPct:cand.feeTvl24hPct,
-      bins:lpQ.bins.map(b=>({...b,currentX:b.xHuman,currentY:b.yHuman})),miniSpectrum:[],sparkline:[{slot:market.slot,nav:Number(newAllocatedSol.toFixed(5))}]
-    };
-    newBot.miniSpectrum=buildMiniSpectrum(market,newBot);
-    vault.activeBots.set(cand.pool,newBot);
-    recordReceipt(vault,{id:`rx-${randomUUID().slice(0,8)}`,strategyId:spec.id,strategyLabel:spec.shortLabel,timestamp:Date.now(),slot:market.slot,pool:cand.pool,pair:pairLabel,type:'AUTO_REBALANCE_OPEN',summary:`[${spec.shortLabel}·净额自融资重挂] ${pairLabel} · ${lpQ.shape.toUpperCase()} [${lpQ.lowerBinId}~${lpQ.upperBinId}] · ${newAllocatedSol.toFixed(3)} SOL`,xray:lpQ.xray});
-    pushThought('EXEC',`${spec.shortLabel}·净额移仓完成`,pairLabel,`${reasonLabel} → 原币留存净额重挂 ${lpQ.shape.toUpperCase()} [${lpQ.lowerBinId}~${lpQ.upperBinId}] (${newAllocatedSol.toFixed(3)} SOL)`);
-    return true;
-  }
-
-  function autonomousAskRecoveryRebalance(spec,vault,bot,cand,market,reasonLabel){
-    if(!isFreshForTrading(market))return false;
-    markBotToMarket(vault,bot,market);
-    const closeXray=buildLpCloseXray({market,positionId:bot.id,lowerBinId:bot.lowerBinId,upperBinId:bot.upperBinId,bpsToRemove:10000});
-    const closeGas=closeXray.estimatedNetworkFeeSol,availY=bot.currentY+bot.accruedFeeY+(bot.carryoverY||0)+(bot.lockedRentSol||0)-closeGas,availX=bot.currentX+bot.accruedFeeX+(bot.carryoverX||0);
-    if(availX<=1e-9)return false;
-    const ladderBins=Math.max(5,Math.min(14,Math.round(520/Math.max(8,market.binStep)))),loBin=market.activeId+1,hiBin=market.activeId+ladderBins;
-    const lpQ=quoteLpDeposit(market,{lowerBinId:loBin,upperBinId:hiBin,shape:'spot',solAmount:0,tokenAmount:availX,autoBalance:false,slippageBps:100,maxBinSharePct:MAX_BIN_SHARE_PCT});
-    if(!lpQ.feasible)return false;
-    const dustX=Math.max(0,availX-lpQ.deployedX);
-    if(dustX>availX*0.35)return false;
-    const openGas=lpQ.xray.estimatedNetworkFeeSol,netCashDelta=availY-POSITION_RENT_SOL-openGas;
-    if(vault.cashSol+netCashDelta<0.02)return false;
-    const newAllocatedSol=lpQ.deployedValueQuote+dustX*market.activePrice+POSITION_RENT_SOL;
-    const effectiveRecoveredSol=netCashDelta+newAllocatedSol,realized=effectiveRecoveredSol-bot.allocatedSol,nextReb=(bot.rebalanceCount||0)+1;
-    vault.cashSol+=netCashDelta;vault.realizedPnlSol+=realized;vault.totalRebalances++;vault.totalGasSimulatedSol+=closeGas+openGas;vault.activeBots.delete(bot.pool);
-    pushClosedHistory(vault,spec,bot,effectiveRecoveredSol,realized,`${reasonLabel}（转挂零滑点Ask反抽卖墙）`);
-    const origCostBasis=Number.isFinite(bot.costBasisSol)&&bot.costBasisSol>0?bot.costBasisSol:bot.allocatedSol,nextCumRealized=(bot.cumulativeRealizedSol||0)+realized;
-    const newBot={
-      ...bot,id:`bot-${spec.id.slice(0,3)}-${randomUUID().slice(0,6)}`,openedAt:Date.now(),openedSlot:market.slot,lastSlot:market.slot,lastRebalanceAt:Date.now(),
-      outOfRangeSince:null,rebalanceCount:nextReb,consecutiveUpTrails:0,passiveFillCount:0,shape:'spot',askRecoveryMode:true,singleSidedSol:true,
-      zeroSwapSkew:Boolean(bot.zeroSwapSkew??spec.zeroSwapSkew),volumeDecayExit:Boolean(bot.volumeDecayExit),dynamicFeeHarvest:Boolean(bot.dynamicFeeHarvest),maxTtlMs:Number(bot.maxTtlMs)||0,
-      lowerBinId:lpQ.lowerBinId,upperBinId:lpQ.upperBinId,binCount:lpQ.binCount,allocatedSol:newAllocatedSol,costBasisSol:origCostBasis,cumulativeRealizedSol:nextCumRealized,
-      lockedRentSol:POSITION_RENT_SOL,peakPnlPct:0,entryImpactBps:0,initialEntryPrice:market.activePrice,currentX:lpQ.deployedX,currentY:0,
-      currentValueSol:newAllocatedSol,solRatioPct:0,carryoverX:dustX,carryoverY:0,accruedFeeX:0,accruedFeeY:0,earnedFeesSol:0,unclaimedFeeSol:0,unclaimedFeeMarkToMarketSol:0,pnlSol:0,pnlPct:0,
-      riskPnlPct:origCostBasis>0?(nextCumRealized/origCostBasis)*100:0,inRange:true,activeId:market.activeId,currentPrice:market.activePrice,
-      bins:lpQ.bins.map(b=>({...b,currentX:b.xHuman,currentY:b.yHuman})),sparkline:[{slot:market.slot,nav:Number(newAllocatedSol.toFixed(5))}]
-    };
-    newBot.miniSpectrum=buildMiniSpectrum(market,newBot);
-    vault.activeBots.set(cand.pool,newBot);
-    recordReceipt(vault,{id:`rx-${randomUUID().slice(0,8)}`,strategyId:spec.id,strategyLabel:spec.shortLabel,timestamp:Date.now(),slot:market.slot,pool:cand.pool,pair:`${cand.symbolX}/SOL`,type:'AUTO_ASK_RECOVERY',summary:`[${spec.shortLabel}·零滑点Ask反抽卖墙] ${cand.symbolX}/SOL · SPOT [${loBin}~${hiBin}] · 0bps换汇挂单回血`,xray:lpQ.xray});
-    pushThought('EXEC',`${spec.shortLabel}·零滑点反抽回血`,`${cand.symbolX}/SOL`,`${reasonLabel} → 拒绝插针底割肉，100% 原币零滑点转挂 Ask 卖墙 [${loBin}~${hiBin}]`);
-    return true;
-  }
-
-  function autonomousOpenBot(spec,vault,cand,market,admission,allocationSol,prevRebalanceCount=0,{consecutiveUpTrails=0,prevCostBasisSol=null,prevCumulativeRealizedSol=0,prevOpenedAt=null,prevPeakFlow30mUsd=0,prevPeakObsFlowSol=0}={}){
-    if(!isFreshForTrading(market)||market.mintY!==WSOL_MINT||market.mintX===WSOL_MINT)return false;
-    if(market.hasTransferHookX||market.isNonTransferableX||(Number(market.transferFeeBpsX)||0)>100){
-      logThrottledReject('TOKEN_2022_EXTENSION_BLOCKED',`t22:${spec.id}:${cand.pool}`,{strategyId:spec.id,pool:cand.pool,transferFeeBpsX:market.transferFeeBpsX||0,hasTransferHookX:Boolean(market.hasTransferHookX)});
-      return false;
-    }
-    const isSingleSidedSol=Boolean(spec.singleSidedSol||admission.singleSidedSol),pairLabel=`${cand.symbolX}/SOL`;
-    const isDynHarvest=Boolean(spec.dynamicFeeHarvest||admission.dynamicFeeHarvest);
-    const baseFeeBpsNow=Number(market.feeParams?.baseFeeBps)||0;
-    if(isDynHarvest&&baseFeeBpsNow>120){
-      logThrottledReject('POOL_BASE_FEE_TOO_HIGH',`bfee:${spec.id}:${cand.pool}`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,baseFeeBps:baseFeeBpsNow,limitBps:120});
-      return false;
-    }
-    const poolDepthSol=Math.max(0.5,market.totalPoolY+market.totalPoolX*market.activePrice);
-    const impactBins=Math.max(1,Math.ceil(spec.maxEntryImpactBps/Math.max(4,market.binStep)));
-    let nearSideSol=0;
-    for(let k=0;k<=impactBins;k++){const b=market.binMap.get(market.activeId+k);if(b)nearSideSol+=b.xHuman*b.price;}
-    const maxByImpactSol=!isSingleSidedSol&&nearSideSol>0?Math.max(0.22,nearSideSol*1.45+POSITION_RENT_SOL):allocationSol;
-    const totalBudgetSol=Math.min(allocationSol,Math.max(0.25,poolDepthSol*MAX_POOL_DEPTH_SHARE),maxByImpactSol),netDepositSol=totalBudgetSol-POSITION_RENT_SOL;
-    if(totalBudgetSol>vault.cashSol-0.04||netDepositSol<0.15)return false;
-    const lpQ=quoteLpDeposit(market,{lowerBinId:admission.lowerBinId,upperBinId:admission.upperBinId,shape:admission.shape,solAmount:netDepositSol,tokenAmount:0,autoBalance:!isSingleSidedSol,slippageBps:100,maxBinSharePct:MAX_BIN_SHARE_PCT});
-    if(!lpQ.feasible||lpQ.deployedValueQuote<0.15)return false;
-    const exitSolDepthNow=marketExitDepthSol(market),stopLossBps=Math.abs(Number(spec.stopLossPct)||5)*100;
-    const poolFeeBpsNow=Number(market.feeParams?.totalFeeBps)||0;
-    if(isSingleSidedSol&&market.activePrice>0){
-      const exitProbe=quoteSpotSwap(market,{side:'SELL',amountIn:lpQ.deployedValueQuote/market.activePrice,slippageBps:200});
-      const probeOk=exitProbe.feasible&&!exitProbe.partialFill&&!((exitProbe.unfilledIn||0)>1e-6);
-      const probeImpact=probeOk?exitProbe.priceImpactBps:9999;
-      const probeTotalCostBps=probeOk?(isDynHarvest?(baseFeeBpsNow+probeImpact):(Number(exitProbe.totalExecutionCostBps)||poolFeeBpsNow+probeImpact)):9999;
-      const maxExitTotalBps=stopLossBps*0.45;
-      if(!spec.controlGroupFrozen&&probeOk&&(probeTotalCostBps>maxExitTotalBps||(isDynHarvest&&poolFeeBpsNow+probeImpact>stopLossBps*0.90))){
-        logThrottledReject('POOL_FEE_EXCEEDS_STOP_BUDGET',`fee:${spec.id}:${cand.pool}`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,totalExitCostBps:Number(probeTotalCostBps.toFixed(1)),poolFeeBps:Number((isDynHarvest?baseFeeBpsNow:poolFeeBpsNow).toFixed(1)),exitImpactBps:Number(probeImpact.toFixed(1)),limitBps:Number(maxExitTotalBps.toFixed(1))});
-        return false;
-      }
-      const stab=recordAndCheckImpactStability(spec,cand.pool,market.slot,probeImpact,exitSolDepthNow);
-      if(!probeOk||!stab.ok){
-        logThrottledReject('POOL_EXIT_IMPACT_REJECTED',`eximp:${spec.id}:${cand.pool}:${stab.reason}`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,exitImpactBps:probeImpact,worstImpactBps:stab.worstImpactBps,samples:stab.samples,needed:stab.needed,reason:stab.reason,limitBps:spec.maxEntryImpactBps});
-        return false;
-      }
-    }
-    const maxBinSharePct=Math.max(0,...lpQ.bins.filter(b=>b.shareRaw&&b.shareRaw!=='0').map(b=>b.poolSharePct||0));
-    if(maxBinSharePct>MAX_BIN_SHARE_PCT){
-      logThrottledReject('POOL_BIN_SHARE_TOO_HIGH',`bsh:${spec.id}:${cand.pool}`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,maxBinSharePct});
-      return false;
-    }
-    const entryImpact=lpQ.autoSwapQuote?.priceImpactBps??0;
-    if(!isSingleSidedSol){
-      const roundTripCostBps=1.5*poolFeeBpsNow+0.5*entryImpact,maxRoundTripBps=stopLossBps*0.50;
-      if(!spec.controlGroupFrozen&&roundTripCostBps>maxRoundTripBps){
-        logThrottledReject('POOL_FEE_EXCEEDS_STOP_BUDGET',`fee:${spec.id}:${cand.pool}`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,roundTripCostBps:Number(roundTripCostBps.toFixed(1)),poolFeeBps:Number(poolFeeBpsNow.toFixed(1)),entryImpactBps:Number(entryImpact.toFixed(1)),limitBps:Number(maxRoundTripBps.toFixed(1))});
-        return false;
-      }
-      const stab=recordAndCheckImpactStability(spec,cand.pool,market.slot,entryImpact,exitSolDepthNow);
-      if(!stab.ok){
-        logThrottledReject('POOL_IMPACT_REJECTED',`imp:${spec.id}:${cand.pool}:${stab.reason}`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,impactBps:entryImpact,worstImpactBps:stab.worstImpactBps,samples:stab.samples,needed:stab.needed,reason:stab.reason,limitBps:spec.maxEntryImpactBps});
-        return false;
-      }
-    }else if(entryImpact>spec.maxEntryImpactBps){
-      logThrottledReject('POOL_IMPACT_REJECTED',`imp:${spec.id}:${cand.pool}:SINGLE_ENTRY`,{strategyId:spec.id,pool:cand.pool,pair:pairLabel,impactBps:entryImpact,limitBps:spec.maxEntryImpactBps});
-      return false;
-    }
-    const swapQ=lpQ.autoSwapQuote,swapGas=swapQ?.xray?.estimatedNetworkFeeSol||0,gasSol=lpQ.xray.estimatedNetworkFeeSol+swapGas;
-    const swapSlippageSol=swapQ?Math.max(0,swapQ.swappedSol-swapQ.receivedToken*market.activePrice):0;
-    if(!isSingleSidedSol&&swapSlippageSol>0){
-      const f24=cand.feeTvl24hPct||0,fPulse=cand.pulseDailyYieldPct||f24,liveDailyYield=Math.max(0.0001,Math.max(f24*0.85,f24*0.5+fPulse*0.5)/100);
-      const paybackHours=24,concMult=Math.min(4.5,Math.max(1.3,((cand.tvl||0)>=250000?48:28)/Math.max(4,lpQ.binCount||12)));
-      if(liveDailyYield*(paybackHours/24)*totalBudgetSol*concMult<swapSlippageSol*2*1.15){
-        logger?.logEvent('POOL_NEGATIVE_EV_SWAP_DRAG',{strategyId:spec.id,pool:cand.pool,pair:pairLabel,paybackHours,swapSlippageSol:Number(swapSlippageSol.toFixed(6))});
-        return false;
-      }
-    }
-    const leftoverBaseX=Math.max(0,(swapQ?.receivedToken??0)-lpQ.deployedX);
-    const spentSol=lpQ.deployedY+(swapQ?.swappedSol??0)+POSITION_RENT_SOL+gasSol;
-    if(spentSol>vault.cashSol)return false;
-    vault.cashSol=Math.max(0,vault.cashSol-spentSol);
-    vault.totalGasSimulatedSol+=gasSol;
-    vault.totalSwapSlippageSol+=swapSlippageSol;
-    const botKey=`${spec.id}:${cand.pool}`;
-    const liqValSol=lpQ.deployedValueQuote+leftoverBaseX*market.activePrice;
-    const initialValSol=liqValSol+POSITION_RENT_SOL;
-    const entryFlow30mUsd=Number(cand.fees30m)||0;
-    const initObsFlowSol=Number(poolMicroState.get(cand.pool)?.latest?.obsFlowSol)||0;
-    const effCostBasis=Number.isFinite(prevCostBasisSol)&&prevCostBasisSol>0?(spentSol<prevCostBasisSol*0.85?Math.min(prevCostBasisSol,spentSol*1.15):prevCostBasisSol):spentSol;
-    const bot={
-      id:`bot-${spec.id.slice(0,3)}-${randomUUID().slice(0,6)}`,botKey,strategyId:spec.id,strategyName:spec.name,strategyLabel:spec.shortLabel,strategyAccent:spec.accent,
-      pool:cand.pool,symbolX:cand.symbolX,symbolY:'SOL',assetTier:cand.assetTier||'MEME_FRESH',binStep:market.binStep,
-      openedAt:Number.isFinite(prevOpenedAt)&&prevOpenedAt>0?prevOpenedAt:Date.now(),openedSlot:market.slot,lastSlot:market.slot,lastRebalanceAt:Date.now(),outOfRangeSince:null,
-      rebalanceCount:prevRebalanceCount,consecutiveUpTrails,passiveFillCount:0,shape:lpQ.shape,regime:admission.regime,layers:admission.layers,
-      lowerBinId:lpQ.lowerBinId,upperBinId:lpQ.upperBinId,binCount:lpQ.binCount,allocatedSol:spentSol,costBasisSol:effCostBasis,cumulativeRealizedSol:Number(prevCumulativeRealizedSol)||0,
-      lockedRentSol:POSITION_RENT_SOL,singleSidedSol:isSingleSidedSol,
-      zeroSwapSkew:Boolean(admission.zeroSwapSkew??spec.zeroSwapSkew),
-      volumeDecayExit:Boolean(admission.volumeDecayExit??spec.volumeDecayExit),
-      dynamicFeeHarvest:isDynHarvest,
-      maxTtlMs:Number(admission.maxTtlMs??spec.maxTtlMs)||0,
-      entryFlow30mUsd,peakFlow30mUsd:Math.max(entryFlow30mUsd,Number(prevPeakFlow30mUsd)||0),peakObsFlowSol:Math.max(initObsFlowSol,Number(prevPeakObsFlowSol)||0),
-      sleeveRole:admission.sleeveRole||null,sleeveLabel:admission.sleeveLabel||null,
-      peakPnlPct:0,entryImpactBps:entryImpact,initialEntryPrice:market.activePrice,
-      currentX:lpQ.deployedX,currentY:lpQ.deployedY,currentValueSol:initialValSol,solRatioPct:liqValSol>0?(lpQ.deployedY/liqValSol)*100:100,
-      carryoverX:leftoverBaseX,carryoverY:0,accruedFeeX:0,accruedFeeY:0,earnedFeesSol:0,unclaimedFeeSol:0,unclaimedFeeMarkToMarketSol:0,
-      pnlSol:initialValSol-spentSol,pnlPct:((initialValSol-spentSol)/spentSol)*100,
-      inRange:isSingleSidedSol?(market.activeId>=lpQ.lowerBinId&&market.activeId<=lpQ.upperBinId+1):true,
-      activeId:market.activeId,currentPrice:market.activePrice,exitDepthSol:exitSolDepthNow,dynamicFeeBps:market.feeParams.totalFeeBps,
-      poolScore:cand.scoresByStrategy?.[spec.id]||cand.score,poolTvlUsd:cand.tvl,poolVol24hUsd:cand.vol24h,poolFeeTvl24hPct:cand.feeTvl24hPct,
-      bins:lpQ.bins.map(b=>({...b,currentX:b.xHuman,currentY:b.yHuman})),miniSpectrum:[],sparkline:[{slot:market.slot,nav:Number(initialValSol.toFixed(5))}]
-    };
-    bot.miniSpectrum=buildMiniSpectrum(market,bot);
-    vault.activeBots.set(cand.pool,bot);
-    if(!selectedFocusKey)selectedFocusKey=botKey;
-    recordReceipt(vault,{id:`rx-${randomUUID().slice(0,8)}`,strategyId:spec.id,strategyLabel:spec.shortLabel,timestamp:Date.now(),slot:market.slot,pool:cand.pool,pair:pairLabel,type:prevRebalanceCount>0?'AUTO_REBALANCE_OPEN':'AUTO_LP_OPEN',summary:`[${spec.shortLabel}·${prevRebalanceCount>0?'移仓重挂':'自动建仓'}] ${pairLabel} · ${lpQ.shape.toUpperCase()} [${lpQ.lowerBinId}~${lpQ.upperBinId}] · ${spentSol.toFixed(3)} SOL`,xray:lpQ.xray});
-    pushThought('EXEC',`${spec.shortLabel}·${prevRebalanceCount>0?'移仓完成':'自动入场'}`,pairLabel,`评分 ${bot.poolScore} (${cand.assetTier||'MEME_FRESH'} · ${cand.feeTvl24hPct.toFixed(2)}%/日) → 部署 ${lpQ.shape.toUpperCase()} [${lpQ.lowerBinId}~${lpQ.upperBinId}] (${spentSol.toFixed(2)} SOL，冲击 ${entryImpact.toFixed(0)}bps)`);
-    return true;
-  }
-
-  const getAllActiveBots=()=>{const out=[];for(const s of STRATEGY_SPECS)for(const b of strategyVaults.get(s.id).activeBots.values())out.push(b);return out;};
-  const getAllClosedBots=()=>{const out=[];for(const s of STRATEGY_SPECS)out.push(...strategyVaults.get(s.id).closedBotHistory);return out.sort((a,b)=>(b.closedAt||0)-(a.closedAt||0)).slice(0,60);};
-  function findBotByFocus(fk){
-    if(!fk)return null;
-    if(fk.includes(':')){const [sid,pool]=fk.split(':');return strategyVaults.get(sid)?.activeBots.get(pool)??null;}
-    for(const s of STRATEGY_SPECS){const b=strategyVaults.get(s.id).activeBots.get(fk);if(b)return b;}
-    return null;
-  }
-
-  async function autonomousTick(){
-    if(stepInFlight)return activeTickPromise;
-    stepInFlight=true;allocRotation++;tickCandleMemo.clear();
-    const runTick=(async()=>{
-    try{
-      const sweepNow=Date.now();
-      for(const v of strategyVaults.values())for(const [p,cd] of v.cooldownPools.entries())if(!cd||sweepNow>=cd.untilMs)v.cooldownPools.delete(p);
-      await scanGlobalPools(false);
-      const activePoolSet=new Set(),exitedThisTick=new Set();
-      for(const s of STRATEGY_SPECS)for(const p of strategyVaults.get(s.id).activeBots.keys())activePoolSet.add(p);
-      const allQualified=radarPools.filter(p=>p.stage==='QUALIFIED');
-      const byStratLists=STRATEGY_SPECS.map(s=>allQualified.filter(p=>(p.scoresByStrategy?.[s.id]??0)>=46).sort((a,b)=>{
-        if(s.id==='sol_sniper'){
-          const va=(a.varFeePct||0)>=0.25?1:0,vb=(b.varFeePct||0)>=0.25?1:0;
-          if(va!==vb)return vb-va;
-        }
-        return (b.scoresByStrategy?.[s.id]??0)-(a.scoresByStrategy?.[s.id]??0);
-      }));
-      const unionSet=new Map();
-      for(let r=0;r<15&&unionSet.size<24;r++)for(const list of byStratLists)if(r<list.length&&unionSet.size<24)unionSet.set(list[r].pool,list[r]);
-      for(const p of allQualified){if(unionSet.size>=24)break;if(!unionSet.has(p.pool))unionSet.set(p.pool,p);}
-      const qualifiedRadar=[...unionSet.values()],probeAllowSet=new Set();
-      for(const c of qualifiedRadar){if(probeAllowSet.size>=3)break;if(c.onChainSlot==null&&!activePoolSet.has(c.pool))probeAllowSet.add(c.pool);}
-      if(qualifiedRadar.length>0&&probeAllowSet.size<3){
-        for(let st=0;st<qualifiedRadar.length&&probeAllowSet.size<3;st++){
-          const c=qualifiedRadar[(probeCursor+st)%qualifiedRadar.length];
-          if(!activePoolSet.has(c.pool))probeAllowSet.add(c.pool);
-        }
-        probeCursor=(probeCursor+3)%qualifiedRadar.length;
-      }
-      const tickMarkets=new Map();
-      if(typeof loadPoolMarketsBatch==='function'){
-        const batchSpecs=[
-          ...[...activePoolSet].map(pool=>({pool,maxAgeMs:14000})),
-          ...[...probeAllowSet].filter(p=>!activePoolSet.has(p)).map(pool=>({pool,maxAgeMs:25000}))
-        ];
-        if(batchSpecs.length){
-          const batchRes=await loadPoolMarketsBatch(batchSpecs,{maxAgeMs:14000,allowNetworkFetch:true});
-          fidelityMetrics.rpcBatchCoalescedCalls++;
-          for(const [pool,m] of batchRes.entries())if(m){tickMarkets.set(pool,m);fidelityMetrics.mainnetRpcEvaluations++;}
-        }
-      }else{
-        await mapWithConcurrency(activePoolSet,rpcConcurrency,async pool=>{
-          const m=await loadPoolMarket(pool,{maxAgeMs:14000,allowNetworkFetch:true});
-          if(m){tickMarkets.set(pool,m);fidelityMetrics.mainnetRpcEvaluations++;}
-        });
-      }
-
-      for(const spec of STRATEGY_SPECS){
-        const vault=strategyVaults.get(spec.id);
-        for(const [pool,bot] of [...vault.activeBots.entries()]){
-          const market=tickMarkets.get(pool);if(!market)continue;
-          markBotToMarket(vault,bot,market);
-          const cand=radarPools.find(p=>p.pool===pool)||{pool,symbolX:bot.symbolX,symbolY:'SOL',assetTier:bot.assetTier,tvl:bot.poolTvlUsd??0,vol24h:bot.poolVol24hUsd??0,feeTvl24hPct:bot.poolFeeTvl24hPct??0,turnover24h:0,score:bot.poolScore,scoresByStrategy:{[spec.id]:bot.poolScore},_fallback:true};
-          const adm=await evaluate6LayerAdmission(spec,cand,market,bot.sleeveRole);
-          bot.regime=adm.regime;bot.layers=adm.layers;
-          const pairLabel=`${bot.symbolX}/SOL`;
-          const riskPnlPct=Number.isFinite(bot.riskPnlPct)?bot.riskPnlPct:bot.pnlPct;
-          if(riskPnlPct<=spec.stopLossPct||adm.regime==='STRESS_DUMP'){
-            const slReason=adm.regime==='STRESS_DUMP'?'M02 暴跌毒流门禁紧急撤池':`触发策略 ${spec.stopLossPct}% 硬止损线（纯 SOL 本位，含退出滑点与 Gas）`;
-            autonomousCloseBot(spec,vault,bot,market,slReason,false);
-            exitedThisTick.add(`${spec.id}:${pool}`);
-            if(stopLossCooldownMs>0){
-              applyExitCooldown(vault,spec,pool,pairLabel,stopLossCooldownMs,slReason);
-              pushThought('RISK',`${spec.shortLabel}·止损冷却锁定`,pairLabel,`锁定 ${Math.round(stopLossCooldownMs/60000)} 分钟禁入冷却`);
-            }
-            await persistCheckpointIfDue(true);continue;
+        await scanGlobalPools(false)
+        for (const s of STRATEGY_SPECS) for (const p of vaults.get(s.id).activeBots.keys()) activeSet.add(p)
+        const [allQ, uSet] = [radarPools.filter(p => p.stage === 'QUALIFIED'), new Map()]
+        const byS = STRATEGY_SPECS.map(s => allQ.filter(p => (p.scoresByStrategy?.[s.id] ?? 0) >= 46).sort((a, b) =>
+          (s.id === 'sol_sniper' ? ((b.varFeePct || 0) >= 0.25 ? 1 : 0) - ((a.varFeePct || 0) >= 0.25 ? 1 : 0) : 0) ||
+          (b.scoresByStrategy?.[s.id] ?? 0) - (a.scoresByStrategy?.[s.id] ?? 0)))
+        for (let r = 0; r < 15 && uSet.size < 24; r++) for (const l of byS) if (r < l.length && uSet.size < 24) uSet.set(l[r].pool, l[r])
+        for (const p of allQ) if (uSet.size < 24 && !uSet.has(p.pool)) uSet.set(p.pool, p)
+        const [qRadar, probeAllow] = [[...uSet.values()], new Set()]
+        for (const c of qRadar) if (probeAllow.size < 3 && c.onChainSlot == null && !activeSet.has(c.pool)) probeAllow.add(c.pool)
+        if (qRadar.length && probeAllow.size < 3) {
+          for (let st = 0; st < qRadar.length && probeAllow.size < 3; st++) {
+            const p = qRadar[(probeCursor + st) % qRadar.length].pool
+            if (!activeSet.has(p)) probeAllow.add(p)
           }
-          const outDurationMs=bot.outOfRangeSince?Date.now()-bot.outOfRangeSince:0;
-          const heldMs=Date.now()-bot.openedAt,heldMin=heldMs/60000,pureSol=bot.currentX<=1e-6;
-          const obsFlowSol=Number(poolMicroState.get(pool)?.latest?.obsFlowSol)||0;
-          const liveFlow30m=Number(cand.fees30m)||0;
-          if(liveFlow30m>(bot.peakFlow30mUsd||0))bot.peakFlow30mUsd=liveFlow30m;
-          if(obsFlowSol>(bot.peakObsFlowSol||0))bot.peakObsFlowSol=obsFlowSol;
-          if(bot.volumeDecayExit){
-            const ttlExit=bot.maxTtlMs>0&&heldMs>=bot.maxTtlMs;
-            const peak30=bot.peakFlow30mUsd||0,peakObs=bot.peakObsFlowSol||0;
-            const volDecay=heldMin>=8&&((cand._fallback&&obsFlowSol<=0)||(peak30>0&&liveFlow30m<peak30*0.30)||(peakObs>=0.5&&obsFlowSol<peakObs*0.25));
-            const bounceLock=pureSol&&(bot.passiveFillCount||0)>=1&&(bot.pnlPct>=1.5||(heldMin>=15&&bot.pnlPct>=0.40));
-            if(ttlExit||volDecay||bounceLock){
-              const code=ttlExit?'MEME_TTL_EXIT':volDecay?'VOLUME_DECAY_EXIT':'BOUNCE_PROFIT_LOCK';
-              const reasonText=ttlExit?`[${code}] 持仓满 ${Math.round(bot.maxTtlMs/60000)}m 硬TTL到期，零恋战撤池结算`:volDecay?`[${code}] 新狗成交量大幅萎缩 (30m $${liveFlow30m.toFixed(1)}/$${peak30.toFixed(1)}, 120s ${obsFlowSol.toFixed(2)}/${peakObs.toFixed(2)} SOL)，缩量即撤`:`[${code}] 纯SOL接针反弹止盈 (+${bot.pnlPct.toFixed(2)}%)，锁利撤池`;
-              autonomousCloseBot(spec,vault,bot,market,reasonText,false);
-              exitedThisTick.add(`${spec.id}:${pool}`);
-              applyExitCooldown(vault,spec,pool,pairLabel,exitCooldownMs,code);
-              await persistCheckpointIfDue(true);continue;
+          probeCursor = (probeCursor + 3) % qRadar.length
+        }
+        const fetchMkts = async (specs, maxAge) => {
+          if (!specs.length) return
+          const entries = typeof loadPoolMarketsBatch === 'function'
+            ? (fidelity.rpcBatchCoalescedCalls++, await loadPoolMarketsBatch(specs, { maxAgeMs: maxAge, allowNetworkFetch: true }))
+            : await Promise.all(specs.map(async sp => {
+              const p = typeof sp === 'string' ? sp : sp.pool
+              return [p, await loadPoolMarket(p, { maxAgeMs: maxAge, allowNetworkFetch: true })]
+            }))
+          for (const [p, m] of entries) if (m) { tickMkts.set(p, m); fidelity.mainnetRpcEvaluations++ }
+        }
+        const batchSpecs = [...[...activeSet].map(pool => ({ pool, maxAgeMs: 14000 })),
+          ...[...probeAllow].filter(p => !activeSet.has(p)).map(pool => ({ pool, maxAgeMs: 25000 }))]
+        await fetchMkts(typeof loadPoolMarketsBatch === 'function' ? batchSpecs
+          : [...activeSet].map(pool => ({ pool, maxAgeMs: 14000 })), 14000)
+
+        for (const s of STRATEGY_SPECS) {
+          const v = vaults.get(s.id)
+          for (const [pool, b] of [...v.activeBots]) {
+            const m = tickMkts.get(pool)
+            if (!m) continue
+            markBot(v, b, m)
+            const c = radarPools.find(p => p.pool === pool) || {
+              pool, symbolX: b.symbolX, symbolY: 'SOL', assetTier: b.assetTier, tvl: b.poolTvlUsd ?? 0,
+              vol24h: b.poolVol24hUsd ?? 0, feeTvl24hPct: b.poolFeeTvl24hPct ?? 0, turnover24h: 0,
+              score: b.poolScore, scoresByStrategy: { [s.id]: b.poolScore }, _fallback: true,
             }
-          }
-          if(bot.dynamicFeeHarvest){
-            const baseFeeBps=Number(market.feeParams?.baseFeeBps)||0,varFeeBps=Number(market.feeParams?.variableFeeBps)||0;
-            if(heldMin>=5&&varFeeBps<=Math.max(15,baseFeeBps*0.30)&&(pureSol||bot.pnlPct>=0.20||heldMin>=12)){
-              autonomousCloseBot(spec,vault,bot,market,`[DYNAMIC_FEE_WINDOW_CLOSED] 动态波动费回落至 ${varFeeBps.toFixed(1)}bps，收割窗口结束撤池`,false);
-              exitedThisTick.add(`${spec.id}:${pool}`);
-              applyExitCooldown(vault,spec,pool,pairLabel,exitCooldownMs,'DYNAMIC_FEE_WINDOW_CLOSED');
-              await persistCheckpointIfDue(true);continue;
+            const [adm, riskP] = [await evalAdmission(s, c, m, b.sleeveRole), Number.isFinite(b.riskPnlPct) ? b.riskPnlPct : b.pnlPct]
+            b.regime = adm.regime; b.layers = adm.layers
+            if (riskP <= s.stopLossPct || adm.regime === 'STRESS_DUMP') {
+              await exitAndCool(s, v, b, m, adm.regime === 'STRESS_DUMP' ? 'M02暴跌撤池' : '触发硬止损',
+                stopLossCooldownMs, '止损', exited)
+              continue
             }
-          }
-          if(spec.isPortfolioCombo){
-            const hourlyFeePct=heldMin>10?((bot.unclaimedFeeSol/bot.allocatedSol)/(heldMin/60))*100:0.1;
-            const minFloor=Math.max(0.15,(bot.peakPnlPct||0)*0.25);
-            const ratchet=(bot.peakPnlPct||0)>=0.55&&bot.pnlPct>=minFloor&&((!bot.inRange&&bot.pnlPct<=bot.peakPnlPct*0.58)||(bot.singleSidedSol&&pureSol&&bot.pnlPct>=0.32));
-            const deadRotate=heldMin>=45&&hourlyFeePct<0.025&&((bot.singleSidedSol&&pureSol)||bot.estExitCostSol<=bot.allocatedSol*0.015);
-            if(ratchet){
-              autonomousCloseBot(spec,vault,bot,market,`组合浮盈棘轮锁利 (峰值 +${bot.peakPnlPct.toFixed(2)}% → 锁定 ${bot.pnlPct>=0?'+':''}${bot.pnlPct.toFixed(2)}%)`,false);
-              exitedThisTick.add(`${spec.id}:${pool}`);
-              applyExitCooldown(vault,spec,pool,pairLabel,exitCooldownMs,'棘轮止盈冷却');
-              await persistCheckpointIfDue(true);continue;
+            const [outMs, heldMs, pureSol] = [b.outOfRangeSince ? Date.now() - b.outOfRangeSince : 0,
+              Date.now() - b.openedAt, b.currentX <= 1e-6]
+            const [heldMin, obsF, l30] = [heldMs / 60000, Number(microSt.get(pool)?.latest?.obsFlowSol) || 0, Number(c.fees30m) || 0]
+            if (l30 > (b.peakFlow30mUsd || 0)) b.peakFlow30mUsd = l30
+            if (obsF > (b.peakObsFlowSol || 0)) b.peakObsFlowSol = obsF
+            if (b.volumeDecayExit) {
+              const ttl = b.maxTtlMs > 0 && heldMs >= b.maxTtlMs
+              const vDec = heldMin >= 8 && ((c._fallback && obsF <= 0) ||
+                (b.peakFlow30mUsd > 0 && l30 < b.peakFlow30mUsd * 0.3) ||
+                (b.peakObsFlowSol >= 0.5 && obsF < b.peakObsFlowSol * 0.25))
+              const bnc = pureSol && (b.passiveFillCount || 0) >= 1 && (b.pnlPct >= 1.5 || (heldMin >= 15 && b.pnlPct >= 0.4))
+              if (ttl || vDec || bnc) {
+                const code = ttl ? 'MEME_TTL_EXIT' : vDec ? 'VOLUME_DECAY_EXIT' : 'BOUNCE_PROFIT_LOCK'
+                await exitAndCool(s, v, b, m, `[${code}]`, exitCooldownMs, code, exited)
+                continue
+              }
             }
-            if(deadRotate){
-              autonomousCloseBot(spec,vault,bot,market,`45m 实测收息偏慢 (${(hourlyFeePct*24).toFixed(2)}%/日)，组合主动换马`,false);
-              exitedThisTick.add(`${spec.id}:${pool}`);
-              applyExitCooldown(vault,spec,pool,pairLabel,Math.max(7200000,exitCooldownMs),'低费率换马冷却');
-              await persistCheckpointIfDue(true);continue;
+            const baseFloor = Math.max(15, (Number(m.feeParams?.baseFeeBps) || 0) * 0.3)
+            if (b.dynamicFeeHarvest && heldMin >= 5 && (Number(m.feeParams?.variableFeeBps) || 0) <= baseFloor &&
+              (pureSol || b.pnlPct >= 0.2 || heldMin >= 12)) {
+              await exitAndCool(s, v, b, m, '[DYNAMIC_FEE_WINDOW_CLOSED]', exitCooldownMs, 'DYNAMIC_FEE_WINDOW_CLOSED', exited)
+              continue
             }
-          }
-          if(bot.zeroSwapSkew){
-            const binsAbove=market.activeId-bot.upperBinId;
-            const effRebMs=bot.binStep<=10?Math.max(spec.rebalanceOutMs,180000):Math.max(spec.rebalanceOutMs,120000);
-            const bearishZeroSkew=adm.regime==='DOWNTREND_DEFENSIVE'||adm.regime==='STRESS_DUMP'||adm.regime==='SLOW_BLEED_DEFENSE'||adm.regime==='TOXIC_BID_DEFENSE'||adm.regime==='ENGINE_NO_LP_VETO'||cand._fallback;
-            if(bot.askRecoveryMode){
-              if(pureSol&&binsAbove>=1){
-                const origCostBasis=Number.isFinite(bot.costBasisSol)&&bot.costBasisSol>0?bot.costBasisSol:bot.allocatedSol;
-                const prevCumRealized=bot.cumulativeRealizedSol||0,prevAlloc=bot.allocatedSol;
-                const recSol=autonomousCloseBot(spec,vault,bot,market,`Ask 反抽卖墙成交，零滑点兑回 100% 纯 SOL (${bot.pnlSol>=0?'+':''}${bot.pnlSol.toFixed(4)} SOL)`,true);
-                const stepRealized=recSol-prevAlloc,reopenSol=Math.min(recSol,Math.max(0,vault.cashSol-0.0405));
-                const ladderBins=Math.max(5,Math.min(16,Math.round(480/Math.max(8,market.binStep))));
-                const bidAdm={...adm,singleSidedSol:true,zeroSwapSkew:true,shape:'spot',lowerBinId:market.activeId-ladderBins,upperBinId:market.activeId-1};
-                const reopened=adm.admitted&&!cand._fallback&&reopenSol>=0.35&&autonomousOpenBot(spec,vault,cand,market,bidAdm,reopenSol,(bot.rebalanceCount||0)+1,{consecutiveUpTrails:0,prevCostBasisSol:origCostBasis,prevCumulativeRealizedSol:prevCumRealized+stepRealized});
-                if(reopened)vault.totalRebalances++;
-                else{exitedThisTick.add(`${spec.id}:${pool}`);applyExitCooldown(vault,spec,pool,pairLabel,exitCooldownMs,'零滑点Ask反抽兑回后冷却');}
-                await persistCheckpointIfDue(true);
-              }else if(bearishZeroSkew){
-                autonomousCloseBot(spec,vault,bot,market,`Ask 反抽期触发风控退出 (${adm.regime})，直接撤池冷却`,false);
-                exitedThisTick.add(`${spec.id}:${pool}`);
-                applyExitCooldown(vault,spec,pool,pairLabel,exitCooldownMs,`Ask反抽期风控撤池 (${adm.regime})`);
-                await persistCheckpointIfDue(true);
-              }else if(market.activeId<bot.lowerBinId-6&&outDurationMs>=effRebMs&&Date.now()-bot.lastRebalanceAt>effRebMs){
-                const ok=autonomousAskRecoveryRebalance(spec,vault,bot,cand,market,`Ask 反抽墙偏离过大 (#${market.activeId} < #${bot.lowerBinId})，零滑点贴身重挂`);
-                if(!ok){
-                  autonomousCloseBot(spec,vault,bot,market,'Ask 反抽贴身重挂受阻，直接平仓退回 SOL',false);
-                  exitedThisTick.add(`${spec.id}:${pool}`);
-                  applyExitCooldown(vault,spec,pool,pairLabel,exitCooldownMs,'Ask重挂受阻撤池冷却');
+            if (s.isPortfolioCombo) {
+              const hFee = heldMin > 10 ? ((b.unclaimedFeeSol / b.allocatedSol) / (heldMin / 60)) * 100 : 0.1
+              const lock = b.peakPnlPct >= 0.55 && b.pnlPct >= Math.max(0.15, b.peakPnlPct * 0.25) &&
+                ((!b.inRange && b.pnlPct <= b.peakPnlPct * 0.58) || (b.singleSidedSol && pureSol && b.pnlPct >= 0.32))
+              const trim = heldMin >= 45 && hFee < 0.025 &&
+                ((b.singleSidedSol && pureSol) || b.estExitCostSol <= b.allocatedSol * 0.015)
+              if (lock || trim) {
+                await exitAndCool(s, v, b, m, '组合止盈或换马', exitCooldownMs, '组合退出', exited)
+                continue
+              }
+            }
+            const effMs = b.binStep <= 10 ? Math.max(s.rebalanceOutMs, 180000) : Math.max(s.rebalanceOutMs, 120000)
+            if (b.zeroSwapSkew) {
+              const bear = ['DOWNTREND_DEFENSIVE', 'STRESS_DUMP', 'SLOW_BLEED_DEFENSE',
+                'TOXIC_BID_DEFENSE', 'ENGINE_NO_LP_VETO'].includes(adm.regime) || c._fallback
+              const bidAdm = () => {
+                const lad = Math.max(5, Math.min(16, Math.round(480 / Math.max(8, m.binStep))))
+                return { ...adm, singleSidedSol: true, zeroSwapSkew: true, shape: 'spot', lowerBinId: m.activeId - lad, upperBinId: m.activeId - 1 }
+              }
+              if (b.askRecoveryMode) {
+                if (pureSol && m.activeId - b.upperBinId >= 1) reopenSingleSided(s, v, b, c, m, bidAdm(), 'Ask反抽兑回SOL转Bid', 'Ask兑回冷却', exited)
+                else if (bear) await exitAndCool(s, v, b, m, 'Ask风控撤池', exitCooldownMs, 'Ask风控', exited)
+                else if (m.activeId < b.lowerBinId - 6 && outMs >= effMs && Date.now() - b.lastRebalanceAt > effMs &&
+                  !askRecRebalance(s, v, b, c, m, 'Ask重挂')) {
+                  await exitAndCool(s, v, b, m, 'Ask重挂受阻', exitCooldownMs, 'Ask受阻', exited)
                 }
-                await persistCheckpointIfDue(true);
+                await persistCp(true)
+                continue
               }
-              continue;
-            }
-            if(!bot.inRange&&outDurationMs>=effRebMs&&Date.now()-bot.lastRebalanceAt>effRebMs){
-              if(pureSol){
-                const origCostBasis=Number.isFinite(bot.costBasisSol)&&bot.costBasisSol>0?bot.costBasisSol:bot.allocatedSol;
-                const prevCumRealized=bot.cumulativeRealizedSol||0,prevAlloc=bot.allocatedSol;
-                const recSol=autonomousCloseBot(spec,vault,bot,market,`现价上行突破区间 (#${market.activeId} > #${bot.upperBinId})，零滑点兑回纯SOL并转挂Bid阶梯`,true);
-                const stepRealized=recSol-prevAlloc,reopenSol=Math.min(recSol,Math.max(0,vault.cashSol-0.0405));
-                const ladderBins=Math.max(5,Math.min(16,Math.round(480/Math.max(8,market.binStep))));
-                const bidAdm={...adm,singleSidedSol:true,zeroSwapSkew:true,shape:'spot',lowerBinId:market.activeId-ladderBins,upperBinId:market.activeId-1};
-                const reopened=adm.admitted&&!cand._fallback&&reopenSol>=0.35&&autonomousOpenBot(spec,vault,cand,market,bidAdm,reopenSol,(bot.rebalanceCount||0)+1,{consecutiveUpTrails:0,prevCostBasisSol:origCostBasis,prevCumulativeRealizedSol:prevCumRealized+stepRealized});
-                if(reopened)vault.totalRebalances++;
-                else{exitedThisTick.add(`${spec.id}:${pool}`);applyExitCooldown(vault,spec,pool,pairLabel,exitCooldownMs,'零滑点上行转Bid冷却');}
-              }else{
-                if(bearishZeroSkew||adm.regime==='NO_LP_NEGATIVE_EV'){
-                  autonomousCloseBot(spec,vault,bot,market,`向下出界且趋势/毒流转弱 (${adm.regime})，直接撤池冷却`,false);
-                  exitedThisTick.add(`${spec.id}:${pool}`);
-                  applyExitCooldown(vault,spec,pool,pairLabel,exitCooldownMs,`零偏斜下跌撤池 (${adm.regime})`);
-                }else{
-                  const ok=autonomousAskRecoveryRebalance(spec,vault,bot,cand,market,`向下出界满 ${(effRebMs/1000).toFixed(0)}s 持币偏斜，零滑点转挂Ask反抽卖墙`);
-                  if(!ok){
-                    autonomousCloseBot(spec,vault,bot,market,'零滑点 Ask 反抽挂单受限，直接撤池退回 SOL',false);
-                    exitedThisTick.add(`${spec.id}:${pool}`);
-                    applyExitCooldown(vault,spec,pool,pairLabel,exitCooldownMs,'Ask挂单受限撤池冷却');
-                  }
+              if (!b.inRange && outMs >= effMs && Date.now() - b.lastRebalanceAt > effMs) {
+                if (pureSol) reopenSingleSided(s, v, b, c, m, bidAdm(), '上行转Bid', '上行转Bid冷却', exited)
+                else if (bear || adm.regime === 'NO_LP_NEGATIVE_EV' || !askRecRebalance(s, v, b, c, m, '向下偏斜转Ask')) {
+                  await exitAndCool(s, v, b, m, '零偏斜下跌撤池', exitCooldownMs, '下跌撤池', exited)
                 }
+                await persistCp(true)
               }
-              await persistCheckpointIfDue(true);
+              continue
             }
-            continue;
-          }
-          if(bot.singleSidedSol){
-            const binsAbove=market.activeId-bot.upperBinId;
-            if(!spec.isPortfolioCombo&&!spec.controlGroupFrozen&&pureSol&&!bot.askRecoveryMode){
-              const hourlyFeePct=heldMin>10?((bot.unclaimedFeeSol/bot.allocatedSol)/(heldMin/60))*100:0.1;
-              const liveStratScore=cand._fallback?0:(cand.scoresByStrategy?.[spec.id]??0);
-              const betterWaiting=allQualified.some(q=>q.pool!==pool&&!vault.activeBots.has(q.pool)&&(q.scoresByStrategy?.[spec.id]??0)>=60);
-              const zombieDead=heldMin>=45&&hourlyFeePct<0.025;
-              const scoreDecayed=heldMin>=20&&liveStratScore<46&&betterWaiting;
-              if(zombieDead||scoreDecayed){
-                const zReason=scoreDecayed?`池评分跌出合格线 (${liveStratScore.toFixed(1)} < 46)，100%纯SOL零滑点腾槽轮动`:`45m 实测收息偏慢 (${(hourlyFeePct*24).toFixed(2)}%/日)，100%纯SOL零滑点换马`;
-                autonomousCloseBot(spec,vault,bot,market,zReason,false);
-                exitedThisTick.add(`${spec.id}:${pool}`);
-                applyExitCooldown(vault,spec,pool,pairLabel,Math.max(3600000,exitCooldownMs),'纯SOL僵尸仓换马冷却');
-                await persistCheckpointIfDue(true);continue;
+            if (b.singleSidedSol) {
+              const hFee = heldMin > 10 ? ((b.unclaimedFeeSol / b.allocatedSol) / (heldMin / 60)) * 100 : 0.1
+              const lSc = c._fallback ? 0 : (c.scoresByStrategy?.[s.id] ?? 0)
+              const hasAlt = allQ.some(q => q.pool !== pool && !v.activeBots.has(q.pool) && (q.scoresByStrategy?.[s.id] ?? 0) >= 60)
+              if (!s.isPortfolioCombo && !s.controlGroupFrozen && pureSol && !b.askRecoveryMode &&
+                ((heldMin >= 45 && hFee < 0.025) || (heldMin >= 20 && lSc < 46 && hasAlt))) {
+                await exitAndCool(s, v, b, m, '纯SOL僵尸仓轮动', Math.max(3600000, exitCooldownMs), '僵尸仓冷却', exited)
+                continue
               }
-            }
-            const bounceHarvest=pureSol&&((bot.askRecoveryMode&&binsAbove>=1)||(bot.passiveFillCount>=2&&binsAbove>=1&&bot.pnlSol>0.005));
-            const prevUp=bot.consecutiveUpTrails||0,upTrailThreshold=6+Math.min(6,prevUp*2);
-            const upTrail=!bot.askRecoveryMode&&pureSol&&binsAbove>=upTrailThreshold&&outDurationMs>=(prevUp>=3?300000:Math.max(spec.rebalanceOutMs,120000));
-            const flipAsk=!bot.askRecoveryMode&&bot.currentX>1e-6&&market.activeId<bot.lowerBinId&&outDurationMs>=180000;
-            if(bounceHarvest||upTrail){
-              const emptyChaseBlocked=enableEconomicRebalanceGate&&!spec.controlGroupFrozen&&upTrail&&!bounceHarvest&&(bot.passiveFillCount||0)===0&&prevUp>=2&&(cand.pulseDailyYieldPct||cand.feeTvl24hPct||0)<0.8;
-              if(emptyChaseBlocked){
-                autonomousCloseBot(spec,vault,bot,market,`连续 ${prevUp} 次零成交空移且流量偏弱，主动换池停止追高`,false);
-                exitedThisTick.add(`${spec.id}:${pool}`);
-                applyExitCooldown(vault,spec,pool,pairLabel,Math.max(1800000,exitCooldownMs),'零成交空移换池冷却');
-                await persistCheckpointIfDue(true);continue;
-              }
-              const nextUp=bounceHarvest?0:prevUp+1;
-              const origCostBasis=Number.isFinite(bot.costBasisSol)&&bot.costBasisSol>0?bot.costBasisSol:bot.allocatedSol;
-              const prevCumRealized=bot.cumulativeRealizedSol||0,prevAlloc=bot.allocatedSol;
-              const lbl=bot.askRecoveryMode?`Ask 反抽卖墙成交，零滑点兑回 100% 纯 SOL (${bot.pnlSol>=0?'+':''}${bot.pnlSol.toFixed(4)} SOL)`:bounceHarvest?`插针反抽兑回 100% 纯 SOL 止盈 (+${bot.pnlSol.toFixed(4)} SOL)`:`现价上行偏离买盘墙 ${binsAbove} 格，零滑点上移跟单`;
-              const recSol=autonomousCloseBot(spec,vault,bot,market,lbl,true);
-              const stepRealized=recSol-prevAlloc,reopenSol=Math.min(recSol,Math.max(0,vault.cashSol-0.0405));
-              const reopened=adm.admitted&&!cand._fallback&&reopenSol>=0.35&&autonomousOpenBot(spec,vault,cand,market,adm,reopenSol,(bot.rebalanceCount||0)+1,{consecutiveUpTrails:nextUp,prevCostBasisSol:origCostBasis,prevCumulativeRealizedSol:prevCumRealized+stepRealized,prevOpenedAt:bot.openedAt,prevPeakFlow30mUsd:bot.peakFlow30mUsd||0,prevPeakObsFlowSol:bot.peakObsFlowSol||0});
-              if(reopened)vault.totalRebalances++;
-              else{exitedThisTick.add(`${spec.id}:${pool}`);applyExitCooldown(vault,spec,pool,pairLabel,exitCooldownMs,'单边撤池后冷却');}
-              await persistCheckpointIfDue(true);
-            }else if(flipAsk){
-              if(enableAskRecovery){
-                autonomousAskRecoveryRebalance(spec,vault,bot,cand,market,`跌穿纯SOL接针底线 (#${bot.lowerBinId}) 满 180s`);
-              }else{
-                autonomousCloseBot(spec,vault,bot,market,'跌穿纯SOL接针底线满 180s，按消融结论直接撤池止损（已停用Ask反抽）',false);
-                exitedThisTick.add(`${spec.id}:${pool}`);
-                applyExitCooldown(vault,spec,pool,pairLabel,exitCooldownMs,'跌穿买墙直接撤池冷却');
-              }
-              await persistCheckpointIfDue(true);
-            }
-          }else{
-            const effRebMs=bot.binStep<=10?Math.max(spec.rebalanceOutMs,180000):Math.max(spec.rebalanceOutMs,120000);
-            if(!bot.inRange&&outDurationMs>=effRebMs&&Date.now()-bot.lastRebalanceAt>effRebMs){
-              if(adm.admitted&&!cand._fallback){
-                const ok=autonomousRebalanceBot(spec,vault,bot,cand,market,adm,`游标 (#${market.activeId}) 脱离区间满 ${(effRebMs/1000).toFixed(0)}s`);
-                if(!ok&&!vault.activeBots.has(pool))exitedThisTick.add(`${spec.id}:${pool}`);
-              }else{
-                autonomousCloseBot(spec,vault,bot,market,`脱离区间且转弱 (${adm.regime})，轮动新池`,false);
-                exitedThisTick.add(`${spec.id}:${pool}`);
-                applyExitCooldown(vault,spec,pool,pairLabel,exitCooldownMs,`脱离区间转弱 (${adm.regime}) 冷却`);
-              }
-              await persistCheckpointIfDue(true);
-            }
-          }
-        }
-      }
-
-      const probedWithRegime=radarPools.filter(p=>p.regime!=null);
-      const breadthRatio=probedWithRegime.length>=4?probedWithRegime.filter(p=>p.breadthHealthy!==false&&p.regime!=='DOWNTREND_DEFENSIVE'&&p.regime!=='STRESS_DUMP'&&p.regime!=='TOXIC_BID_DEFENSE').length/probedWithRegime.length:0.65;
-      const breadthState=breadthRatio>=0.38?'RISK_ON':'DEFENSIVE_SHIELD';
-      const comboSpec=STRATEGY_MAP.get('alpha_portfolio'),comboVault=strategyVaults.get('alpha_portfolio');
-      if(comboVault){
-        comboVault.lastBreadthState=breadthState;
-        if(breadthState==='DEFENSIVE_SHIELD'){
-          for(const [p,b] of [...comboVault.activeBots.entries()]){
-            if(b.sleeveRole==='PULSE_SNIPER'||b.sleeveRole==='ALPHA_BOOST'){
-              const m=tickMarkets.get(p);
-              if(m){
-                autonomousCloseBot(comboSpec,comboVault,b,m,'[DEFENSIVE_SHIELD] 全市场宽度走弱，主动撤出高风险新狗/波动费翼持仓',false);
-                exitedThisTick.add(`alpha_portfolio:${p}`);
-                applyExitCooldown(comboVault,comboSpec,p,`${b.symbolX}/SOL`,exitCooldownMs,'DEFENSIVE_SHIELD收敛');
-              }
-            }
-          }
-          const coreBots=[...comboVault.activeBots.values()].filter(b=>b.sleeveRole==='CORE_ARB').sort((a,b)=>a.currentValueSol-b.currentValueSol);
-          while(coreBots.length>2){
-            const dropBot=coreBots.shift(),m=tickMarkets.get(dropBot.pool);
-            if(!m)break;
-            autonomousCloseBot(comboSpec,comboVault,dropBot,m,'[DEFENSIVE_SHIELD] 宽度护盾收缩老狗核至 2 槽上限',false);
-            exitedThisTick.add(`alpha_portfolio:${dropBot.pool}`);
-            applyExitCooldown(comboVault,comboSpec,dropBot.pool,`${dropBot.symbolX}/SOL`,exitCooldownMs,'DEFENSIVE_SHIELD限槽');
-          }
-        }
-      }
-
-      if(typeof loadPoolMarketsBatch!=='function'){
-        await mapWithConcurrency([...probeAllowSet],rpcConcurrency,async pool=>{
-          if(tickMarkets.has(pool))return;
-          const m=await loadPoolMarket(pool,{maxAgeMs:25000,allowNetworkFetch:true});
-          if(m){tickMarkets.set(pool,m);fidelityMetrics.mainnetRpcEvaluations++;}
-        });
-      }
-
-      const openSpecs=STRATEGY_SPECS.filter(s=>{
-        const v=strategyVaults.get(s.id),cap=s.isPortfolioCombo&&breadthState==='DEFENSIVE_SHIELD'?2:s.maxConcurrentBots;
-        return v.activeBots.size<cap;
-      });
-      if(enableNetworkRpc&&openSpecs.length>0){
-        const urgentRefresh=[];
-        for(const cand of qualifiedRadar){
-          if(urgentRefresh.length>=3)break;
-          let m=tickMarkets.get(cand.pool)??null;
-          if(!m){m=await loadPoolMarket(cand.pool,{maxAgeMs:120000,allowNetworkFetch:false});if(m)tickMarkets.set(cand.pool,m);}
-          if(m&&isFreshForTrading(m))continue;
-          const candKey=canonicalAssetKey(cand);
-          const neededByAny=openSpecs.some(spec=>{
-            const vault=strategyVaults.get(spec.id);
-            if(vault.activeBots.has(cand.pool)||exitedThisTick.has(`${spec.id}:${cand.pool}`))return false;
-            const cd=vault.cooldownPools.get(cand.pool);if(cd&&Date.now()<cd.untilMs)return false;
-            if((cand.scoresByStrategy?.[spec.id]??0)<46||cand.tvl<spec.minTvlUsd)return false;
-            if([...vault.activeBots.values()].some(b=>canonicalAssetKey(b)===candKey))return false;
-            const holders=STRATEGY_SPECS.filter(s=>s.id!==spec.id&&!s.controlGroupFrozen&&[...strategyVaults.get(s.id).activeBots.values()].some(b=>canonicalAssetKey(b)===candKey)).length;
-            return spec.controlGroupFrozen||holders<MAX_VAULTS_PER_ASSET;
-          });
-          if(neededByAny)urgentRefresh.push(cand.pool);
-        }
-        if(urgentRefresh.length){
-          if(typeof loadPoolMarketsBatch==='function'){
-            const freshMap=await loadPoolMarketsBatch(urgentRefresh.map(pool=>({pool,maxAgeMs:14000})),{maxAgeMs:14000,allowNetworkFetch:true});
-            fidelityMetrics.rpcBatchCoalescedCalls++;
-            for(const [pool,m] of freshMap.entries())if(m){tickMarkets.set(pool,m);fidelityMetrics.mainnetRpcEvaluations++;}
-          }else{
-            await mapWithConcurrency(urgentRefresh,rpcConcurrency,async pool=>{
-              const m=await loadPoolMarket(pool,{maxAgeMs:14000,allowNetworkFetch:true});
-              if(m){tickMarkets.set(pool,m);fidelityMetrics.mainnetRpcEvaluations++;}
-            });
-          }
-        }
-      }
-
-      for(const cand of qualifiedRadar){
-        let market=tickMarkets.get(cand.pool)??null;
-        if(!market){
-          market=await loadPoolMarket(cand.pool,{maxAgeMs:120000,allowNetworkFetch:false});
-          if(market)tickMarkets.set(cand.pool,market);
-        }
-        if(!market){cand.gateNote='⛓️ 正在轮询直采 Solana 主网 LbPair + BinArray…';continue;}
-        cand.onChainSlot=market.slot;cand.exitDepthSol=marketExitDepthSol(market);
-        const bestStratId=STRATEGY_SPECS.slice().sort((a,b)=>(cand.scoresByStrategy?.[b.id]??0)-(cand.scoresByStrategy?.[a.id]??0))[0]?.id||'balanced';
-        const refSpec=(cand.scoresByStrategy?.[bestStratId]??0)>0?STRATEGY_MAP.get(bestStratId):STRATEGY_MAP.get('balanced');
-        const refAdm=await evaluate6LayerAdmission(refSpec,cand,market);
-        const radarMicro=poolMicroState.get(cand.pool)?.latest;
-        const radarFlags=radarMicro?.engineAnalysis?.flags??[];
-        const breadthHealthy=refAdm.regime!=='DOWNTREND_DEFENSIVE'&&refAdm.regime!=='STRESS_DUMP'&&!radarMicro?.toxicBid&&!radarFlags.includes('TOXIC_BID')&&!radarFlags.includes('SLOW_BLEED_STRESS');
-        Object.assign(cand,{regime:breadthHealthy?refAdm.regime:(radarMicro?.toxicBid||radarFlags.includes('TOXIC_BID')?'TOXIC_BID_DEFENSE':refAdm.regime),breadthHealthy,layers:refAdm.layers,gateNote:refAdm.reason});
-        if(!isFreshForTrading(market)){cand.gateNote=`快照已过旧 (${Math.round((Date.now()-(market.receivedAt||0))/1000)}s > 15s)，暂不开仓`;continue;}
-        const rot=allocRotation%STRATEGY_SPECS.length,specOrder=[...STRATEGY_SPECS.slice(rot),...STRATEGY_SPECS.slice(0,rot)];
-        for(const spec of specOrder){
-          const vault=strategyVaults.get(spec.id);
-          if(vault.activeBots.has(cand.pool)||vault.activeBots.size>=spec.maxConcurrentBots||exitedThisTick.has(`${spec.id}:${cand.pool}`))continue;
-          const cd=vault.cooldownPools.get(cand.pool);
-          if(cd){if(Date.now()<cd.untilMs)continue;vault.cooldownPools.delete(cand.pool);}
-          if((cand.scoresByStrategy?.[spec.id]??0)<46||cand.tvl<spec.minTvlUsd)continue;
-          const openList=[...vault.activeBots.values()],candKey=canonicalAssetKey(cand);
-          if(openList.some(b=>canonicalAssetKey(b)===candKey))continue;
-          const holdersOfAsset=STRATEGY_SPECS.filter(s=>s.id!==spec.id&&!s.controlGroupFrozen&&[...strategyVaults.get(s.id).activeBots.values()].some(b=>canonicalAssetKey(b)===candKey)).length;
-          if(!spec.controlGroupFrozen&&holdersOfAsset>=MAX_VAULTS_PER_ASSET)continue;
-          if(spec.isPortfolioCombo){
-            if(openList.length>=(breadthState==='DEFENSIVE_SHIELD'?2:spec.maxConcurrentBots))continue;
-            const coreCnt=openList.filter(b=>b.sleeveRole==='CORE_ARB').length,sniperCnt=openList.filter(b=>b.sleeveRole==='PULSE_SNIPER').length,boostCnt=openList.filter(b=>b.sleeveRole==='ALPHA_BOOST').length;
-            const candidateRoles=[];
-            if(breadthState==='DEFENSIVE_SHIELD'){
-              if(cand.assetTier!=='MEME_VETERAN'||cand.binStep<15||cand.binStep>80)continue;
-              candidateRoles.push('CORE_ARB');
-            }else{
-              const canAlphaUse=p=>{
-                if(vault.activeBots.has(p.pool)||exitedThisTick.has(`${spec.id}:${p.pool}`))return false;
-                const pcd=vault.cooldownPools.get(p.pool);if(pcd&&Date.now()<pcd.untilMs)return false;
-                if((p.scoresByStrategy?.alpha_portfolio??0)<46||p.tvl<spec.minTvlUsd)return false;
-                const pk=canonicalAssetKey(p);
-                if(openList.some(b=>canonicalAssetKey(b)===pk))return false;
-                const holders=STRATEGY_SPECS.filter(s=>s.id!==spec.id&&!s.controlGroupFrozen&&[...strategyVaults.get(s.id).activeBots.values()].some(b=>canonicalAssetKey(b)===pk)).length;
-                return holders<MAX_VAULTS_PER_ASSET;
-              };
-              const hasPulseInRadar=qualifiedRadar.some(p=>canAlphaUse(p)&&p.assetTier==='MEME_FRESH'&&(p.pulseDailyYieldPct||p.feeTvl24hPct||0)>=15&&(p.pulseAccel??1)>=1.0);
-              const hasVetInRadar=qualifiedRadar.some(p=>canAlphaUse(p)&&p.assetTier==='MEME_VETERAN');
-              const hasBoostInRadar=qualifiedRadar.some(p=>{
-                if(!canAlphaUse(p))return false;
-                const fp=tickMarkets.get(p.pool)?.feeParams;
-                const bBps=fp?(Number(fp.baseFeeBps)||0):((p.baseFeePct||0)*100);
-                const vBps=fp?(Number(fp.variableFeeBps)||0):((p.varFeePct||0)*100);
-                const tBps=fp?(Number(fp.totalFeeBps)||0):(bBps+vBps);
-                return bBps<=120&&vBps>=Math.max(35,bBps*0.5)&&tBps<=380;
-              });
-              if(cand.assetTier==='MEME_VETERAN'){
-                if(coreCnt<2)candidateRoles.push('CORE_ARB');
-                else{
-                  if(boostCnt<1)candidateRoles.push('ALPHA_BOOST');
-                  if(boostCnt===0&&!hasBoostInRadar&&coreCnt+Math.max(hasPulseInRadar?2:0,sniperCnt)<spec.maxConcurrentBots)candidateRoles.push('CORE_ARB');
+              const bHarv = pureSol && ((b.askRecoveryMode && m.activeId - b.upperBinId >= 1) ||
+                (b.passiveFillCount >= 2 && m.activeId - b.upperBinId >= 1 && b.pnlSol > 0.005))
+              const prevUp = b.consecutiveUpTrails || 0
+              const upTr = !b.askRecoveryMode && pureSol && m.activeId - b.upperBinId >= 6 + Math.min(6, prevUp * 2) &&
+                outMs >= (prevUp >= 3 ? 300000 : Math.max(s.rebalanceOutMs, 120000))
+              if (bHarv || upTr) {
+                if (enableEconomicRebalanceGate && !s.controlGroupFrozen && upTr && !bHarv &&
+                  (b.passiveFillCount || 0) === 0 && prevUp >= 2 && (c.pulseDailyYieldPct || c.feeTvl24hPct || 0) < 0.8) {
+                  await exitAndCool(s, v, b, m, '停止追高换池', Math.max(1800000, exitCooldownMs), '停止追高', exited)
+                  continue
                 }
-              }else{
-                if(sniperCnt<2)candidateRoles.push('PULSE_SNIPER');
-                else{
-                  if(boostCnt<1)candidateRoles.push('ALPHA_BOOST');
-                  if(boostCnt===0&&!hasBoostInRadar&&Math.max(hasVetInRadar?2:0,coreCnt)+sniperCnt<spec.maxConcurrentBots)candidateRoles.push('PULSE_SNIPER');
-                }
+                reopenSingleSided(s, v, b, c, m, adm, '单边上移跟单', '单边撤池', exited, {
+                  consecutiveUpTrails: bHarv ? 0 : prevUp + 1, prevOpenedAt: b.openedAt,
+                  prevPeakFlow30mUsd: b.peakFlow30mUsd || 0, prevPeakObsFlowSol: b.peakObsFlowSol || 0,
+                })
+                await persistCp(true)
+              } else if (!b.askRecoveryMode && b.currentX > 1e-6 && m.activeId < b.lowerBinId && outMs >= 180000) {
+                if (enableAskRecovery) askRecRebalance(s, v, b, c, m, '跌穿买墙转Ask')
+                else await exitAndCool(s, v, b, m, '跌穿买墙直接撤池（已停用Ask反抽）', exitCooldownMs, '跌穿撤池', exited)
+                await persistCp(true)
               }
+            } else if (!b.inRange && outMs >= effMs && Date.now() - b.lastRebalanceAt > effMs) {
+              if (adm.admitted && !c._fallback) {
+                if (!rebalanceBot(s, v, b, c, m, adm, '脱离区间移仓') && !v.activeBots.has(pool)) exited.add(`${s.id}:${pool}`)
+              } else { await exitAndCool(s, v, b, m, '脱离区间转弱撤池', exitCooldownMs, '转弱撤池', exited); continue }
+              await persistCp(true)
             }
-            for(const nextRole of candidateRoles){
-              const comboAdm=await evaluate6LayerAdmission(spec,cand,market,nextRole);
-              if(!comboAdm.admitted)continue;
-              const comboNav=computeVaultSummary(vault).totalNavSol;
-              const shieldReserve=breadthState==='DEFENSIVE_SHIELD'?Math.max(spec.initialVaultSol*0.50,comboNav*0.50):spec.initialVaultSol*0.07;
-              const deployable=Math.max(0,vault.cashSol-shieldReserve-0.001);
-              const roleTarget=nextRole==='CORE_ARB'?(cand.assetTier==='MEME_VETERAN'?4.95:4.4):nextRole==='PULSE_SNIPER'?3.2:2.6;
-              const comboBudget=Math.min(deployable,roleTarget);
-              if(comboBudget>=0.5&&autonomousOpenBot(spec,vault,cand,market,comboAdm,comboBudget,0)){
-                await persistCheckpointIfDue(true);
-                break;
-              }
-            }
-            continue;
           }
-          const adm=refSpec.id===spec.id?refAdm:await evaluate6LayerAdmission(spec,cand,market);
-          if(!adm.admitted)continue;
-          const slotBudget=computeTieredSlotBudget(spec,Math.max(0,vault.cashSol-spec.initialVaultSol*0.06),spec.maxConcurrentBots-vault.activeBots.size,cand.assetTier);
-          if(slotBudget>=0.35&&autonomousOpenBot(spec,vault,cand,market,adm,slotBudget,0))await persistCheckpointIfDue(true);
         }
-        cand.activeStrategies=STRATEGY_SPECS.filter(s=>strategyVaults.get(s.id).activeBots.has(cand.pool)).map(s=>s.id);
-        cand.botActive=cand.activeStrategies.length>0;
-      }
-
-      const allActiveBots=getAllActiveBots();
-      radarStats.activeBotCount=allActiveBots.length;
-      radarStats.distinctActivePools=new Set(allActiveBots.map(b=>b.pool)).size;
-      radarStats.rpcProbedCount=radarPools.filter(p=>p.onChainSlot).length;
-      if(!selectedFocusKey||!findBotByFocus(selectedFocusKey))selectedFocusKey=allActiveBots[0]?.botKey??radarPools.find(p=>p.onChainSlot)?.pool??selectedFocusKey;
-      const stratSummaries=STRATEGY_SPECS.map(s=>{
-        const v=strategyVaults.get(s.id),sum=computeVaultSummary(v),prevSp=v.sparkline[v.sparkline.length-1];
-        if(!prevSp||Date.now()-prevSp.t>=4000){v.sparkline.push({t:Date.now(),nav:Number(sum.totalNavSol.toFixed(5))});if(v.sparkline.length>180)v.sparkline.shift();}
-        return sum;
-      });
-      const agg=getAggregateSummary(stratSummaries),prevPt=portfolioCurve[portfolioCurve.length-1];
-      if(!prevPt||Date.now()-prevPt.time>=4000){
-        const byId=Object.fromEntries(stratSummaries.map(s=>[s.id,Number(s.totalNavSol.toFixed(5))]));
-        portfolioCurve.push({time:Date.now(),alpha_portfolio:byId.alpha_portfolio??20,conservative:byId.conservative??20,balanced:byId.balanced??20,aggressive:byId.aggressive??20,sol_sniper:byId.sol_sniper??20,baselinePerStrategySol:20,totalNavSol:Number(agg.totalNavSol.toFixed(5)),baselineSol:agg.initialVaultSol,activeBots:agg.activeBotCount});
-        if(portfolioCurve.length>360)portfolioCurve.shift();
-      }
-      await persistCheckpointIfDue(false);
-    }finally{stepInFlight=false;activeTickPromise=null;tickCandleMemo.clear();}
-    })();
-    activeTickPromise=runTick;
-    return runTick;
+        const probed = radarPools.filter(p => p.regime != null)
+        const healthyR = probed.filter(p => p.breadthHealthy !== false &&
+          !['DOWNTREND_DEFENSIVE', 'STRESS_DUMP', 'TOXIC_BID_DEFENSE'].includes(p.regime))
+        const bState = (probed.length >= 4 ? healthyR.length / probed.length : 0.65) >= 0.38 ? 'RISK_ON' : 'DEFENSIVE_SHIELD'
+        const [cSpec, cVault] = [SMAP.get('alpha_portfolio'), vaults.get('alpha_portfolio')]
+        if (cVault) {
+          cVault.lastBreadthState = bState
+          if (bState === 'DEFENSIVE_SHIELD') {
+            for (const [p, b] of [...cVault.activeBots]) {
+              if (b.sleeveRole !== 'CORE_ARB' && tickMkts.get(p)) {
+                await exitAndCool(cSpec, cVault, b, tickMkts.get(p), '[DEFENSIVE_SHIELD] 收敛', exitCooldownMs, 'DEFENSIVE_SHIELD', exited)
+              }
+            }
+            const cores = [...cVault.activeBots.values()].filter(b => b.sleeveRole === 'CORE_ARB')
+              .sort((a, b) => a.currentValueSol - b.currentValueSol)
+            while (cores.length > 2) {
+              const db = cores.shift()
+              const m = tickMkts.get(db.pool)
+              if (!m) break
+              closeBot(cSpec, cVault, db, m, '[DEFENSIVE_SHIELD] 限槽')
+              exited.add(`alpha_portfolio:${db.pool}`)
+            }
+          }
+        }
+        if (typeof loadPoolMarketsBatch !== 'function') {
+          await fetchMkts([...probeAllow].filter(p => !tickMkts.has(p)).map(pool => ({ pool, maxAgeMs: 25000 })), 25000)
+        }
+        const maxBotsFor = s => (s.isPortfolioCombo && bState === 'DEFENSIVE_SHIELD' ? 2 : s.maxConcurrentBots)
+        const openSpecs = STRATEGY_SPECS.filter(s => vaults.get(s.id).activeBots.size < maxBotsFor(s))
+        if (enableNetworkRpc && openSpecs.length) {
+          const urg = []
+          for (const c of qRadar) {
+            if (urg.length >= 3) break
+            const m = tickMkts.get(c.pool) ?? await loadPoolMarket(c.pool, { maxAgeMs: 120000, allowNetworkFetch: false })
+            if (m) tickMkts.set(c.pool, m)
+            if (m && isFresh(m)) continue
+            const ck = canonicalAssetKey(c)
+            if (openSpecs.some(s => canOpenPool(s, vaults.get(s.id), c, ck, exited, now))) urg.push(c.pool)
+          }
+          await fetchMkts(urg.map(pool => ({ pool, maxAgeMs: 14000 })), 14000)
+        }
+        for (const c of qRadar) {
+          const m = tickMkts.get(c.pool) ?? await loadPoolMarket(c.pool, { maxAgeMs: 120000, allowNetworkFetch: false })
+          if (!m) { c.gateNote = '⛓️ 正在轮询直采主网…'; continue }
+          tickMkts.set(c.pool, m); c.onChainSlot = m.slot; c.exitDepthSol = exitDepthSol(m)
+          const bestId = STRATEGY_SPECS.slice()
+            .sort((a, b) => (c.scoresByStrategy?.[b.id] ?? 0) - (c.scoresByStrategy?.[a.id] ?? 0))[0]?.id || 'balanced'
+          const refS = SMAP.get((c.scoresByStrategy?.[bestId] ?? 0) > 0 ? bestId : 'balanced')
+          const refAdm = await evalAdmission(refS, c, m)
+          const [rm, rf] = [microSt.get(c.pool)?.latest, microSt.get(c.pool)?.latest?.engineAnalysis?.flags ?? []]
+          const healthy = refAdm.regime !== 'DOWNTREND_DEFENSIVE' && refAdm.regime !== 'STRESS_DUMP' &&
+            !rm?.toxicBid && !rf.includes('TOXIC_BID') && !rf.includes('SLOW_BLEED_STRESS')
+          Object.assign(c, {
+            regime: healthy ? refAdm.regime : (rm?.toxicBid || rf.includes('TOXIC_BID') ? 'TOXIC_BID_DEFENSE' : refAdm.regime),
+            breadthHealthy: healthy, layers: refAdm.layers, gateNote: refAdm.reason,
+          })
+          if (!isFresh(m)) continue
+          const [rot, ck, curNow] = [allocRot % STRATEGY_SPECS.length, canonicalAssetKey(c), Date.now()]
+          for (const s of [...STRATEGY_SPECS.slice(rot), ...STRATEGY_SPECS.slice(0, rot)]) {
+            const v = vaults.get(s.id)
+            if (v.activeBots.size >= maxBotsFor(s) || !canOpenPool(s, v, c, ck, exited, curNow)) continue
+            if (s.isPortfolioCombo) {
+              const openL = [...v.activeBots.values()]
+              const [cCnt, sCnt, bCnt] = ['CORE_ARB', 'PULSE_SNIPER', 'ALPHA_BOOST']
+                .map(r => openL.filter(b => b.sleeveRole === r).length)
+              const roles = bState === 'DEFENSIVE_SHIELD'
+                ? (c.assetTier === 'MEME_VETERAN' && c.binStep >= 15 && c.binStep <= 80 ? ['CORE_ARB'] : [])
+                : c.assetTier === 'MEME_VETERAN'
+                  ? (cCnt < 2 ? ['CORE_ARB'] : [...(bCnt < 1 ? ['ALPHA_BOOST'] : []),
+                    ...(bCnt === 0 && cCnt + sCnt < s.maxConcurrentBots ? ['CORE_ARB'] : [])])
+                  : (sCnt < 2 ? ['PULSE_SNIPER'] : [...(bCnt < 1 ? ['ALPHA_BOOST'] : []),
+                    ...(bCnt === 0 && cCnt + sCnt < s.maxConcurrentBots ? ['PULSE_SNIPER'] : [])])
+              for (const role of roles) {
+                const ca = await evalAdmission(s, c, m, role)
+                if (!ca.admitted) continue
+                const res = bState === 'DEFENSIVE_SHIELD'
+                  ? Math.max(s.initialVaultSol * 0.5, vaultSummary(v).totalNavSol * 0.5) : s.initialVaultSol * 0.07
+                const capRole = role === 'CORE_ARB' ? (c.assetTier === 'MEME_VETERAN' ? 4.95 : 4.4)
+                  : role === 'PULSE_SNIPER' ? 3.2 : 2.6
+                const bud = Math.min(Math.max(0, v.cashSol - res - 0.001), capRole)
+                if (bud >= 0.5 && openBot(s, v, c, m, ca, bud, 0)) { await persistCp(true); break }
+              }
+              continue
+            }
+            const adm = refS.id === s.id ? refAdm : await evalAdmission(s, c, m)
+            const bud = adm.admitted ? computeTieredSlotBudget(s, Math.max(0, v.cashSol - s.initialVaultSol * 0.06),
+              s.maxConcurrentBots - v.activeBots.size, c.assetTier) : 0
+            if (bud >= 0.35 && openBot(s, v, c, m, adm, bud, 0)) await persistCp(true)
+          }
+          c.activeStrategies = STRATEGY_SPECS.filter(s => vaults.get(s.id).activeBots.has(c.pool)).map(s => s.id)
+          c.botActive = c.activeStrategies.length > 0
+        }
+        const aBots = allBots()
+        radarStats = {
+          ...radarStats, activeBotCount: aBots.length, distinctActivePools: new Set(aBots.map(b => b.pool)).size,
+          rpcProbedCount: radarPools.filter(p => p.onChainSlot).length,
+        }
+        if (!focusKey || !findBot(focusKey)) focusKey = aBots[0]?.botKey ?? radarPools.find(p => p.onChainSlot)?.pool ?? focusKey
+        const sums = STRATEGY_SPECS.map(s => {
+          const [v, sum] = [vaults.get(s.id), vaultSummary(vaults.get(s.id))]
+          const sp = v.sparkline[v.sparkline.length - 1]
+          if (!sp || Date.now() - sp.t >= 4000) pushCap(v.sparkline, { t: Date.now(), nav: +sum.totalNavSol.toFixed(5) }, 180)
+          return sum
+        })
+        const agg = aggSummary(sums)
+        if (!curve.length || Date.now() - curve[curve.length - 1].time >= 4000) {
+          pushCap(curve, {
+            time: Date.now(), ...Object.fromEntries(sums.map(s => [s.id, +s.totalNavSol.toFixed(5)])),
+            baselinePerStrategySol: 20, totalNavSol: +agg.totalNavSol.toFixed(5),
+            baselineSol: agg.initialVaultSol, activeBots: agg.activeBotCount,
+          }, 360)
+        }
+        await persistCp(false)
+      } finally { stepBusy = false; activeTickP = null; candleMemo.clear() }
+    })())
   }
 
-  async function startLoop(){
-    if(loopTimer)return;
-    if(!(await restoreCheckpoint()))pushThought('BRAIN','纯SOL本位全自动点火','SYSTEM','五大纯 Meme (*/SOL) 策略金库已并行挂载 Solana 主网实时流，签名广播物理硬拦截已锁定');
-    void autonomousTick();
-    loopTimer=setInterval(()=>{void autonomousTick();},4000);
+  async function startLoop() {
+    if (!loopTimer) {
+      if (!(await restoreCp())) pushThought('BRAIN', '点火', 'SYSTEM', '五策略全自动托管已启动')
+      void autonomousTick()
+      loopTimer = setInterval(() => { void autonomousTick() }, 4000)
+    }
+  }
+  const stopLoop = () => { if (loopTimer) { clearInterval(loopTimer); loopTimer = null } }
+  const flushShutdown = async () => {
+    stopLoop()
+    if (activeTickP) try { await activeTickP } catch {}
+    await persistCp(true)
   }
 
-  function stopLoop(){if(loopTimer){clearInterval(loopTimer);loopTimer=null;}}
-  async function flushShutdown(){
-    stopLoop();
-    if(activeTickPromise){try{await activeTickPromise;}catch{}}
-    await persistCheckpointIfDue(true);
-  }
-
-  async function getDashboardPayload(focusOverride=null,{allowNetworkFetch=false}={}){
-    const strategies=STRATEGY_SPECS.map(s=>computeVaultSummary(strategyVaults.get(s.id))),summary=getAggregateSummary(strategies);
-    const activeBots=getAllActiveBots(),closedBotHistory=getAllClosedBots();
-    const focusRef=focusOverride||selectedFocusKey||activeBots[0]?.botKey||radarPools[0]?.pool||null;
-    const focusBot=findBotByFocus(focusRef),focusPool=focusBot?.pool||(focusRef?.includes(':')?focusRef.split(':')[1]:focusRef)||null;
-    const focusMarket=focusPool?await loadPoolMarket(focusPool,{maxAgeMs:25000,allowNetworkFetch}):null;
-    const focusCand=focusPool?radarPools.find(p=>p.pool===focusPool)??null:null;
+  async function getDashboardPayload(focusOverride = null, { allowNetworkFetch = false } = {}) {
+    const [strategies, activeBots] = [STRATEGY_SPECS.map(s => vaultSummary(vaults.get(s.id))), allBots()]
+    const closedBotHistory = STRATEGY_SPECS.flatMap(s => vaults.get(s.id).closedBotHistory)
+      .sort((a, b) => (b.closedAt || 0) - (a.closedAt || 0)).slice(0, 60)
+    const fRef = focusOverride || focusKey || activeBots[0]?.botKey || radarPools[0]?.pool || null
+    const fBot = findBot(fRef)
+    const fPool = fBot?.pool || (fRef?.includes(':') ? fRef.split(':')[1] : fRef) || null
+    const fm = fPool ? await loadPoolMarket(fPool, { maxAgeMs: 25000, allowNetworkFetch }) : null
+    const fc = fPool ? radarPools.find(p => p.pool === fPool) ?? null : null
     return {
-      startedAtIso:new Date(startedAt).toISOString(),strategyVersion:STRATEGY_VERSION,accountingStandard:ACCOUNTING_STANDARD,
-      uptimeHours:Number(((Date.now()-startedAt)/3600000).toFixed(3)),running:true,fidelityMetrics,summary,strategies,radarStats,radarPools,
-      activeBots,closedBotHistory,decisionFeed:decisionFeed.slice(0,80),interceptedReceipts:interceptedReceipts.slice(0,50),portfolioCurve,
-      focus:{
-        focusKey:focusBot?.botKey||focusPool,pool:focusPool,candidate:focusCand,bot:focusBot,
-        poolReceipts:focusPool?interceptedReceipts.filter(r=>r.pool===focusPool&&(!focusBot||r.strategyId===focusBot.strategyId)).slice(0,20):[],
-        market:focusMarket?{
-          pool:focusMarket.pool,slot:focusMarket.slot,ageSeconds:Math.max(0,Math.round((Date.now()-focusMarket.receivedAt)/1000)),
-          captureSource:focusMarket.captureSource,symbolX:focusCand?.symbolX||focusBot?.symbolX||focusMarket.mintX.slice(0,4),
-          symbolY:'SOL',binStep:focusMarket.binStep,
-          activeId:focusMarket.activeId,activePrice:focusMarket.activePrice,totalFeeBps:focusMarket.feeParams.totalFeeBps,
-          baseFeeBps:focusMarket.feeParams.baseFeeBps,protocolShareBps:focusMarket.feeParams.protocolShare,
-          totalPoolX:focusMarket.totalPoolX,totalPoolY:focusMarket.totalPoolY,exitDepthQuote:focusMarket.exitDepthQuote,nearbyBins:focusMarket.nearbyBins
-        }:null
-      }
-    };
+      startedAtIso: new Date(startedAt).toISOString(), strategyVersion: STRATEGY_VERSION,
+      accountingStandard: ACCOUNTING_STANDARD, uptimeHours: +((Date.now() - startedAt) / 3600000).toFixed(3),
+      running: true, fidelityMetrics: fidelity, summary: aggSummary(strategies), strategies, radarStats, radarPools,
+      activeBots, closedBotHistory, decisionFeed: feed.slice(0, 80), interceptedReceipts: rxList.slice(0, 50),
+      portfolioCurve: curve,
+      focus: {
+        focusKey: fBot?.botKey || fPool, pool: fPool, candidate: fc, bot: fBot,
+        poolReceipts: fPool ? rxList.filter(r => r.pool === fPool && (!fBot || r.strategyId === fBot.strategyId)).slice(0, 20) : [],
+        market: fm ? {
+          pool: fm.pool, slot: fm.slot, ageSeconds: Math.max(0, Math.round((Date.now() - fm.receivedAt) / 1000)),
+          captureSource: fm.captureSource, symbolX: fc?.symbolX || fBot?.symbolX || fm.mintX.slice(0, 4),
+          symbolY: 'SOL', binStep: fm.binStep, activeId: fm.activeId, activePrice: fm.activePrice,
+          totalFeeBps: fm.feeParams.totalFeeBps, baseFeeBps: fm.feeParams.baseFeeBps,
+          protocolShareBps: fm.feeParams.protocolShare, totalPoolX: fm.totalPoolX, totalPoolY: fm.totalPoolY,
+          exitDepthQuote: fm.exitDepthQuote, nearbyBins: fm.nearbyBins,
+        } : null,
+      },
+    }
   }
 
-  return {startLoop,stopLoop,flushShutdown,scanGlobalPools,autonomousTick,configure:({forceRescan=false}={})=>{if(forceRescan)lastGlobalScanAt=0;},getDashboardPayload,setFocusPool:p=>{selectedFocusKey=p;}};
+  return {
+    startLoop, stopLoop, flushShutdown, scanGlobalPools, autonomousTick,
+    configure: ({ forceRescan = false } = {}) => { if (forceRescan) lastScanAt = 0 },
+    getDashboardPayload, setFocusPool: p => { focusKey = p },
+  }
 }

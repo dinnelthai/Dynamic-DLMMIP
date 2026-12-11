@@ -1,38 +1,31 @@
-'use strict';
-function clearManagementView(){managementSelected=null;for(const id of ['manageAction','manageMeme','manageSol','manageStress','manageScore','manageRange','manageDelta'])put(id,'—')}
-function viewManagement(row){managementSelected=row??null;put('manageAction',actionNames[row?.action?.type]??'—');put('manageMeme',fmt(row?.inventoryAfterAction?.x));put('manageSol',fmt(row?.inventoryAfterAction?.y));put('manageStress',fmt(row?.postRisk?.stressLoss));put('manageScore',fmt(row?.score));const bins=row?.allocation?.bins;put('manageRange',Array.isArray(bins)?bins.length?Math.min(...bins.map(b=>b.binId))+' 至 '+Math.max(...bins.map(b=>b.binId)):'无 LP':'—');const before=positions.get(positionSelected)?.management?.managementPreview?.currentRisk?.stressLoss;put('manageDelta',Number.isFinite(before)&&Number.isFinite(row?.postRisk?.stressLoss)?fmt(row.postRisk.stressLoss-before):'—');renderManageRows()}
-function renderManageRows(){
-  const body=$('manageRows');body.replaceChildren();const m=positions.get(positionSelected)?.management?.managementPreview;
-  for(const type of posActions){const tr=document.createElement('tr'),rows=(m?.candidates??[]).filter(x=>x.action.type===type),ok=rows.filter(x=>x.feasible).sort((a,b)=>b.score-a.score),best=ok[0];cell(tr,actionNames[type]);cell(tr,m?ok.length+' / '+rows.length:'—');cell(tr,fmt(best?.scenarioEstimates?.pnlSol));cell(tr,fmt(best?.postRisk?.stressLoss));cell(tr,fmt(best?.estimatedOperationCostSol));const failures=[...new Set(rows.filter(x=>!x.feasible).map(x=>reasonText(x.reason)))];const reason=cell(tr,failures.length?failures.slice(0,2).join('；'):'—');reason.title=failures.join('；');reason.style.whiteSpace='normal';reason.style.maxWidth='180px';const td=cell(tr,'');const b=document.createElement('button');b.textContent=best?'查看':'不可用';b.disabled=!best;b.setAttribute('aria-pressed',String(managementSelected===best));b.addEventListener('click',()=>viewManagement(best));td.append(b);body.append(tr)}
+const renderManageRows = () => fillTable('manageRows', posActions, (t) => ((rs) => ((best, tr) => (btnCell(tr,
+  best ? '查看' : '无', !best, () => (managementSelected = best, renderManageRows())), tr))(rs.filter((x) =>
+  x.feasible).sort((a, b) => b.score - a.score)[0], rowOf([actionNames[t], String(rs.length)])))(
+  (positions.get(positionSelected)?.management?.managementPreview?.candidates ?? []).filter((x) =>
+    x.action.type === t)));
+function renderPosition() {
+  put('positionCount', String(positions.size));
+  fillTable('positionRows', [...positions.entries()], ([id, o]) => ((p) => ((tr) => (btnCell(tr, '查看', false,
+    () => positionSelected !== id && (positionGeneration++, positionSelected = id, managementSelected = null,
+      renderPosition())), tr))(rowOf([short(id), o.source, p.slot, `${p.lowerBinId}..${p.upperBinId}`])))(
+    o.snapshot), 5);
+  const o = positions.get(positionSelected), p = o?.snapshot, ps = JSON.stringify([positionSelected, p?.owner ?? null]);
+  $('positionPerformance').disabled = !p, renderManageRows(), renderMonitorSelection();
+  perfPositionScope !== ps ? (perfPositionScope = ps, S.perf = null, $('performanceSeriesView').hidden = true,
+    clearEls(['performanceWindowFields', 'performanceSeriesRows'])) : S.perf && renderPerfWindow();
 }
-function drawPositionBins(chart,p,r,ref,val){
-  const rows=p.accounting.rows.map(b=>({id:b.binId,y:approx(b.principalY,9),x:approx(b.principalX,p.snapshot.decimalsX)}));
-  if(rows.some(b=>b.x===null||b.y===null)){chart.textContent='金额超出安全估值精度；请查看整数数量表';return}
-  const active=r.market?.activeId,lo=Math.min(p.lowerBinId,Number.isInteger(active)?active:p.lowerBinId),hi=Math.max(p.upperBinId,Number.isInteger(active)?active:p.upperBinId),span=hi-lo+1,max=Math.max(...rows.map(b=>b.y+b.x*ref));
-  if(span>1500||!Number.isFinite(max)||max<=0){chart.textContent='分布超出绘图范围；请查看数量表';return}
-  const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox','0 0 600 185');svg.setAttribute('role','img');svg.setAttribute('aria-label','仓位逐 Bin 本金 SOL 估值');
-  const element=(name,attrs)=>{const e=document.createElementNS(ns,name);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);svg.append(e);return e},w=560/span;
-  for(const b of rows){let y=145;for(const [v,color] of [[b.y,'#64c9b1'],[b.x*ref,'#ac8af8']]){if(v<=0)continue;const h=125*v/max;y-=h;const rect=element('rect',{x:20+(b.id-lo)*w,y,width:Math.max(.3,w*.82),height:h,fill:color});const title=document.createElementNS(ns,'title');title.textContent='Bin '+b.id+' · '+fmt(v)+' SOL';rect.append(title)}}
-  if(Number.isInteger(active)){const x=20+(active-lo+.4)*w;element('line',{x1:x,x2:x,y1:10,y2:150,stroke:'#e7c289','stroke-dasharray':'4 3'});element('text',{x:Math.min(510,Math.max(20,x)),y:163,fill:'#e7c289','font-size':10}).textContent='Active '+active}
-  chart.append(svg);const note=document.createElement('small');note.textContent='青绿 SOL / 紫色 MEME · 本金估值 '+fmt(val)+' SOL · 非实际退出价值';chart.append(note); }
-function renderPosition(){
-  const body=$('positionRows');body.replaceChildren();put('positionCount',String(positions.size));for(const [id,o] of positions){const p=o.snapshot,tr=document.createElement('tr');if(id===positionSelected)tr.classList.add('viewing');cell(tr,id.slice(0,7)+'…'+id.slice(-5)).title=id;cell(tr,o.source==='service'?'本地采集':'手动归档');cell(tr,p.slot);cell(tr,p.lowerBinId+' 至 '+p.upperBinId);cell(tr,exactAmount(p.currentPrincipalRaw.y,9));cell(tr,exactAmount(p.currentPrincipalRaw.x,p.snapshot.decimalsX));const td=cell(tr,'');const b=document.createElement('button');b.textContent='查看';b.setAttribute('aria-pressed',String(id===positionSelected));b.addEventListener('click',()=>{if(positionSelected===id)return;positionGeneration++;positionSelected=id;put('managementStatus','');clearManagementView();renderPosition()});td.append(b);body.append(tr)}
-  if(!positions.size){const tr=document.createElement('tr');cell(tr,'尚无该 Pool 的可查看仓位').colSpan=7;body.append(tr)}
-  put('positionListStatus',positions.size?'显示采集与导入的快照，不代表钱包全部仓位。':'尚未导入仓位快照。');
-  const o=positions.get(positionSelected),p=o?.snapshot,r=o?.management,m=r?.managementPreview;
-  for(const [id,v] of Object.entries({posAddress:p?.position,posOwner:p?.owner,posSlot:p?.slot,posActive:r?.market?.activeId??(o?.source==='service'&&monitoring.get(positionSelected)?.commonMarketCapture?monitoring.get(positionSelected)?.activeId:null),posRatio:fmt(m?.currentRisk?.worstRatio==null?null:m.currentRisk.worstRatio*100),posStress:fmt(m?.currentRisk?.stressLoss),posHistory:m?m.controls?.operationHistorySupplied?'已提供（未验收）':'缺失':'—',posCooldown:m?m.controls?.cooldownElapsed?'模型满足':'未满足或未知':'—',posBudget:m?m.controls?.rebalanceBudgetAvailable?'模型满足':'未满足或未知':'—'}))put(id,v);
-  put('posAlerts',m?[...new Set([...m.alerts,...m.currentRisk.violations])].map(reasonText).join('；')||'模型未报告风险标志（未验收）':'尚未获得匹配风险报告');put('manageReason',m?((r.terminalBinding?'本地研究结果：':'归档结果：')+(m.selected?actionNames[m.selected.action.type]:'无选中动作')+' · '+reasonText(m.reason)):'等待 T10 同源仓位分析报告。');
-  const assets=$('posAssets');assets.replaceChildren();for(const [label,k,d] of [['SOL','y',9],['MEME','x',p?.snapshot.decimalsX]]){const tr=document.createElement('tr');cell(tr,label);for(const field of ['currentPrincipalRaw','pendingFeeRaw','claimedLifetimeRaw'])cell(tr,exactAmount(p?.[field]?.[k],d));assets.append(tr)}
-  const chart=$('posChart');chart.replaceChildren();const binBody=$('posBinRows');binBody.replaceChildren();const accountingRows=p?.accounting?.rows??[];for(const b of accountingRows){const tr=document.createElement('tr');cell(tr,b.binId);cell(tr,exactAmount(b.principalY,9));cell(tr,exactAmount(b.principalX,p.snapshot.decimalsX));cell(tr,exactAmount(b.feeY,9));cell(tr,exactAmount(b.feeX,p.snapshot.decimalsX));binBody.append(tr)}$('positionPerformance').disabled=!p;const ref=r?.referencePriceSolPerMeme,sol=approx(p?.currentPrincipalRaw.y,9),meme=approx(p?.currentPrincipalRaw.x,p?.snapshot.decimalsX),fs=approx(p?.pendingFeeRaw.y,9),fm=approx(p?.pendingFeeRaw.x,p?.snapshot.decimalsX);
-  const val=Number.isFinite(ref)&&sol!==null&&meme!==null?sol+meme*ref:null,fee=Number.isFinite(ref)&&fs!==null&&fm!==null?fs+fm*ref:null;
-  put('positionValue',fmt(val));put('positionFee',fmt(fee)); if(!p||!Number.isFinite(val)||val<=0){chart.textContent=p?'缺少匹配估值或本金为空；查看数量表':'选择仓位快照'}else{
-    drawPositionBins(chart,p,r,ref,val)}
-  renderManageRows();renderMonitorSelection();
-  if(page==='performance')put('performanceScope',p?'Position '+p.position.slice(0,8)+'…'+p.position.slice(-5):target?'当前 Pool '+target.slice(0,8)+'…':'当前 Pool 未选择');
-  const perfScope=JSON.stringify([positionSelected,p?.owner??null]);if(perfPositionScope!==perfScope){perfPositionScope=perfScope;perfGeneration++;perfWindow=null;$('performanceWindowFile').value='';$('performanceWindowFields').replaceChildren();$('performanceSeriesView').hidden=true;$('performanceSeriesFields').replaceChildren();$('performanceSeriesRows').replaceChildren();put('performanceWindowStatus','仓位已切换，请导入当前仓位的核算报告。')}
-  else if(perfWindow)renderPerfWindow(); }
-function resetPositions(){lifecycleGeneration++;lifecycleReport=null;$('lifecycleFile').value='';$('lifecycleFields').replaceChildren();put('lifecycleStatus','导入当前 Pool 的已关闭仓位报告。');perfGeneration++;perfWindow=null;$('performanceWindowFile').value='';$('performanceWindowFields').replaceChildren();$('performanceSeriesView').hidden=true;$('performanceSeriesFields').replaceChildren();$('performanceSeriesRows').replaceChildren();put('performanceWindowStatus','导入当前仓位的 T16 诊断报告。');monitoring.clear();monitorSignature='';renderMonitorRows();put('managementStatus','');put('performanceScope',target?'当前 Pool '+target.slice(0,8)+'…':'当前 Pool 未选择');positionGeneration++;positions.clear();positionSelected=null;clearManagementView();$('positionFile').value='';$('managementFile').value='';put('positionImportStatus','先选择 Pool，再导入快照。');renderPosition()}
-$('clearPositions').addEventListener('click',resetPositions);
-async function readJson(file){if(!file)throw Error('未选择文件');if(file.size>8*1024*1024)throw Error('文件超过 8 MB');return JSON.parse(await file.text())}
-$('positionFile').addEventListener('change',async()=>{const g=++positionGeneration;try{if(!target)throw Error('先设置目标池');const p=validatePosition(await readJson($('positionFile').files[0]),target);if(g!==positionGeneration)return;const previous=positions.get(p.position);if(previous?.source==='service')throw Error('该仓位正在由本地服务采集；请使用采集快照，避免覆盖');positions.set(p.position,{source:'archive',snapshot:p,management:previous?.snapshot.rawHash===p.rawHash&&previous.snapshot.slot===p.slot&&previous.snapshot.owner===p.owner&&previous.snapshot.snapshot.decimalsX===p.snapshot.decimalsX?previous.management:null});positionSelected=p.position;clearManagementView();renderPosition();put('positionImportStatus','已导入未验收的仓位快照。')}catch(e){if(g===positionGeneration)put('positionImportStatus','导入失败：'+e.message)}});
-$('managementFile').addEventListener('change',async()=>{const g=++positionGeneration;try{const {terminalBinding:ignored,reviewId:ignoredId,...r}=await readJson($('managementFile').files[0]);if(g!==positionGeneration)return;const id=r?.managementPreview?.position?.address,o=positions.get(id);if(!o)throw Error('先导入同一仓位的 T05 快照');validateManagement(r,target,o.snapshot);o.management=r;positionSelected=id;clearManagementView();renderPosition();if(r.managementPreview.selected){const best=r.managementPreview.candidates.find(x=>JSON.stringify(x)===JSON.stringify(r.managementPreview.selected));viewManagement(best)}put('positionImportStatus','管理报告已匹配仓位快照，仅供归档审阅。')}catch(e){if(g===positionGeneration)put('positionImportStatus','导入失败：'+e.message)}});
+const resetPositions = () => (S.life = S.perf = null, S.mon.clear(), renderMonitorRows(), positionGeneration++,
+  positions.clear(), positionSelected = managementSelected = null, renderPosition());
+const renderMonitorRows = () => fillTable('monitorRows', [...S.mon.entries()], ([id, x]) => [short(id),
+  reasonText(x.reason), manageReady(x, positions.get(id)) ? '匹配' : '未就绪'], 3);
+const renderMonitorSelection = () => ((x, o) => ((ready) => ($('manageGateDot').dataset.ready = String(ready),
+  $('evaluatePosition').disabled = !ready || !!S.busy.mgmt))(manageReady(x, o)))(
+  S.mon.get(positionSelected), positions.get(positionSelected));
+const applyMonitoring = (rows) => (S.mon = new Map((Array.isArray(rows) ? rows : []).filter((x) => addr(x?.position)
+  && ['BLOCKED', 'CAPTURED_UNVERIFIED'].includes(x.status)).map((x) => [x.position, { ...x, rangeExpiresAt:
+  x.commonMarketCapture ? Math.min(x.expiresAt, S.mkt?.expiresAt ?? 0) : 0 }])), renderMonitorRows(),
+renderMonitorSelection());
+const clearWalletPositions = ({ preserveAccounting = false } = {}) => (!preserveAccounting && (accountingGeneration++,
+  $('positionAccountingFields').replaceChildren()), S.gen.pr = (S.gen.pr || 0) + 1, S.wIdx = null,
+$('walletPositionRows').replaceChildren());
+on('clearPositions', 'click', resetPositions);

@@ -44,3 +44,20 @@ test('paperTargetMode corroborates matching independent references and caps dive
  assert.equal(div.valid,true);assert.equal(div.basis,'TARGET_POOL');assert.equal(div.confidence,'LOW');assert.equal(div.referenceDivergent,true);
  assert.equal(E.referenceUncertainty({market:{...baseEvt,ref:div},history:[1,2,3]},cfg),cfg.uncertaintySol*2);
 });
+
+test('LIVE-6: targetPoolReference bounds decimalsX 0..18 and causalSwapProxyMarkout guards underflow',async()=>{
+ const {causalSwapProxyMarkout}=await import('./review-observations.mjs');
+ assert.throws(()=>targetPoolReference({...m,decimalsX:19},now),/PAPER_TARGET_CAPTURE_INVALID/);
+ assert.throws(()=>targetPoolReference({...m,decimalsX:-1},now),/PAPER_TARGET_CAPTURE_INVALID/);
+ const hist={status:'CAPTURED_UNVERIFIED',receivedAt:now,evidence:{decoded:{
+  pool:'target',position:null,status:'EVENTS_DECODED_UNVERIFIED',gaps:[],
+  transactions:[{signature:'s1',slot:1,success:true,blockTime:65},{signature:'s2',slot:2,success:true,blockTime:65}],
+  events:[
+   {id:'e1',signature:'s1',pool:'target',slot:1,blockTime:65,direction:'X_TO_Y',swapForY:true,amountInRaw:'1000000000000000000',amountOutRaw:'1'},
+   {id:'e2',signature:'s2',pool:'target',slot:2,blockTime:65,direction:'X_TO_Y',swapForY:true,amountInRaw:'1000000000',amountOutRaw:'1000000000'}
+  ]
+ }}};
+ assert.equal(causalSwapProxyMarkout(hist,{...m,slot:10,decimalsX:19},1,now),null);
+ const mk=causalSwapProxyMarkout(hist,{...m,slot:10,decimalsX:18},1,now);
+ assert.ok(mk&&Number.isFinite(mk.bid.bps));
+});

@@ -1,61 +1,69 @@
-import {createServer} from 'node:http';
-import {readFile} from 'node:fs/promises';
-import {join} from 'node:path';
-import {fileURLToPath} from 'node:url';
-import {createTerminalRuntime,assert,sha} from './terminal-runtime.mjs';
-import {decodeMarketCapture} from './inspect-bins.mjs';
-import {createMarketObservationService} from './terminal-market-service.mjs';
-import {createResearchArchiveService} from './terminal-research-service.mjs';
-import {createPositionService} from './terminal-position-service.mjs';
-import {createScopeService} from './terminal-scope-service.mjs';
-import {createReviewService} from './terminal-review-service.mjs';
-import {createMonitorService} from './terminal-monitor-service.mjs';
-import {createTerminalHandler} from './terminal-router.mjs';
-import {createTerminalLocks} from './terminal-locks.mjs';
-import {loadTerminalAssets,terminalScriptSource,verifyTerminalMarkup} from './terminal-assets.mjs';
-import {sourceInventory} from './source-inventory.mjs';
-import {createTerminalPaperService} from './terminal-paper-service.mjs';
-import {paperPoolConfig,createPaperPoolManager} from './paper-pool-manager.mjs';
-import {parseArgs} from 'node:util';
-import {PublicKey} from '@solana/web3.js';
-import {poolAddress} from './terminal-core.mjs';
-import {getPriceHistory} from './price-history.mjs';
-import {getPoolInfo,cachedLoader} from './market-api.mjs';
-import {researchCatalog} from './research-catalog.mjs';
-const ROOT=fileURLToPath(new URL('../../',import.meta.url)),DATA=join(ROOT,'data');
-const {values}=parseArgs({options:{config:{type:'string'},port:{type:'string',default:'8790'},help:{type:'boolean'}}});
-if(values.help){console.log('node research/live/terminal-server.mjs --config data/terminal-config.json [--port 8790]');process.exit(0)}
-assert(values.config,'CONFIG_REQUIRED');
-const cfg=JSON.parse(await readFile(values.config,'utf8')),pool=cfg.pool,port=Number(values.port),maxAgeMs=(cfg.maxAgeSeconds??180)*1000;
-assert(poolAddress(pool)&&Number.isInteger(port)&&port>=1024&&port<=65535&&Number.isSafeInteger(maxAgeMs)&&maxAgeMs>=15000&&maxAgeMs<=600000,'INVALID_CONFIG');
-const additionalPools=cfg.researchPools??[];assert(Array.isArray(additionalPools)&&additionalPools.length<=8&&additionalPools.every(p=>poolAddress(p)&&new PublicKey(p).toBase58()===p&&p!==pool)&&new Set(additionalPools).size===additionalPools.length,'INVALID_RESEARCH_POOLS');
-const configuredPools=new Set([pool,...additionalPools]); const origin='http://127.0.0.1:'+port;
-const {safeDataPath,boundedRead,jsonBody,run,send}=createTerminalRuntime({ROOT,DATA}); const html=await readFile(join(ROOT,'research/live/terminal.html'));
-const {assets,assetHash}=await loadTerminalAssets(ROOT);verifyTerminalMarkup(html.toString('utf8'),terminalScriptSource(assets));
-const {backendHash,paperModelHash,entries:sourceHashes}=await sourceInventory(ROOT);
-const startup={apiVersion:'flow-data-v12',startedAt:Date.now(),htmlHash:sha(html),assetHash,backendHash,serverHash:sha(await readFile(fileURLToPath(import.meta.url)))};
-let stopping=false;const isStopping=()=>stopping,locks=createTerminalLocks();
-const archives=researchCatalog(DATA,async(path,limit)=>boundedRead(await safeDataPath(path),limit)); const previewCfg=cfg.dynamicCapture??{};
-const scopeService=createScopeService({ROOT,DATA,pool,configuredPools,previewCfg,maxAgeMs,safeDataPath,boundedRead,isStopping,primaryOverview:()=>review.overview()});
-const {loadState,validateScope,marketSummary,scopedOverview}=scopeService;
-const review=createReviewService({cfg,pool,maxAgeMs,loadState,safeDataPath,boundedRead,run,validateScope,marketSummary});
-const {loadReview,preview,rememberReport,inspectReview,inspectWalletEvidence,observeWallet}=review;
-const monitor=createMonitorService({DATA,cfg,pool,locks,isStopping,overview:review.overview,preview});
-const indexedPool=cachedLoader(getPoolInfo,30000),indexedHistory=cachedLoader(getPriceHistory,60000);
-const marketObservations=createMarketObservationService({ROOT,DATA,cfg,maxAgeMs,validateScope,loadState,safeDataPath,boundedRead});
-const {holderObservation,externalObservation}=marketObservations;
-const {researchInputs,saveResearchSnapshot,replayResearchSnapshot,buildResearchCandidate,loadResearchRun}=createResearchArchiveService({ROOT,DATA,cfg,pool,maxAgeMs,validateScope,loadState,loadReview,safeDataPath,boundedRead,archives,marketObservations,sourceHashes});
-const {readPositionIndex,readPositionDetail,positionAccounting}=createPositionService({ROOT,DATA,cfg,previewCfg,maxAgeMs,validateScope,loadState,safeDataPath,boundedRead,run});
-const paperEntries=paperPoolConfig(pool,additionalPools,cfg.paperReviews??{});
-assert(!cfg.review||!paperEntries.some(e=>e.review===cfg.review),'PAPER_POOL_REVIEW_REUSED');
-const paperService=createPaperPoolManager({entries:paperEntries,makeService:entry=>{
-    const scope=entry.pool,scopedLoad=()=>loadState(scope);
-    const scopedReview=scope===pool?review:createReviewService({cfg:{review:entry.review},pool:scope,maxAgeMs,loadState:scopedLoad,safeDataPath,boundedRead,run,validateScope,marketSummary});
-    return createTerminalPaperService({ROOT,DATA,pool:scope,maxAgeMs,backendHash:paperModelHash,io:{safeDataPath,boundedRead,run,decodeMarket:decodeMarketCapture},loadState:scopedLoad,preview:scopedReview.preview,loadReview:scopedReview.loadReview,refreshFeatures:marketObservations.refreshPaperFeatures,isStopping});
-  }});
-const server=createServer(createTerminalHandler({paperService,pool,port,origin,html,assets,startup,isStopping,validateScope,locks,jsonBody,send,archives,researchInputs,publicMonitor:monitor.publicMonitor,loadState,maxAgeMs,indexedPool,indexedHistory,scopedOverview,positionAccounting,readPositionDetail,readPositionIndex,buildResearchCandidate,loadResearchRun,replayResearchSnapshot,saveResearchSnapshot,holderObservation,externalObservation,observeWallet,inspectWalletEvidence,inspectReview,rememberReport,preview}));
-server.requestTimeout=45000;server.headersTimeout=10000;server.keepAliveTimeout=2000;server.maxConnections=16;
-await new Promise((ok,fail)=>{server.once('error',fail);server.listen(port,'127.0.0.1',ok)}); await monitor.start();paperService.startScheduler();
-console.log('Read-only Flow Terminal: '+origin);
-async function stop(){if(stopping)return;stopping=true;server.close();await Promise.all([scopeService.stop(),monitor.stop(),paperService.stop()])}
-process.once('SIGINT',()=>{stop().catch(()=>{process.exitCode=1})});process.once('SIGTERM',()=>{stop().catch(()=>{process.exitCode=1})});
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import * as C from './live-contract.mjs';
+import { researchCatalog } from './live-research.mjs';
+import * as P from './live-paper.mjs';
+import * as S from './live-services.mjs';
+import { decodeMarketCapture } from './live-inspect.mjs';
+import { sourceInventory } from './source-inventory.mjs';
+import { loadTerminalAssets, terminalScriptSource, verifyTerminalMarkup } from './terminal-assets.mjs';
+
+const ROOT = fileURLToPath(new URL('../../', import.meta.url)), DATA = join(ROOT, 'data');
+const { values: v } = parseArgs({ options: { config: { type: 'string' }, port: { type: 'string', default: '8790' },
+  help: { type: 'boolean' } } });
+if (v.help) console.log('node research/live/terminal-server.mjs --config data/terminal-config.json [--port 8790]'),
+process.exit(0);
+C.assert(v.config, 'CONFIG_REQUIRED');
+const cfg = JSON.parse(await readFile(v.config, 'utf8')), pool = cfg.pool, port = Number(v.port);
+const maxAgeMs = (cfg.maxAgeSeconds ?? 180) * 1000, extra = cfg.researchPools ?? [];
+C.assert(C.poolAddress(pool) && C.intIn(port, 1024, 65535) && C.intIn(maxAgeMs, 15000, 600000), 'INVALID_CONFIG');
+C.assert(Array.isArray(extra) && extra.length <= 8 && extra.every((p) => S.isValidSolanaPubkey(p) && p !== pool)
+  && new Set(extra).size === extra.length, 'INVALID_RESEARCH_POOLS');
+const configuredPools = new Set([pool, ...extra]), origin = 'http://127.0.0.1:' + port;
+const { safeDataPath, boundedRead, jsonBody, run, send } = C.createTerminalRuntime({ ROOT, DATA });
+const html = await readFile(join(ROOT, 'research/live/terminal.html'));
+const { assets, assetHash } = await loadTerminalAssets(ROOT);
+verifyTerminalMarkup(html.toString('utf8'), terminalScriptSource(assets));
+const { backendHash, paperModelHash, entries: sourceHashes } = await sourceInventory(ROOT);
+const startup = { apiVersion: 'flow-data-v12', startedAt: Date.now(), htmlHash: C.sha(html), assetHash,
+  backendHash, serverHash: C.sha(await readFile(fileURLToPath(import.meta.url))) };
+let stopping = false;
+const isStopping = () => stopping, locks = C.createTerminalLocks();
+const archives = researchCatalog(DATA, async (p, lim) => boundedRead(await safeDataPath(p), lim));
+const previewCfg = cfg.dynamicCapture ?? {}, scopeService = S.createScopeService({ ROOT, DATA, pool, configuredPools,
+  previewCfg, maxAgeMs, safeDataPath, boundedRead, isStopping, primaryOverview: () => review.overview() });
+const { loadState, validateScope, marketSummary, scopedOverview } = scopeService;
+const review = S.createReviewService({ cfg, pool, maxAgeMs, loadState, safeDataPath, boundedRead, run, validateScope,
+  marketSummary });
+const { loadReview, preview, rememberReport, inspectReview, inspectWalletEvidence, observeWallet } = review;
+const monitor = S.createMonitorService({ DATA, cfg, pool, locks, isStopping, overview: review.overview, preview });
+const indexedPool = P.cachedLoader(P.getPoolInfo, 30000), indexedHistory = P.cachedLoader(P.getPriceHistory, 60000);
+const marketObservations = S.createMarketObservationService({ ROOT, DATA, cfg, maxAgeMs, validateScope, loadState,
+  safeDataPath, boundedRead }), { holderObservation, externalObservation } = marketObservations;
+const researchSvc = S.createResearchArchiveService({ ROOT, DATA, cfg, pool, maxAgeMs, validateScope, loadState,
+  loadReview, safeDataPath, boundedRead, archives, marketObservations, sourceHashes });
+const posSvc = S.createPositionService({ ROOT, DATA, cfg, previewCfg, maxAgeMs, validateScope, loadState, safeDataPath,
+  boundedRead, run }), paperEntries = P.paperPoolConfig(pool, extra, cfg.paperReviews ?? {});
+C.assert(!cfg.review || !paperEntries.some((e) => e.review === cfg.review), 'PAPER_POOL_REVIEW_REUSED');
+const paperService = P.createPaperPoolManager({ entries: paperEntries, makeService: (entry) => {
+  const sc = entry.pool, scopedLoad = () => loadState(sc);
+  const sr = sc === pool ? review : S.createReviewService({ cfg: { review: entry.review }, pool: sc, maxAgeMs,
+    loadState: scopedLoad, safeDataPath, boundedRead, run, validateScope, marketSummary });
+  return S.createTerminalPaperService({ ROOT, DATA, pool: sc, maxAgeMs, backendHash: paperModelHash,
+    io: { safeDataPath, boundedRead, run, decodeMarket: decodeMarketCapture }, loadState: scopedLoad,
+    preview: sr.preview, loadReview: sr.loadReview,
+    refreshFeatures: marketObservations.refreshPaperFeatures, isStopping });
+} });
+const server = createServer(S.createTerminalHandler({ paperService, pool, port, origin, html, assets, startup, isStopping,
+  validateScope, locks, jsonBody, send, archives, ...researchSvc, publicMonitor: monitor.publicMonitor, loadState,
+  maxAgeMs, indexedPool, indexedHistory, scopedOverview, ...posSvc, holderObservation, externalObservation,
+  observeWallet, inspectWalletEvidence, inspectReview, rememberReport, preview }));
+Object.assign(server, { requestTimeout: 45000, headersTimeout: 10000, keepAliveTimeout: 2000, maxConnections: 16 });
+await new Promise((ok, fail) => (server.once('error', fail), server.listen(port, '127.0.0.1', ok)));
+await monitor.start(), paperService.startScheduler(), console.log('Read-only Flow Terminal: ' + origin);
+const stop = async () => !stopping && (stopping = true, server.close(),
+  await Promise.all([scopeService.stop(), monitor.stop(), paperService.stop()]));
+['SIGINT', 'SIGTERM'].forEach((s) => process.once(s, () => void stop().catch(() => (process.exitCode = 1))));

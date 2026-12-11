@@ -66,6 +66,24 @@ class LegacySimulatorAndMetadataTests(unittest.TestCase):
         )
         self.assertEqual(rec["pool_base_fee_pct"], 0.25)
 
+    def test_run_backtest_rejects_empty_candles_and_invalid_position_params(self):
+        import pandas as pd
+        from simulator import run_backtest
+        empty = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+        with self.assertRaises(ValueError):
+            run_backtest(empty, PoolConfig(), lambda *_: {"action": "hold"})
+
+        valid = pd.DataFrame([
+            {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0},
+            {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0},
+        ])
+        for bad_cap in (0.0, -10.0, float("nan"), True):
+            with self.assertRaises(ValueError):
+                run_backtest(valid, PoolConfig(), lambda *_: {"action": "hold"}, initial_capital=bad_cap)
+        for bad_bins in (0, -5, True, 3.5):
+            with self.assertRaises(ValueError):
+                run_backtest(valid, PoolConfig(), lambda *_: {"action": "rebalance", "num_bins": bad_bins})
+
 
 if __name__ == "__main__":
     unittest.main()

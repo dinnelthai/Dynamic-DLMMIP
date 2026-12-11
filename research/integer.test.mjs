@@ -17,4 +17,5 @@ check(K.reconcile(snapshot).status==="MATCHES_SUPPLIED_EXPECTED","snapshot recon
 let bad=false;try{K.positionBin({...row,checkpointX:(5n*Q).toString()})}catch{bad=true}check(bad,"invalid checkpoint");
 bad=false;try{K.quoteMMExactIn({...b,tokenExtensions:true},"100",true,p)}catch{bad=true}check(bad,"unsupported token extension fails closed");
 bad=false;try{K.positionBin({...row,amountX:100})}catch{bad=true}check(bad,"unsafe number rejected");
+bad=false;try{K.quoteMMExactIn(null,"100",true,p)}catch{bad=true}check(bad,"null bin rejected");
 console.log("Integer assertions:",n);
