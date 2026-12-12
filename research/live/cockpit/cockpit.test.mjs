@@ -8,6 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {VersionedTransaction, PublicKey} from '@solana/web3.js';
 import {IntegerKernel as K} from '../../integer.mjs';
 import {
+  POSITION_RENT_SOL,
   computeEffectiveVolatilityAccumulator,
   decodeLiveMarketState,
   quoteSpotSwap,
@@ -18,7 +19,8 @@ import {
 } from './simulator-core.mjs';
 import {buildLpOpenXray, buildLpCloseXray} from './tx-xray.mjs';
 import {createCockpitApp} from './cockpit-server.mjs';
-import {scorePoolCandidate, computeTieredSlotBudget, STRATEGY_SPECS, createAutoHunterEngine} from './auto-hunter.mjs';
+import {classifyAssetTier, canonicalAssetKey, scorePoolCandidate, computeTieredSlotBudget, STRATEGY_SPECS, createAutoHunterEngine} from './auto-hunter.mjs';
+import {createAutopilotLogger} from './autopilot-logger.mjs';
 import {sourceInventory, auditRelativeImports} from '../source-inventory.mjs';
 
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
@@ -2500,19 +2502,17 @@ test('Audit Task 11: v3.0-meme full lifecycle for balanced (0-swap Ask<->Bid), a
       assert.equal(dashAsk.strategies.find(s => s.id === 'balanced').totalSwapSlippageSol, slipAfterOpen, 'balanced DOWN->Ask must incur ZERO additional swap slippage');
       assertLedger(dashAsk, 'balanced-ask');
 
-      // Break UP above Ask upperBinId -> closes Ask & re-opens pure-SOL Bid with ZERO swap slippage!
+      // Break UP above Ask upperBinId -> closes Ask with 0 sell slippage & re-opens two-sided balanced core!
       curMkt = makeMkt(vetPool, vetMint, 20, balAsk.upperBinId + 2, 110, now, {variableFeeBps: 0});
       await hunter.autonomousTick();
       const dashBid = await hunter.getDashboardPayload();
       const balBid = dashBid.activeBots.find(b => b.strategyId === 'balanced' && b.pool === vetPool);
-      assert.ok(balBid, 'balanced break-up from Ask must re-open pure-SOL Bid');
-      assert.equal(Boolean(balBid.askRecoveryMode), false, 're-opened Bid must exit askRecoveryMode');
-      assert.equal(balBid.singleSidedSol, true, 're-opened Bid must be singleSidedSol pure-SOL');
-      assert.equal(balBid.zeroSwapSkew, true, 're-opened Bid must retain zeroSwapSkew');
-      assert.equal(balBid.currentX, 0, 're-opened pure-SOL Bid must have 0 Token X exposure');
-      assert.equal(balBid.upperBinId, curMkt.activeId - 1, 're-opened pure-SOL Bid must sit strictly below activeId');
-      const slipAfterBid = dashBid.strategies.find(s => s.id === 'balanced').totalSwapSlippageSol;
-      assert.ok(Math.abs(slipAfterBid - slipAfterOpen) < 1e-8, `balanced Ask->Bid must incur ZERO swap slippage (${slipAfterBid} vs ${slipAfterOpen})`);
+      assert.ok(balBid, 'balanced break-up from Ask must re-open two-sided balanced core');
+      assert.equal(Boolean(balBid.askRecoveryMode), false, 're-opened position must exit askRecoveryMode');
+      assert.equal(balBid.singleSidedSol, false, 're-opened balanced core must restore two-sided singleSidedSol=false');
+      assert.equal(balBid.zeroSwapSkew, true, 're-opened balanced core must retain zeroSwapSkew');
+      assert.ok(balBid.currentX > 0 && balBid.currentY > 0, 're-opened two-sided balanced core must hold both Token X and SOL');
+      assert.ok(balBid.lowerBinId < curMkt.activeId && balBid.upperBinId > curMkt.activeId, 're-opened two-sided balanced core must straddle activeId');
       assertLedger(dashBid, 'balanced-bid');
     } finally {
       Date.now = realNow;
@@ -2709,7 +2709,12 @@ test('Audit Fix 1: simulator-core multi-bin dynamic fee, OnlyY mode, executeLpOp
   const baseBeforeOpen = spotBuy.state.portfolio.walletBase;
   const lpFromToken = sess.executeLpOpen(mktDyn, {lowerBinId: activeId - 3, upperBinId: activeId + 3, shape: 'spot', solAmount: 0, tokenAmount: baseBeforeOpen, autoBalance: true});
   assert.equal(lpFromToken.state.openPositions.length, 1);
-  assert.ok(lpFromToken.state.portfolio.walletQuote <= quoteBeforeOpen + 2.05 && lpFromToken.state.portfolio.walletQuote >= quoteBeforeOpen - 0.01, 'SELL autoBalance must preserve SOL wallet conservation');
+  assert.equal(lpFromToken.state.openPositions[0].lockedRentQuote, POSITION_RENT_SOL, 'executeLpOpen must lock POSITION_RENT_SOL');
+  assert.ok(
+    lpFromToken.state.portfolio.walletQuote <= quoteBeforeOpen + 2.05 &&
+    lpFromToken.state.portfolio.walletQuote + lpFromToken.state.portfolio.lockedRentQuote >= quoteBeforeOpen - 0.01,
+    'SELL autoBalance must preserve SOL wallet conservation including lockedRentQuote'
+  );
   assert.ok(lpFromToken.state.portfolio.walletBase < baseBeforeOpen * 0.2, 'SELL autoBalance must deduct sold Token X from wallet.base');
 
   // 5. settleLpPositions L309 regression: feeYPerTokenRaw === '0' and dGx < 0n must NOT reset checkpointFeeXRaw to '0'
@@ -2932,10 +2937,11 @@ test('Audit Fix 4: checkCap fail-closed on zero/missing holders & MC, cockpit.js
     assert.equal(scorePoolCandidate({...basePool, token_x: {...basePool.token_x, market_cap: undefined}}, prof).stage, 'REJECTED', `${prof} must reject missing market_cap`);
   }
 
-  // 2. cockpit.js valid syntax + dump token header wiring + history.replaceState token strip
+  // 2. cockpit.js valid syntax + dump token header wiring + hash #token= strip via history.replaceState
   const uiSrc = await readFile(join(ROOT, 'research/live/cockpit/public/cockpit.js'), 'utf8');
   new Function(uiSrc);
   assert.ok(uiSrc.includes("btnDumpJson") && uiSrc.includes("X-Cockpit-Token") && uiSrc.includes("replaceState"), 'cockpit.js must wire auth header on btnDumpJson and strip URL token');
+  assert.ok(uiSrc.includes("location.hash") && !uiSrc.includes("URLSearchParams(location.search)"), 'cockpit.js must read #token= from hash fragment, not ?token= query');
 
   // 3. simulator-core.mjs settleLpPositions sanity cap protects manual sessions against extreme single-tick fee spikes
   const pAddr = new PublicKey(Buffer.alloc(32, 197)).toBase58();
@@ -2967,7 +2973,7 @@ test('Audit Fix 4: checkCap fail-closed on zero/missing holders & MC, cockpit.js
   const sAfter = sess.onMarketSnapshot(mJump);
   assert.ok(sAfter.portfolio.lpUnclaimedFeeQuote <= 0.12, `settleLpPositions must cap pathological fee spike (got ${sAfter.portfolio.lpUnclaimedFeeQuote})`);
 
-  // 4. auto-hunter markBotToMarket progressive infeasibleExitTicks haircut: tick 1 <=25%, tick 2 ~40-60%, tick 3 100%
+  // 4. auto-hunter markBotToMarket progressive infeasibleExitTicks haircut: tick 1 <=25%, tick 2 ~40-60% (SL decoupled), tick 3 100% SL
   const hPool = new PublicKey(Buffer.alloc(32, 199)).toBase58(), hMint = new PublicKey(Buffer.alloc(32, 200)).toBase58();
   let curH = {...makeSimMkt(10, '0', 20), pool: hPool, mintX: hMint, vaultX: hMint};
   const feedH = [{
@@ -2982,7 +2988,6 @@ test('Audit Fix 4: checkCap fail-closed on zero/missing holders & MC, cockpit.js
     loadPoolMarket: async () => curH
   });
   await hunter.autonomousTick();
-  // Move activeId UP across the LP range? Wait: alpha_portfolio uses 2-sided balanced/core -> swap half to Token X; move activeId below range (-510) and zero bidDepth!
   curH = {...makeSimMkt(11, '0', 0), pool: hPool, mintX: hMint, vaultX: hMint};
   await hunter.autonomousTick();
   const bTick1 = (await hunter.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === hPool);
@@ -2991,7 +2996,1579 @@ test('Audit Fix 4: checkCap fail-closed on zero/missing holders & MC, cockpit.js
   curH = {...makeSimMkt(12, '0', 0), pool: hPool, mintX: hMint, vaultX: hMint};
   await hunter.autonomousTick();
   const bTick2 = (await hunter.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === hPool);
-  if (bTick2) {
-    assert.ok(bTick2.estExitCostSol > exitCost1, `tick 2 progressive haircut (${bTick2.estExitCostSol}) must exceed tick 1 (${exitCost1})`);
+  assert.ok(bTick2, 'tick 2 infeasible bid must keep bot alive while baseExitCostSol is decoupled (<3 ticks)');
+  assert.ok(bTick2.estExitCostSol > exitCost1, `tick 2 progressive haircut (${bTick2.estExitCostSol}) must exceed tick 1 (${exitCost1})`);
+});
+
+test('M3 P0-1, P0-2, P3-A: mintX/mintY canonicalAssetKey dedup + checkpoint backfill, permanentDelegate/freezeAuthority block, and classifyAssetTier alignment', async () => {
+  // 1. P3-A: classifyAssetTier must reject holders === 0 for MEME_VETERAN
+  assert.equal(classifyAssetTier({symbolX: 'MEME', tvl: 150000, binStep: 25, holders: 0, marketCap: 10000000}), 'MEME_FRESH');
+  assert.equal(classifyAssetTier({symbolX: 'MEME', tvl: 150000, binStep: 25, holders: 5000, marketCap: 10000000}), 'MEME_VETERAN');
+
+  const makeMkt = (pool, mintX, slot, now, extra = {}) => {
+    const activeId = -500, binStep = 20, binMap = new Map(), nearbyBins = [];
+    for (let off = -15; off <= 15; off++) {
+      const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yH = bid <= activeId ? 20 : 0, xH = bid >= activeId ? 20 / price : 0;
+      const ax = BigInt(Math.round(xH * 1e6)).toString(), ay = BigInt(Math.round(yH * 1e9)).toString();
+      const liq = (BigInt(ay) * K.Q + BigInt(ax) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw: ax, amountYRaw: ay, xHuman: xH, yHuman: yH, valueInQuote: yH + xH * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const act = binMap.get(activeId);
+    return {
+      pool, sequence: slot, slot, rawHash: `m3-p01-${slot}`, receivedAt: now, ageSeconds: 0,
+      mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep, activeId, activePrice: act.price, activePriceQ64Raw: act.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: 20, variableFeeBps: 0, totalFeeBps: 20, feeRateRaw: '2000000'},
+      totalPoolX: 300 / act.price, totalPoolY: 300, exitDepthQuote: 160, nearbyBins, binMap, recentChainTxs: [],
+      ...extra
+    };
+  };
+
+  // 2. P0-1: Two pools sharing same mintX (even with distinct symbolX labels!) must deduplicate per vault and respect MAX_VAULTS_PER_ASSET = 2
+  const sharedMint = new PublicKey(Buffer.alloc(32, 210)).toBase58();
+  const poolA = new PublicKey(Buffer.alloc(32, 211)).toBase58();
+  const poolB = new PublicKey(Buffer.alloc(32, 212)).toBase58();
+  const now = Date.now();
+  const mktMap = new Map([
+    [poolA, makeMkt(poolA, sharedMint, 10, now)],
+    [poolB, makeMkt(poolB, sharedMint, 10, now)]
+  ]);
+  const feed = [
+    {address: poolA, token_x: {address: sharedMint, symbol: 'BONK_A', decimals: 6, holders: 40000, market_cap: 300000000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 800000, volume: {'24h': 3000000, '30m': 90000}, fees: {'24h': 12000, '30m': 300}, bin_step: 20, current_price: mktMap.get(poolA).activePrice},
+    {address: poolB, token_x: {address: sharedMint, symbol: 'BONK_B', decimals: 6, holders: 40000, market_cap: 300000000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 700000, volume: {'24h': 2500000, '30m': 80000}, fees: {'24h': 10000, '30m': 250}, bin_step: 20, current_price: mktMap.get(poolB).activePrice}
+  ];
+  const tmpCp = await mkdtemp(join(tmpdir(), 'cockpit-m3-p01-'));
+  try {
+    const logger = createAutopilotLogger({dataDir: tmpCp});
+    const hunter = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      logger,
+      fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+      fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async p => mktMap.get(p)
+    });
+    await hunter.autonomousTick();
+    const dash1 = await hunter.getDashboardPayload();
+    for (const b of dash1.activeBots) {
+      assert.equal(b.mintX, sharedMint, 'bot must persist mintX');
+      assert.equal(b.mintY, WSOL_MINT, 'bot must persist mintY');
+      assert.equal(canonicalAssetKey(b), sharedMint, 'canonicalAssetKey(bot) must return mintX');
+    }
+    const nonFrozenHolders = dash1.activeBots.filter(b => !STRATEGY_SPECS.find(s => s.id === b.strategyId).controlGroupFrozen);
+    assert.ok(nonFrozenHolders.length <= 2, `MAX_VAULTS_PER_ASSET = 2 must hold across shared mintX (got ${nonFrozenHolders.length})`);
+    for (const s of STRATEGY_SPECS) {
+      const botsInVault = dash1.activeBots.filter(b => b.strategyId === s.id);
+      assert.ok(botsInVault.length <= 1, `vault ${s.id} must not open two pools for same mintX`);
+    }
+    await hunter.flushShutdown();
+
+    // Simulate legacy checkpoint missing mintX/mintY on activeBots -> restoreCheckpoint + scanGlobalPools must backfill and preserve MAX_VAULTS_PER_ASSET = 2
+    const cp = await logger.loadCheckpoint();
+    for (const v of Object.values(cp.vaults)) {
+      for (const b of v.activeBots) { delete b.mintX; delete b.mintY; }
+    }
+    await logger.saveCheckpoint(cp);
+
+    const hunter2 = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      logger: createAutopilotLogger({dataDir: tmpCp}),
+      fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+      fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async p => mktMap.get(p)
+    });
+    await hunter2.startLoop();
+    hunter2.stopLoop();
+    await hunter2.autonomousTick();
+    const dash2 = await hunter2.getDashboardPayload();
+    for (const b of dash2.activeBots) {
+      assert.equal(b.mintX, sharedMint, 'restored bot must backfill mintX');
+      assert.equal(b.mintY, WSOL_MINT, 'restored bot must backfill mintY');
+    }
+    const nonFrozenAfterRestore = dash2.activeBots.filter(b => !STRATEGY_SPECS.find(s => s.id === b.strategyId).controlGroupFrozen);
+    assert.ok(nonFrozenAfterRestore.length <= 2, `restored MAX_VAULTS_PER_ASSET = 2 must hold (got ${nonFrozenAfterRestore.length})`);
+    await hunter2.flushShutdown();
+  } finally {
+    await rm(tmpCp, {recursive: true, force: true});
+  }
+
+  // 3. P0-2 consumer: block hasPermanentDelegateX and hasFreezeAuthorityX in autonomousOpenBot
+  for (const flag of ['hasPermanentDelegateX', 'hasFreezeAuthorityX']) {
+    const pBad = new PublicKey(Buffer.alloc(32, 213)).toBase58(), mBad = new PublicKey(Buffer.alloc(32, 214)).toBase58();
+    const mktBad = makeMkt(pBad, mBad, 20, now, {[flag]: true});
+    const feedBad = [{address: pBad, token_x: {address: mBad, symbol: 'TRAP', decimals: 6, holders: 40000, market_cap: 300000000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 800000, volume: {'24h': 3000000, '30m': 90000}, fees: {'24h': 12000, '30m': 300}, bin_step: 20, current_price: mktBad.activePrice}];
+    const hBad = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      fetcher: async () => new Response(JSON.stringify({data: feedBad}), {status: 200}),
+      fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async () => mktBad
+    });
+    await hBad.autonomousTick();
+    assert.equal((await hBad.getDashboardPayload()).activeBots.length, 0, `autonomousOpenBot must block ${flag}`);
   }
 });
+
+test('M3 P0-3: positionRanges batch fetch, severe partialFill grace path, strandedTokenX retention, checkpoint & deferred liquidation', async () => {
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  const tmpDir = await mkdtemp(join(tmpdir(), 'cockpit-m3-p03-'));
+  try {
+    const pPool = new PublicKey(Buffer.alloc(32, 215)).toBase58();
+    const pMint = new PublicKey(Buffer.alloc(32, 216)).toBase58();
+    const makeMkt = (slot, activeId, bidDepthSol) => {
+      const binStep = 20, binMap = new Map(), nearbyBins = [];
+      for (let off = -20; off <= 20; off++) {
+        const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+        const yH = bid <= activeId ? bidDepthSol : 0, xH = bid >= activeId ? 20 / price : 0;
+        const ax = BigInt(Math.round(xH * 1e6)).toString(), ay = BigInt(Math.round(yH * 1e9)).toString();
+        const liq = (BigInt(ay) * K.Q + BigInt(ax) * pq).toString();
+        const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw: ax, amountYRaw: ay, xHuman: xH, yHuman: yH, valueInQuote: yH + xH * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+        binMap.set(bid, row); nearbyBins.push(row);
+      }
+      const act = binMap.get(activeId);
+      return {
+        pool: pPool, sequence: slot, slot, rawHash: `p03-${slot}`, receivedAt: now, ageSeconds: 0,
+        mintX: pMint, mintY: WSOL_MINT, vaultX: pMint, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+        binStep, activeId, activePrice: act.price, activePriceQ64Raw: act.priceQ64Raw, oracle: null,
+        feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: 20, variableFeeBps: 0, totalFeeBps: 20, feeRateRaw: '2000000'},
+        totalPoolX: 400 / act.price, totalPoolY: bidDepthSol * 20, exitDepthQuote: bidDepthSol * 8, nearbyBins, binMap, recentChainTxs: []
+      };
+    };
+
+    let curMkt = makeMkt(100, -500, 20);
+    const seenBatchSpecs = [];
+    const feed = [{address: pPool, token_x: {address: pMint, symbol: 'STRND', decimals: 6, holders: 40000, market_cap: 300000000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 800000, volume: {'24h': 3000000, '30m': 90000}, fees: {'24h': 12000, '30m': 300}, bin_step: 20, current_price: curMkt.activePrice}];
+    const logger = createAutopilotLogger({dataDir: tmpDir});
+    const hunter = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      logger,
+      fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+      fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async () => curMkt,
+      loadPoolMarketsBatch: async specs => {
+        seenBatchSpecs.push(specs);
+        return new Map(specs.map(s => [typeof s === 'string' ? s : s.pool, curMkt]));
+      }
+    });
+
+    await hunter.autonomousTick();
+    // Tick 2: verify positionRanges is passed to loadPoolMarketsBatch!
+    // Also simulate severe partialFill: only 0.001 SOL bid depth per bin (~0.02 SOL total vs ~2.5 SOL tokenX) -> unfilledIn > 90%!
+    now += 5000;
+    curMkt = makeMkt(101, -500, 0.001);
+    await hunter.autonomousTick();
+    const specWithRange = seenBatchSpecs[seenBatchSpecs.length - 1].find(s => s.pool === pPool);
+    assert.ok(Array.isArray(specWithRange?.positionRanges) && specWithRange.positionRanges.length >= 1, 'loadPoolMarketsBatch must receive active bot positionRanges');
+    const b1 = (await hunter.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === pPool);
+    assert.ok(b1, 'severe partialFill on Tick 1 must NOT trigger false Tick-1 stop-loss');
+    assert.equal(b1.infeasibleExitTicks, 1, 'severe partialFill must increment infeasibleExitTicks');
+
+    // Tick 2 of severe partialFill: infeasibleExitTicks === 2, baseExitCostSol still decoupled -> bot survives!
+    now += 5000;
+    curMkt = makeMkt(102, -500, 0.001);
+    await hunter.autonomousTick();
+    const b2 = (await hunter.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === pPool);
+    assert.ok(b2 && b2.infeasibleExitTicks === 2, 'Tick 2 severe partialFill must survive with infeasibleExitTicks=2');
+
+    // Tick 3 of persistent zero bid depth -> infeasibleExitTicks === 3 escalates baseExitCostSol -> SL triggers and retains strandedTokenX!
+    now += 5000;
+    curMkt = makeMkt(103, -500, 0);
+    await hunter.autonomousTick();
+    const dashStranded = await hunter.getDashboardPayload();
+    const alpSum = dashStranded.strategies.find(s => s.id === 'alpha_portfolio');
+    assert.equal(dashStranded.activeBots.some(b => b.strategyId === 'alpha_portfolio' && b.pool === pPool), false, 'Tick 3 persistent vacuum triggers stop-loss exit');
+    assert.ok(alpSum.strandedInventory.length === 1 && alpSum.strandedInventory[0].amountX > 0, 'strandedTokenX must be retained in vault.strandedInventory instead of zeroed');
+    assert.ok(alpSum.strandedValueSol > 0.5, 'strandedInventory must be marked-to-market in deployedSol');
+    for (const s of dashStranded.strategies) {
+      assert.ok(Math.abs((s.cashSol + s.deployedSol - s.initialVaultSol) - (s.realizedPnlSol + s.openUnrealizedPnlSol)) < 1e-8, `ledger conservation failed with strandedInventory on ${s.id}`);
+    }
+    await hunter.flushShutdown();
+    await logger.flush();
+
+    // Restore checkpoint -> strandedInventory must survive restart and liquidate when bid depth returns!
+    const logger2 = createAutopilotLogger({dataDir: tmpDir});
+    const hunterRestored = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      logger: logger2,
+      fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+      fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async () => curMkt
+    });
+    await hunterRestored.startLoop();
+    hunterRestored.stopLoop();
+    const dashRestored = await hunterRestored.getDashboardPayload();
+    const alpRestored = dashRestored.strategies.find(s => s.id === 'alpha_portfolio');
+    assert.equal(alpRestored.strandedInventory.length, 1, 'restoreCheckpoint must preserve strandedInventory');
+    const cashBeforeLiq = alpRestored.cashSol;
+
+    now += 5000;
+    curMkt = makeMkt(104, -500, 20); // bid depth returns!
+    await hunterRestored.autonomousTick();
+    const dashLiq = await hunterRestored.getDashboardPayload();
+    const alpLiq = dashLiq.strategies.find(s => s.id === 'alpha_portfolio');
+    assert.equal(alpLiq.strandedInventory.length, 0, 'deferred liquidation must clear strandedInventory once bid depth returns');
+    assert.ok(alpLiq.cashSol > cashBeforeLiq + 0.5, 'deferred liquidation must credit recovered SOL to cashSol');
+    for (const s of dashLiq.strategies) {
+      assert.ok(Math.abs((s.cashSol + s.deployedSol - s.initialVaultSol) - (s.realizedPnlSol + s.openUnrealizedPnlSol)) < 1e-8, `ledger conservation failed after deferred liquidation on ${s.id}`);
+    }
+    await hunterRestored.flushShutdown();
+    await logger2.flush();
+  } finally {
+    Date.now = realNow;
+    await rm(tmpDir, {recursive: true, force: true});
+  }
+});
+
+test('M3 P0-5, P1-2, P1-3, P1-4, P2-C: zeroSwapSkew gates & pureSol, aiSession dynamic fee stability, regressive slot & dG<0n guard, VOLUME_DECAY warmup, effCostBasis, flipAsk fallback, and cold-start breadthState', async () => {
+  const makeMkt = (pool, mintX, binStep, activeId, slot, now, {variableFeeBps = 0, baseFeeBps = binStep, feeXRaw = '0', feeYRaw = '0', bidDepth = 20, askDepth = 20} = {}) => {
+    const binMap = new Map(), nearbyBins = [];
+    for (let off = -35; off <= 35; off++) {
+      const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yH = bid <= activeId ? bidDepth : 0, xH = bid >= activeId ? askDepth / price : 0;
+      const ax = BigInt(Math.round(xH * 1e6)).toString(), ay = BigInt(Math.round(yH * 1e9)).toString();
+      const liq = (BigInt(ay) * K.Q + BigInt(ax) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw: ax, amountYRaw: ay, xHuman: xH, yHuman: yH, valueInQuote: yH + xH * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: bid === activeId ? feeXRaw : '0', feeYPerTokenRaw: bid === activeId ? feeYRaw : '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const act = binMap.get(activeId);
+    return {
+      pool, sequence: slot, slot, rawHash: `m3-${slot}`, receivedAt: now, ageSeconds: 0,
+      mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep, activeId, activePrice: act.price, activePriceQ64Raw: act.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: variableFeeBps > 0 ? 100000 : 0, volatilityAccumulator: variableFeeBps > 0 ? 180000 : 0, protocolShare: 500, oracle: null, baseFeeBps, variableFeeBps, totalFeeBps: baseFeeBps + variableFeeBps, feeRateRaw: String((baseFeeBps + variableFeeBps) * 100000)},
+      totalPoolX: (askDepth * 35) / act.price, totalPoolY: bidDepth * 35, exitDepthQuote: bidDepth * 8, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+
+  // 1. P2-C: Cold-start breadthState must reflect probed regimes on Tick 1 (never opening PULSE_SNIPER during broad selloff)
+  {
+    const now = Date.now();
+    const downMemes = ['DM1', 'DM2', 'DM3', 'DM4', 'DM5'].map((sym, idx) => ({
+      address: new PublicKey(Buffer.alloc(32, 220 + idx)).toBase58(),
+      token_x: {address: new PublicKey(Buffer.alloc(32, 230 + idx)).toBase58(), symbol: sym, decimals: 6, holders: 1500, market_cap: 400000},
+      token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+      tvl: 50000, volume: {'24h': 600000, '30m': 18000}, fees: {'24h': 4500, '30m': 200}, bin_step: 25
+    }));
+    const mkts = new Map(downMemes.map(d => [d.address, makeMkt(d.address, d.token_x.address, 25, -500, 100, now)]));
+    const hCold = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      fetcher: async () => new Response(JSON.stringify({data: downMemes}), {status: 200}),
+      fetchCandles: async () => ({candles: [1.0, 0.985, 0.97, 0.955, 0.94, 0.925].map(close => ({close}))}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async p => mkts.get(p)
+    });
+    await hCold.autonomousTick(); // ONLY 1 tick!
+    const d1 = await hCold.getDashboardPayload();
+    const alp1 = d1.strategies.find(s => s.id === 'alpha_portfolio');
+    assert.equal(alp1.sleeveBreakdown.breadthState, 'DEFENSIVE_SHIELD', 'cold-start Tick 1 must compute DEFENSIVE_SHIELD before opening positions');
+    assert.equal(d1.activeBots.some(b => b.strategyId === 'alpha_portfolio' && (b.sleeveRole === 'PULSE_SNIPER' || b.sleeveRole === 'ALPHA_BOOST')), false, 'cold-start DEFENSIVE_SHIELD must not open fresh wings on Tick 1');
+  }
+
+  // 2. P0-5 + P1-3: zeroSwapSkew upTrailThreshold (>=6), non-admitted pre-close check, two-sided preservation, regressive slot & dG<0n no-rollback
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const zPool = new PublicKey(Buffer.alloc(32, 236)).toBase58(), zMint = new PublicKey(Buffer.alloc(32, 237)).toBase58();
+      let curMkt = makeMkt(zPool, zMint, 20, -500, 200, now);
+      const feed = [{address: zPool, token_x: {address: zMint, symbol: 'ZSKW', decimals: 6, holders: 45000, market_cap: 120000000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice}];
+      const h = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0004, 0.9998, 1.0002].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await h.autonomousTick();
+      const bal0 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'balanced' && b.pool === zPool);
+      assert.ok(bal0 && bal0.zeroSwapSkew && !bal0.singleSidedSol);
+
+      // P1-3: Regressive slot (< bot.lastSlot) must be ignored and dG<0n must NOT roll back checkpoint
+      now += 5000;
+      curMkt = makeMkt(zPool, zMint, 20, -500, 202, now, {feeYRaw: (1n << 52n).toString()});
+      await h.autonomousTick();
+      const balSlot202 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'balanced' && b.pool === zPool);
+      const feeAfter202 = balSlot202.earnedFeesSol;
+      now += 5000;
+      curMkt = makeMkt(zPool, zMint, 20, -500, 199, now, {feeYRaw: '0'}); // regressive slot 199 < 202
+      await h.autonomousTick();
+      const balAfterRegress = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'balanced' && b.pool === zPool);
+      assert.equal(balAfterRegress.lastSlot, 202, 'regressive slot must not overwrite bot.lastSlot');
+      now += 5000;
+      curMkt = makeMkt(zPool, zMint, 20, -500, 203, now, {feeYRaw: '100'}); // dGy < 0n relative to 1<<52!
+      await h.autonomousTick();
+      now += 5000;
+      curMkt = makeMkt(zPool, zMint, 20, -500, 204, now, {feeYRaw: '150'}); // tiny +50, NOT +150 from rolled-back '100'!
+      await h.autonomousTick();
+      const balAfterNegDg = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'balanced' && b.pool === zPool);
+      assert.ok(Math.abs(balAfterNegDg.earnedFeesSol - feeAfter202) < 1e-6, 'dG<0n must NOT roll back checkpointFee*Raw and double-credit fees');
+
+      // P0-5: Move activeId +4 bins above upperBinId (pureSol) -> must NOT chase at +4 (< upTrailThreshold 6)!
+      now += 190000;
+      curMkt = makeMkt(zPool, zMint, 20, bal0.upperBinId + 4, 210, now);
+      await h.autonomousTick();
+      now += 190000;
+      curMkt = makeMkt(zPool, zMint, 20, bal0.upperBinId + 4, 211, now);
+      await h.autonomousTick();
+      const balNoChase4 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'balanced' && b.pool === zPool);
+      assert.equal(balNoChase4.rebalanceCount, 0, 'zeroSwapSkew must NOT chase at +4 bins (< upTrailThreshold 6)');
+
+      // At +6 bins when SHALLOW_EXIT (!adm.admitted, non-bearish), must NOT close before adm.admitted!
+      curMkt = makeMkt(zPool, zMint, 20, bal0.upperBinId + 6, 212, now, {bidDepth: 0.05});
+      await h.autonomousTick();
+      const balNotAdmitted = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'balanced' && b.pool === zPool);
+      assert.ok(balNotAdmitted && balNotAdmitted.rebalanceCount === 0, 'zeroSwapSkew must NOT close before adm.admitted when not admitted');
+
+      // Now restore healthy depth at +6 bins -> rebalances, keeps two-sided capability, increments consecutiveUpTrails = 1!
+      now += 190000;
+      curMkt = makeMkt(zPool, zMint, 20, bal0.upperBinId + 6, 213, now, {bidDepth: 20});
+      await h.autonomousTick();
+      const balUp1 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'balanced' && b.pool === zPool);
+      assert.ok(balUp1 && balUp1.rebalanceCount === 1, 'zeroSwapSkew must rebalance at +6 bins when admitted');
+      assert.equal(balUp1.consecutiveUpTrails, 1, 'consecutiveUpTrails must increment to 1');
+      assert.equal(balUp1.singleSidedSol, false, 'balanced two-sided capability must NOT be permanently stripped');
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  // 3. P0-5 pureSol includes accruedFeeX/carryoverX + P1-2 aiSession dynamic fee stability + P1-4 VOLUME_DECAY warmup, FIFO protection & effCostBasis
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    const tmpCp = await mkdtemp(join(tmpdir(), 'cockpit-m3-p14-'));
+    try {
+      const aPool = new PublicKey(Buffer.alloc(32, 238)).toBase58(), aMint = new PublicKey(Buffer.alloc(32, 239)).toBase58();
+      let curMkt = makeMkt(aPool, aMint, 50, -400, 300, now, {baseFeeBps: 50, variableFeeBps: 0});
+      const feed = [{address: aPool, token_x: {address: aMint, symbol: 'WARM', decimals: 6, holders: 1800, market_cap: 450000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 50000, volume: {'24h': 600000, '30m': 24000}, fees: {'24h': 4000, '30m': 250}, bin_step: 50, current_price: curMkt.activePrice}];
+      const logger = createAutopilotLogger({dataDir: tmpCp});
+      const h = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        enableAskRecovery: true,
+        logger,
+        fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0003, 0.9998, 1.0002].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await h.autonomousTick();
+
+      // P1-2: Feed slow-bleed trajectory while spiking variableFeeBps by >=25bps every tick -> aiSession must NOT reset!
+      // Also test P1-4 FIFO protection: probe >85 distinct pools through getDashboardPayload/evaluate without evicting aPool
+      for (let k = 1; k <= 3; k++) {
+        now += 5000;
+        curMkt = makeMkt(aPool, aMint, 50, -400, 300 + k, now, {baseFeeBps: 50, variableFeeBps: k * 40});
+        await h.autonomousTick();
+      }
+      await h.flushShutdown();
+      await logger.flush();
+
+      // P1-4: Restore checkpoint with heldMin >= 10, peakObsFlowSol = 2.0, and accruedFeeX = 50 (with currentX = 0) ->
+      // 1) pureSol must be FALSE when accruedFeeX > 1e-6 (so bounceLock/pureSol sweep does not fire!)
+      // 2) VOLUME_DECAY_EXIT must NOT trigger during <90s post-restore warmup!
+      const cp = await logger.loadCheckpoint();
+      for (const b of cp.vaults.aggressive.activeBots) {
+        b.openedAt = now - 10 * 60000;
+        b.peakObsFlowSol = 2.0;
+        b.costBasisSol = 5.0;
+        b.cumulativeRealizedSol = -0.20; // -4% of 5.0, NOT -20% if shrunk!
+        b.accruedFeeX = 50; // non-zero Token X fee -> pureSol MUST be false!
+        b.passiveFillCount = 3;
+      }
+      await logger.saveCheckpoint(cp);
+      await logger.flush();
+
+      const logger2 = createAutopilotLogger({dataDir: tmpCp});
+      const hRestored = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        logger: logger2,
+        fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0003, 0.9998, 1.0002].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await hRestored.startLoop();
+      hRestored.stopLoop();
+      now += 2000;
+      curMkt = makeMkt(aPool, aMint, 50, -400, 310, now, {baseFeeBps: 50, variableFeeBps: 0});
+      await hRestored.autonomousTick();
+      const bWarm = (await hRestored.getDashboardPayload()).activeBots.find(b => b.strategyId === 'aggressive' && b.pool === aPool);
+      assert.ok(bWarm, 'post-restore cold-state warmup must prevent false Tick-1 VOLUME_DECAY_EXIT and non-pureSol accruedFeeX must not trigger bounceLock');
+      assert.equal(bWarm.costBasisSol, 5.0, 'costBasisSol must remain unshrunk at 5.0');
+      assert.ok(bWarm.riskPnlPct > -4.5, `effCostBasis must prevent false stop-loss amplification (got riskPnlPct=${bWarm.riskPnlPct})`);
+
+      // After >=95s warmup with obsFlowSol still 0 (< 2.0 * 0.25), VOLUME_DECAY_EXIT triggers cleanly!
+      now += 95000;
+      for (let t = 1; t <= 3; t++) {
+        curMkt = makeMkt(aPool, aMint, 50, -400, 310 + t, now + t * 1000, {baseFeeBps: 50, variableFeeBps: 0});
+        await hRestored.autonomousTick();
+      }
+      const dAfterWarm = await hRestored.getDashboardPayload();
+      assert.equal(dAfterWarm.activeBots.some(b => b.strategyId === 'aggressive' && b.pool === aPool), false, 'VOLUME_DECAY_EXIT must trigger after >=90s warmup when obsFlowSol remains decayed');
+      assert.ok(dAfterWarm.closedBotHistory.some(c => c.strategyId === 'aggressive' && String(c.exitReason).includes('VOLUME_DECAY_EXIT')));
+      await hRestored.flushShutdown();
+      await logger2.flush();
+    } finally {
+      Date.now = realNow;
+      await rm(tmpCp, {recursive: true, force: true});
+    }
+  }
+
+  // 4. P1-4 flipAsk return check + P1-4 effCostBasis on reopen with <0.85x capital:
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const fPool = new PublicKey(Buffer.alloc(32, 240)).toBase58(), fMint = new PublicKey(Buffer.alloc(32, 241)).toBase58();
+      let curMkt = makeMkt(fPool, fMint, 50, -400, 400, now);
+      const feed = [{address: fPool, token_x: {address: fMint, symbol: 'FLIP', decimals: 6, holders: 1800, market_cap: 450000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 50000, volume: {'24h': 600000, '30m': 24000}, fees: {'24h': 4000, '30m': 250}, bin_step: 50, current_price: curMkt.activePrice}];
+      const hFlip = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        enableAskRecovery: true,
+        fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0003, 0.9998, 1.0002].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await hFlip.autonomousTick();
+      const aggBot = (await hFlip.getDashboardPayload()).activeBots.find(b => b.strategyId === 'aggressive' && b.pool === fPool);
+      assert.ok(aggBot);
+
+      // Price drops into bid ladder -> bot holds Token X, then drops below lowerBinId with askDepth = 0 (so Ask deposit >25% cap fails -> Ask rebalance returns false!)
+      now += 10000;
+      curMkt = makeMkt(fPool, fMint, 50, aggBot.lowerBinId - 2, 401, now, {askDepth: 0});
+      await hFlip.autonomousTick();
+      now += 190000;
+      curMkt = makeMkt(fPool, fMint, 50, aggBot.lowerBinId - 2, 402, now, {askDepth: 0});
+      await hFlip.autonomousTick();
+      const dFlip = await hFlip.getDashboardPayload();
+      assert.equal(dFlip.activeBots.some(b => b.strategyId === 'aggressive' && b.pool === fPool), false, 'failed flipAsk Ask rebalance must fall back to autonomousCloseBot + cooldown');
+    } finally {
+      Date.now = realNow;
+    }
+  }
+});
+
+test('M3 Iter2 P0-1, P0-3, P0-5, P1-4, P2-2: concurrent triggerForceRescan, same-slot stranded no-double-sell, upside accruedFeeX no-AskRecovery & CORE_ARB two-sided reopen, _fallback warmup guard, and legacy missing-mintX dedup', async () => {
+  const makeMkt = (pool, mintX, binStep, activeId, slot, now, {bidDepth = 20, askDepth = 20, variableFeeBps = 0, baseFeeBps = binStep} = {}) => {
+    const binMap = new Map(), nearbyBins = [];
+    for (let off = -35; off <= 35; off++) {
+      const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yH = bid <= activeId ? bidDepth : 0, xH = bid >= activeId ? askDepth / price : 0;
+      const ax = BigInt(Math.round(xH * 1e6)).toString(), ay = BigInt(Math.round(yH * 1e9)).toString();
+      const liq = (BigInt(ay) * K.Q + BigInt(ax) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw: ax, amountYRaw: ay, xHuman: xH, yHuman: yH, valueInQuote: yH + xH * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const act = binMap.get(activeId);
+    return {
+      pool, sequence: slot, slot, rawHash: `iter2-${slot}`, receivedAt: now, ageSeconds: 0,
+      mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep, activeId, activePrice: act.price, activePriceQ64Raw: act.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: variableFeeBps > 0 ? 100000 : 0, volatilityAccumulator: variableFeeBps > 0 ? 180000 : 0, protocolShare: 500, oracle: null, baseFeeBps, variableFeeBps, totalFeeBps: baseFeeBps + variableFeeBps, feeRateRaw: String((baseFeeBps + variableFeeBps) * 100000)},
+      totalPoolX: (askDepth * 35) / act.price, totalPoolY: bidDepth * 35, exitDepthQuote: bidDepth * 8, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+
+  // 1. P2-2: Concurrent triggerForceRescan() with 2 callers during in-flight tick — both await forced rescan & see NEW_SCAN
+  {
+    const now = Date.now();
+    const pPool = new PublicKey(Buffer.alloc(32, 161)).toBase58(), pMint = new PublicKey(Buffer.alloc(32, 162)).toBase58();
+    const mkt = makeMkt(pPool, pMint, 20, -500, 10, now);
+    let scanCount = 0;
+    let releaseBatchGate;
+    let enterBatchResolve;
+    const enteredBatch = new Promise(r => { enterBatchResolve = r; });
+    const batchGate = new Promise(r => { releaseBatchGate = r; });
+    let holdFirstTick = true;
+
+    const hForce = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      fetcher: async () => {
+        scanCount++;
+        const sym = scanCount === 1 ? 'OLD_SCAN' : 'NEW_SCAN';
+        return new Response(JSON.stringify({
+          data: [{
+            address: pPool,
+            token_x: {address: pMint, symbol: sym, decimals: 6, holders: 45000, market_cap: 120000000},
+            token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+            tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: mkt.activePrice
+          }]
+        }), {status: 200});
+      },
+      fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async () => mkt,
+      loadPoolMarketsBatch: async () => {
+        if (holdFirstTick) {
+          holdFirstTick = false;
+          enterBatchResolve();
+          await batchGate;
+        }
+        return new Map([[pPool, mkt]]);
+      }
+    });
+
+    const tick0 = hForce.autonomousTick();
+    await enteredBatch;
+    let p1Done = false, p2Done = false;
+    let sym1 = null, sym2 = null;
+    const p1 = hForce.triggerForceRescan().then(async () => {
+      p1Done = true;
+      sym1 = (await hForce.getDashboardPayload()).radarPools[0]?.symbolX;
+    });
+    const p2 = hForce.triggerForceRescan().then(async () => {
+      p2Done = true;
+      sym2 = (await hForce.getDashboardPayload()).radarPools[0]?.symbolX;
+    });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(p1Done, false);
+    assert.equal(p2Done, false);
+    releaseBatchGate();
+    await Promise.all([tick0, p1, p2]);
+    assert.ok(scanCount >= 2, `expected >= 2 scans, got ${scanCount}`);
+    assert.equal(sym1, 'NEW_SCAN', 'caller 1 must observe NEW_SCAN');
+    assert.equal(sym2, 'NEW_SCAN', 'caller 2 must NOT return early with OLD_SCAN');
+  }
+
+  // 2. P0-3: Same-slot partial-fill strandedInventory no double-sell in the exact same slot
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const sPool = new PublicKey(Buffer.alloc(32, 163)).toBase58(), sMint = new PublicKey(Buffer.alloc(32, 164)).toBase58();
+      let curMkt = makeMkt(sPool, sMint, 20, -500, 100, now, {bidDepth: 20, askDepth: 20});
+      const feed = [{
+        address: sPool,
+        token_x: {address: sMint, symbol: 'PARTIAL', decimals: 6, holders: 45000, market_cap: 120000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+      }];
+      const hStrand = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await hStrand.autonomousTick();
+      const bal0 = (await hStrand.getDashboardPayload()).activeBots.find(b => b.strategyId === 'balanced' && b.pool === sPool);
+      assert.ok(bal0 && bal0.currentX > 0);
+
+      // Partial-fill tiny bid (0.00028 SOL/bin -> ~0.01 SOL) for 3 ticks until infeasibleExitTicks >= 3 triggers SL close at slot 103
+      for (const slot of [101, 102, 103]) {
+        now += 5000;
+        curMkt = makeMkt(sPool, sMint, 20, bal0.lowerBinId - 2, slot, now, {bidDepth: 0.00028, askDepth: 20});
+        await hStrand.autonomousTick();
+      }
+      const d103 = await hStrand.getDashboardPayload();
+      const balStrat103 = d103.strategies.find(s => s.id === 'balanced');
+      assert.equal(d103.activeBots.some(b => b.strategyId === 'balanced' && b.pool === sPool), false, 'stop-loss must close at tick 3 (slot 103)');
+      assert.equal(balStrat103.strandedInventory.length, 1, 'remaining unfilled tokens must be held in strandedInventory');
+      assert.equal(balStrat103.strandedInventory[0].lastSlot, 103);
+      const slot103Receipts = d103.interceptedReceipts.filter(r => r.strategyId === 'balanced' && r.slot === 103);
+      assert.equal(slot103Receipts.filter(r => r.type === 'AUTO_SELL_SWEEP').length, 1, 'slot 103 must emit 1 AUTO_SELL_SWEEP');
+      assert.equal(slot103Receipts.filter(r => r.type === 'AUTO_STRANDED_LIQUIDATION').length, 0, 'slot 103 MUST NOT double-sell via AUTO_STRANDED_LIQUIDATION in the same slot');
+
+      // Advance to slot 104 with restored bid depth -> now deferred liquidation runs!
+      now += 5000;
+      curMkt = makeMkt(sPool, sMint, 20, bal0.lowerBinId - 2, 104, now, {bidDepth: 20, askDepth: 20});
+      await hStrand.autonomousTick();
+      const d104 = await hStrand.getDashboardPayload();
+      const balStrat104 = d104.strategies.find(s => s.id === 'balanced');
+      assert.equal(balStrat104.strandedInventory.length, 0, 'slot 104 with deep bid must liquidate strandedInventory');
+      assert.equal(d104.interceptedReceipts.filter(r => r.strategyId === 'balanced' && r.slot === 104 && r.type === 'AUTO_STRANDED_LIQUIDATION').length, 1);
+      for (const s of d104.strategies) {
+        assert.ok(Math.abs((s.cashSol + s.deployedSol - s.initialVaultSol) - (s.realizedPnlSol + s.openUnrealizedPnlSol)) < 1e-8, `ledger conservation on ${s.id}`);
+      }
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  // 3. P0-5: upside breakout with accruedFeeX > 0 does NOT enter Ask-recovery; CORE_ARB askRecoveryMode -> pureSol restores two-sided singleSidedSol: false
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    const tmpCp = await mkdtemp(join(tmpdir(), 'cockpit-iter2-p05-'));
+    try {
+      const uPool = new PublicKey(Buffer.alloc(32, 165)).toBase58(), uMint = new PublicKey(Buffer.alloc(32, 166)).toBase58();
+      let curMkt = makeMkt(uPool, uMint, 20, -500, 200, now);
+      const feed = [{
+        address: uPool,
+        token_x: {address: uMint, symbol: 'UPFEE', decimals: 6, holders: 45000, market_cap: 120000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+      }];
+      const logger1 = createAutopilotLogger({dataDir: tmpCp});
+      const h1 = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        logger: logger1,
+        fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await h1.autonomousTick();
+      await h1.flushShutdown();
+      await logger1.flush();
+
+      const cp = await logger1.loadCheckpoint();
+      const balBotCp = cp.vaults.balanced.activeBots.find(b => b.pool === uPool);
+      assert.ok(balBotCp);
+      // Set balanced bot to currentX=0 with accruedFeeX=50 (non-dust Token X fee -> pureSol MUST be false)
+      balBotCp.currentX = 0;
+      balBotCp.accruedFeeX = 50;
+      balBotCp.outOfRangeSince = now - 200000;
+      balBotCp.lastRebalanceAt = now - 200000;
+      await logger1.saveCheckpoint(cp);
+      await logger1.flush();
+
+      const logger2 = createAutopilotLogger({dataDir: tmpCp});
+      const h2 = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        logger: logger2,
+        fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await h2.startLoop();
+      h2.stopLoop();
+      now += 200000;
+      curMkt = makeMkt(uPool, uMint, 20, balBotCp.upperBinId + 8, 201, now);
+      await h2.autonomousTick();
+      const dUp = await h2.getDashboardPayload();
+      const balUp = dUp.activeBots.find(b => b.strategyId === 'balanced' && b.pool === uPool);
+      assert.ok(balUp, 'upside breakout with accruedFeeX > 0 must NOT close or enter Ask-recovery');
+      assert.equal(Boolean(balUp.askRecoveryMode), false, 'upside breakout with accruedFeeX > 0 must NOT enter downside askRecoveryMode');
+      assert.equal(dUp.interceptedReceipts.some(r => r.strategyId === 'balanced' && r.type === 'AUTO_ASK_RECOVERY'), false);
+      await h2.flushShutdown();
+      await logger2.flush();
+    } finally {
+      Date.now = realNow;
+      await rm(tmpCp, {recursive: true, force: true});
+    }
+  }
+
+  // 4. P1-4: Post-restore Tick-1 VOLUME_DECAY_EXIT with cand._fallback === true & peakFlow30mUsd > 0 does NOT exit during < 90s warmup
+  // 5. P0-1: Legacy restoreCheckpoint without mintX deduplicates against another binStep pool even when absent from Tick-1 scan & RPC
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    const tmpCp = await mkdtemp(join(tmpdir(), 'cockpit-iter2-p14-p01-'));
+    try {
+      const p20 = new PublicKey(Buffer.alloc(32, 167)).toBase58();
+      const p50 = new PublicKey(Buffer.alloc(32, 168)).toBase58();
+      const sharedMint = new PublicKey(Buffer.alloc(32, 169)).toBase58();
+      const aggPool = new PublicKey(Buffer.alloc(32, 170)).toBase58();
+      const aggMint = new PublicKey(Buffer.alloc(32, 171)).toBase58();
+
+      const mkt20 = makeMkt(p20, sharedMint, 20, -500, 300, now);
+      const mkt50 = makeMkt(p50, sharedMint, 50, -500, 300, now);
+      const mktAgg = makeMkt(aggPool, aggMint, 50, -400, 300, now);
+      const feedInit = [
+        {address: p20, token_x: {address: sharedMint, symbol: 'SAME', decimals: 6, holders: 45000, market_cap: 120000000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: mkt20.activePrice},
+        {address: aggPool, token_x: {address: aggMint, symbol: 'FALLB', decimals: 6, holders: 1800, market_cap: 450000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 50000, volume: {'24h': 600000, '30m': 24000}, fees: {'24h': 4000, '30m': 250}, bin_step: 50, current_price: mktAgg.activePrice}
+      ];
+      const logger1 = createAutopilotLogger({dataDir: tmpCp});
+      const h1 = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        logger: logger1,
+        fetcher: async () => new Response(JSON.stringify({data: feedInit}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async p => (p === p20 ? mkt20 : p === aggPool ? mktAgg : null)
+      });
+      await h1.autonomousTick();
+      await h1.flushShutdown();
+      await logger1.flush();
+
+      // Corrupt checkpoint to simulate legacy restore: delete mintX on p20 bots, set openedAt = now - 10m & peakFlow30mUsd = 250 on aggressive aggPool bot
+      const cp = await logger1.loadCheckpoint();
+      for (const s of STRATEGY_SPECS) {
+        for (const b of cp.vaults[s.id].activeBots) {
+          if (b.pool === p20) delete b.mintX;
+          if (s.id === 'aggressive' && b.pool === aggPool) {
+            b.openedAt = now - 10 * 60000;
+            b.peakFlow30mUsd = 250;
+            b.peakObsFlowSol = 2.0;
+          }
+        }
+      }
+      await logger1.saveCheckpoint(cp);
+      await logger1.flush();
+
+      // On restore Tick 1:
+      // - p20 is absent from BOTH feed and RPC (loadPoolMarket(p20) -> null), while p50 (same symbolX 'SAME', sharedMint) IS in feed
+      // - aggPool is absent from feed (cand._fallback === true), present in RPC, and < 90s warmup
+      now += 2000;
+      const mkt50Tick1 = makeMkt(p50, sharedMint, 50, -500, 301, now);
+      const mktAggTick1 = makeMkt(aggPool, aggMint, 50, -400, 301, now);
+      const feedTick1 = [
+        {address: p50, token_x: {address: sharedMint, symbol: 'SAME', decimals: 6, holders: 45000, market_cap: 120000000}, token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9}, tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 50, current_price: mkt50Tick1.activePrice}
+      ];
+      const logger2 = createAutopilotLogger({dataDir: tmpCp});
+      const h2 = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        logger: logger2,
+        fetcher: async () => new Response(JSON.stringify({data: feedTick1}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async p => (p === p50 ? mkt50Tick1 : p === aggPool ? mktAggTick1 : null)
+      });
+      await h2.startLoop();
+      h2.stopLoop();
+      await h2.autonomousTick();
+      const dRest = await h2.getDashboardPayload();
+      assert.ok(dRest.activeBots.some(b => b.strategyId === 'aggressive' && b.pool === aggPool), 'fallback candidate during <90s post-restore warmup must NOT trigger VOLUME_DECAY_EXIT on Tick 1');
+      assert.equal(dRest.activeBots.some(b => b.pool === p50), false, 'legacy restored bot without mintX (even when absent from scan & RPC) must deduplicate against p50 sharing symbolX');
+      await h2.flushShutdown();
+      await logger2.flush();
+    } finally {
+      Date.now = realNow;
+      await rm(tmpCp, {recursive: true, force: true});
+    }
+  }
+});
+
+test('M3 Iter3 P0-5 & P2-2: natural CORE_ARB askRecoveryMode->two-sided reopen with dustX, maxBinSharePct-capped balanced askRecoveryMode exit, and concurrent triggerForceRescan + scanGlobalPools', async () => {
+  const makeMkt = (pool, mintX, binStep, activeId, slot, now, {bidDepth = 20, askDepth = 20} = {}) => {
+    const binMap = new Map(), nearbyBins = [];
+    for (let off = -35; off <= 35; off++) {
+      const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yH = bid <= activeId ? bidDepth : 0, xH = bid >= activeId ? askDepth / price : 0;
+      const ax = BigInt(Math.round(xH * 1e6)).toString(), ay = BigInt(Math.round(yH * 1e9)).toString();
+      const liq = (BigInt(ay) * K.Q + BigInt(ax) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw: ax, amountYRaw: ay, xHuman: xH, yHuman: yH, valueInQuote: yH + xH * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const act = binMap.get(activeId);
+    return {
+      pool, sequence: slot, slot, rawHash: `iter3-${slot}`, receivedAt: now, ageSeconds: 0,
+      mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep, activeId, activePrice: act.price, activePriceQ64Raw: act.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: binStep, variableFeeBps: 0, totalFeeBps: binStep, feeRateRaw: String(binStep * 100000)},
+      totalPoolX: (askDepth * 35) / act.price, totalPoolY: bidDepth * 35, exitDepthQuote: bidDepth * 8, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+
+  // 1. P0-5: Natural CORE_ARB breakdown -> askRecoveryMode (with natural 6-decimal truncation dust in carryoverX) -> rally -> two-sided reopen
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const cPool = new PublicKey(Buffer.alloc(32, 181)).toBase58();
+      const cMint = new PublicKey(Buffer.alloc(32, 182)).toBase58();
+      let curMkt = makeMkt(cPool, cMint, 20, -500, 100, now, {bidDepth: 20, askDepth: 20});
+      const feed = [{
+        address: cPool,
+        token_x: {address: cMint, symbol: 'CORE', decimals: 6, holders: 45000, market_cap: 120000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+      }];
+      const h = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await h.autonomousTick();
+      const d0 = await h.getDashboardPayload();
+      const core0 = d0.activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.sleeveRole === 'CORE_ARB' && b.pool === cPool);
+      const bal0 = d0.activeBots.find(b => b.strategyId === 'balanced' && b.pool === cPool);
+      assert.ok(core0 && bal0, 'both CORE_ARB and balanced must open on veteran pool');
+
+      // Step price below lowerBinId naturally (4 small steps, wait 190s) to enter askRecoveryMode without touching any checkpoint
+      const baseLo = Math.min(core0.lowerBinId, bal0.lowerBinId);
+      for (let s = 1; s <= 4; s++) {
+        now += 10000;
+        curMkt = makeMkt(cPool, cMint, 20, baseLo - s, 100 + s, now, {bidDepth: 20, askDepth: 20});
+        await h.autonomousTick();
+      }
+      now += 190000;
+      curMkt = makeMkt(cPool, cMint, 20, baseLo - 4, 105, now, {bidDepth: 20, askDepth: 20});
+      await h.autonomousTick();
+
+      const dAsk = await h.getDashboardPayload();
+      const coreAsk = dAsk.activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === cPool);
+      const balAsk = dAsk.activeBots.find(b => b.strategyId === 'balanced' && b.pool === cPool);
+      assert.ok(coreAsk && coreAsk.askRecoveryMode === true, 'natural CORE_ARB breakdown must enter askRecoveryMode');
+      assert.ok(balAsk && balAsk.askRecoveryMode === true, 'natural balanced breakdown must enter askRecoveryMode');
+      assert.ok((coreAsk.carryoverX || 0) > 1e-6, `expected natural truncation dust carryoverX > 1e-6 on CORE_ARB, got ${coreAsk.carryoverX}`);
+
+      // Rally +2 bins above upperBinId -> both CORE_ARB and balanced must exit askRecoveryMode & reopen two-sided
+      now += 5000;
+      const rallyBin = Math.max(coreAsk.upperBinId, balAsk.upperBinId) + 2;
+      curMkt = makeMkt(cPool, cMint, 20, rallyBin, 106, now, {bidDepth: 20, askDepth: 20});
+      await h.autonomousTick();
+
+      const dRe = await h.getDashboardPayload();
+      const coreRe = dRe.activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === cPool);
+      const balRe = dRe.activeBots.find(b => b.strategyId === 'balanced' && b.pool === cPool);
+      assert.ok(coreRe, 'CORE_ARB must reopen after askRecoveryMode rally');
+      assert.equal(Boolean(coreRe.askRecoveryMode), false, 'CORE_ARB must exit askRecoveryMode');
+      assert.equal(coreRe.singleSidedSol, false, 'CORE_ARB must restore two-sided singleSidedSol=false');
+      assert.ok(coreRe.currentX > 0 && coreRe.currentY > 0, 'CORE_ARB must hold both Token X and SOL after two-sided reopen');
+      assert.ok(balRe && !balRe.askRecoveryMode && balRe.singleSidedSol === false, 'balanced must also reopen two-sided');
+      const alpStrat = dRe.strategies.find(s => s.id === 'alpha_portfolio');
+      assert.equal(alpStrat.strandedInventory.length, 0, 'tiny 6-decimal truncation dust must NOT pollute strandedInventory');
+      for (const s of dRe.strategies) {
+        assert.ok(Math.abs((s.cashSol + s.deployedSol - s.initialVaultSol) - (s.realizedPnlSol + s.openUnrealizedPnlSol)) < 1e-8, `ledger conservation on ${s.id}`);
+      }
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  // 2. P0-5: maxBinSharePct-capped balanced (substantial carryoverX > 0 worth > 1e-4 SOL) exits askRecoveryMode cleanly on rally
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const mPool = new PublicKey(Buffer.alloc(32, 183)).toBase58();
+      const mMint = new PublicKey(Buffer.alloc(32, 184)).toBase58();
+      let curMkt = makeMkt(mPool, mMint, 20, -500, 200, now, {bidDepth: 20, askDepth: 20});
+      const feed = [{
+        address: mPool,
+        token_x: {address: mMint, symbol: 'CAPX', decimals: 6, holders: 45000, market_cap: 120000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+      }];
+      const h = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await h.autonomousTick();
+      const bal0 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'balanced' && b.pool === mPool);
+      assert.ok(bal0);
+
+      // Break down with capped askDepth = 1.40 SOL/bin so autonomousAskRecoveryRebalance leaves carryoverX > 0 (worth >> 1e-4 SOL)
+      now += 10000;
+      curMkt = makeMkt(mPool, mMint, 20, bal0.lowerBinId - 2, 201, now, {bidDepth: 20, askDepth: 1.40});
+      await h.autonomousTick();
+      now += 190000;
+      curMkt = makeMkt(mPool, mMint, 20, bal0.lowerBinId - 2, 202, now, {bidDepth: 20, askDepth: 1.40});
+      await h.autonomousTick();
+
+      const dAsk = await h.getDashboardPayload();
+      const balAsk = dAsk.activeBots.find(b => b.strategyId === 'balanced' && b.pool === mPool);
+      assert.ok(balAsk && balAsk.askRecoveryMode === true, 'capped balanced must enter askRecoveryMode');
+      assert.ok(balAsk.carryoverX * curMkt.activePrice > 1e-4, `expected meaningful carryoverX > 1e-4 SOL from maxBinSharePct cap, got ${balAsk.carryoverX}`);
+
+      // Rally +10 bins above upperBinId with restored depth -> must exit askRecoveryMode cleanly & reopen two-sided
+      now += 300000;
+      curMkt = makeMkt(mPool, mMint, 20, balAsk.upperBinId + 10, 203, now, {bidDepth: 20, askDepth: 20});
+      await h.autonomousTick();
+
+      const dRally = await h.getDashboardPayload();
+      const balRally = dRally.activeBots.find(b => b.strategyId === 'balanced' && b.pool === mPool);
+      assert.ok(balRally, 'maxBinSharePct-capped balanced must reopen after Ask wall clears on rally');
+      assert.equal(Boolean(balRally.askRecoveryMode), false, 'must exit askRecoveryMode');
+      assert.equal(balRally.singleSidedSol, false, 'must restore two-sided singleSidedSol=false');
+      assert.equal(balRally.inRange, true, 'reopened two-sided position must be inRange');
+      assert.ok(balRally.currentX > 0 && balRally.currentY > 0, 'reopened two-sided position must hold both Token X and SOL');
+      const askCloseRec = dRally.closedBotHistory.find(c => c.strategyId === 'balanced' && c.pool === mPool && String(c.exitReason).includes('Ask 反抽卖墙已成交兑回 SOL'));
+      assert.ok(askCloseRec, 'non-pure-SOL askRecoveryMode exit must record accurate non-"pure SOL" close reason');
+      assert.equal(String(askCloseRec.exitReason).includes('100% 纯 SOL'), false);
+      assert.equal(dRally.interceptedReceipts.some(r => r.strategyId === 'balanced' && r.pool === mPool && r.type === 'AUTO_SELL_SWEEP'), false, 'carryoverX exit on zeroSwapSkew must carry residual via net rebalance without AUTO_SELL_SWEEP');
+      for (const s of dRally.strategies) {
+        assert.ok(Math.abs((s.cashSol + s.deployedSol - s.initialVaultSol) - (s.realizedPnlSol + s.openUnrealizedPnlSol)) < 1e-8, `ledger conservation on ${s.id}`);
+      }
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  // 3. P2-2: Concurrent triggerForceRescan() + scanGlobalPools() during paused tick0 completes cleanly in bounded scans without spinning
+  {
+    const now = Date.now();
+    const pPool = new PublicKey(Buffer.alloc(32, 185)).toBase58(), pMint = new PublicKey(Buffer.alloc(32, 186)).toBase58();
+    const mkt = makeMkt(pPool, pMint, 20, -500, 300, now);
+    let scanCount = 0;
+    let releaseBatchGate, enterBatchResolve;
+    const enteredBatch = new Promise(r => { enterBatchResolve = r; });
+    const batchGate = new Promise(r => { releaseBatchGate = r; });
+    let holdFirstTick = true;
+
+    const hForce = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      fetcher: async () => {
+        scanCount++;
+        const sym = scanCount === 1 ? 'OLD_SCAN' : 'NEW_SCAN';
+        return new Response(JSON.stringify({
+          data: [{
+            address: pPool,
+            token_x: {address: pMint, symbol: sym, decimals: 6, holders: 45000, market_cap: 120000000},
+            token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+            tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: mkt.activePrice
+          }]
+        }), {status: 200});
+      },
+      fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async () => mkt,
+      loadPoolMarketsBatch: async () => {
+        if (holdFirstTick) {
+          holdFirstTick = false;
+          enterBatchResolve();
+          await batchGate;
+        }
+        return new Map([[pPool, mkt]]);
+      }
+    });
+
+    const tick0 = hForce.autonomousTick();
+    await enteredBatch;
+    let forceDone = false;
+    const pForce = hForce.triggerForceRescan().then(() => { forceDone = true; });
+    await hForce.scanGlobalPools();
+    assert.equal(forceDone, false, 'triggerForceRescan must still await completion of forced tick');
+    releaseBatchGate();
+    const outcome = await Promise.race([
+      Promise.all([tick0, pForce]).then(() => 'DONE'),
+      new Promise(r => setTimeout(() => r('TIMEOUT_SPIN'), 2000))
+    ]);
+    assert.equal(outcome, 'DONE', 'concurrent triggerForceRescan + scanGlobalPools must not spin indefinitely');
+    const dash = await hForce.getDashboardPayload();
+    assert.ok(dash.fidelityMetrics.meteoraScanCycles >= 2 && dash.fidelityMetrics.meteoraScanCycles <= 4, `expected bounded meteoraScanCycles in [2, 4], got ${dash.fidelityMetrics.meteoraScanCycles}`);
+    assert.ok(scanCount >= 8 && scanCount <= 16, `expected bounded fetcher calls (<= 4 cycles * 4 URLs = 16), got ${scanCount}`);
+    assert.equal(dash.radarPools[0]?.symbolX, 'NEW_SCAN', 'must observe NEW_SCAN after concurrent scanGlobalPools + triggerForceRescan');
+  }
+});
+
+test('M3 Iter4 P0-5: aligned pureSol/strandedTokenX (<= 1e-5 SOL) prevents silent AUTO_SELL_SWEEP & dust stranding, and CORE_ARB askRecoveryMode exits cleanly on NON_VETERAN_FOR_CORE and pureSol+SHALLOW_EXIT', async () => {
+  const makeMkt = (pool, mintX, binStep, activeId, slot, now, {bidDepth = 20, askDepth = 20} = {}) => {
+    const binMap = new Map(), nearbyBins = [];
+    for (let off = -35; off <= 35; off++) {
+      const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yH = bid <= activeId ? bidDepth : 0, xH = bid >= activeId ? askDepth / price : 0;
+      const ax = BigInt(Math.round(xH * 1e6)).toString(), ay = BigInt(Math.round(yH * 1e9)).toString();
+      const liq = (BigInt(ay) * K.Q + BigInt(ax) * pq).toString();
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw: ax, amountYRaw: ay, xHuman: xH, yHuman: yH, valueInQuote: yH + xH * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const act = binMap.get(activeId);
+    return {
+      pool, sequence: slot, slot, rawHash: `iter4-${slot}`, receivedAt: now, ageSeconds: 0,
+      mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep, activeId, activePrice: act.price, activePriceQ64Raw: act.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: binStep, variableFeeBps: 0, totalFeeBps: binStep, feeRateRaw: String(binStep * 100000)},
+      totalPoolX: (askDepth * 35) / act.price, totalPoolY: bidDepth * 35, exitDepthQuote: bidDepth * 8, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+
+  // 1a. Band (1.05e-5, 1e-4] SOL residual carryoverX on balanced must NOT be misclassified as pureSol or emit AUTO_SELL_SWEEP
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const mPool = new PublicKey(Buffer.alloc(32, 191)).toBase58();
+      const mMint = new PublicKey(Buffer.alloc(32, 192)).toBase58();
+      let curMkt = makeMkt(mPool, mMint, 20, -500, 100, now, {bidDepth: 20, askDepth: 20});
+      const feed = [{
+        address: mPool,
+        token_x: {address: mMint, symbol: 'BANDX', decimals: 6, holders: 45000, market_cap: 120000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+      }];
+      const h = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await h.autonomousTick();
+      const bal0 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'balanced' && b.pool === mPool);
+      assert.ok(bal0);
+
+      // Capped askDepth = 1.560914611816406 leaves ~4.2e-5 SOL carryoverX (strictly in (1.05e-5, 1e-4])
+      now += 10000;
+      curMkt = makeMkt(mPool, mMint, 20, bal0.lowerBinId - 2, 101, now, {bidDepth: 20, askDepth: 1.560914611816406});
+      await h.autonomousTick();
+      now += 190000;
+      curMkt = makeMkt(mPool, mMint, 20, bal0.lowerBinId - 2, 102, now, {bidDepth: 20, askDepth: 1.560914611816406});
+      await h.autonomousTick();
+
+      const balAsk = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'balanced' && b.pool === mPool);
+      assert.ok(balAsk && balAsk.askRecoveryMode === true);
+      const resSol = (balAsk.carryoverX || 0) * curMkt.activePrice;
+      assert.ok(resSol > 1.05e-5 && resSol <= 1e-4, `expected residual in (1.05e-5, 1e-4] SOL, got ${resSol}`);
+
+      // Rally above upperBinId -> must rebalance with net carryover and NEVER emit AUTO_SELL_SWEEP under "100% 纯 SOL"
+      now += 300000;
+      curMkt = makeMkt(mPool, mMint, 20, balAsk.upperBinId + 10, 103, now, {bidDepth: 20, askDepth: 20});
+      await h.autonomousTick();
+
+      const dAfter = await h.getDashboardPayload();
+      const balAfter = dAfter.activeBots.find(b => b.strategyId === 'balanced' && b.pool === mPool);
+      assert.ok(balAfter && !balAfter.askRecoveryMode && balAfter.singleSidedSol === false && balAfter.inRange === true);
+      assert.equal(dAfter.interceptedReceipts.some(r => r.strategyId === 'balanced' && r.pool === mPool && r.type === 'AUTO_SELL_SWEEP'), false, 'must NOT emit silent AUTO_SELL_SWEEP in (1.05e-5, 1e-4] SOL band');
+      assert.equal(dAfter.closedBotHistory.some(c => c.strategyId === 'balanced' && c.pool === mPool && String(c.exitReason).includes('100% 纯 SOL')), false, 'must NOT mislabel (1.05e-5, 1e-4] SOL exit as 100% 纯 SOL');
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  // 1b. Band [1e-7, 1e-5] SOL 6-decimal truncation dust on high-price CORE_ARB (activeId = 1500, px ~ 0.020 SOL) must NOT pollute strandedInventory
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const hPool = new PublicKey(Buffer.alloc(32, 193)).toBase58();
+      const hMint = new PublicKey(Buffer.alloc(32, 194)).toBase58();
+      let curMkt = makeMkt(hPool, hMint, 20, 1500, 200, now, {bidDepth: 20, askDepth: 20});
+      const events = [];
+      const feed = [{
+        address: hPool,
+        token_x: {address: hMint, symbol: 'HI', decimals: 6, holders: 45000, market_cap: 120000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+      }];
+      const h = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt,
+        logger: {logEvent: (type, payload) => events.push({type, ...payload}), logTrade: () => {}, recordError: () => {}}
+      });
+      await h.autonomousTick();
+      const core0 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.sleeveRole === 'CORE_ARB' && b.pool === hPool);
+      assert.ok(core0);
+
+      const baseLo = core0.lowerBinId;
+      for (let s = 1; s <= 4; s++) {
+        now += 10000;
+        curMkt = makeMkt(hPool, hMint, 20, baseLo - s, 200 + s, now, {bidDepth: 20, askDepth: 20});
+        await h.autonomousTick();
+      }
+      now += 190000;
+      curMkt = makeMkt(hPool, hMint, 20, baseLo - 4, 205, now, {bidDepth: 20, askDepth: 20});
+      await h.autonomousTick();
+
+      const coreAsk = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === hPool);
+      assert.ok(coreAsk && coreAsk.askRecoveryMode === true);
+      const dustSol = (coreAsk.carryoverX || 0) * curMkt.activePrice;
+      assert.ok(dustSol >= 1e-7 && dustSol <= 1e-5, `expected truncation dust in [1e-7, 1e-5] SOL, got ${dustSol}`);
+
+      now += 5000;
+      curMkt = makeMkt(hPool, hMint, 20, coreAsk.upperBinId + 2, 206, now, {bidDepth: 20, askDepth: 20});
+      await h.autonomousTick();
+
+      const dAfter = await h.getDashboardPayload();
+      const alpStrat = dAfter.strategies.find(s => s.id === 'alpha_portfolio');
+      assert.equal(alpStrat.strandedInventory.length, 0, 'un-swappable [1e-7, 1e-5] SOL truncation dust must NOT be trapped in strandedInventory');
+      assert.equal(events.some(e => e.type === 'EXIT_LIQUIDITY_CRUNCH' && e.pool === hPool), false, 'must NOT log EXIT_LIQUIDITY_CRUNCH for sub-gas truncation dust');
+      assert.ok(Math.abs((alpStrat.cashSol + alpStrat.deployedSol - alpStrat.initialVaultSol) - (alpStrat.realizedPnlSol + alpStrat.openUnrealizedPnlSol)) < 1e-8);
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  // 2a. CORE_ARB askRecoveryMode exits cleanly once askWallCleared when TVL dips to $70k (NON_VETERAN_FOR_CORE)
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const nvPool = new PublicKey(Buffer.alloc(32, 195)).toBase58();
+      const nvMint = new PublicKey(Buffer.alloc(32, 196)).toBase58();
+      let curMkt = makeMkt(nvPool, nvMint, 20, -500, 300, now, {bidDepth: 20, askDepth: 20});
+      let tvlUsd = 350000;
+      const h = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        fetcher: async () => new Response(JSON.stringify({
+          data: [{
+            address: nvPool,
+            token_x: {address: nvMint, symbol: 'NVCORE', decimals: 6, holders: 45000, market_cap: 120000000},
+            token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+            tvl: tvlUsd, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+          }]
+        }), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await h.autonomousTick();
+      const core0 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.sleeveRole === 'CORE_ARB' && b.pool === nvPool);
+      assert.ok(core0);
+
+      for (let s = 1; s <= 4; s++) {
+        now += 10000;
+        curMkt = makeMkt(nvPool, nvMint, 20, core0.lowerBinId - s, 300 + s, now, {bidDepth: 20, askDepth: 20});
+        await h.autonomousTick();
+      }
+      now += 190000;
+      curMkt = makeMkt(nvPool, nvMint, 20, core0.lowerBinId - 4, 305, now, {bidDepth: 20, askDepth: 20});
+      await h.autonomousTick();
+
+      const coreAsk = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === nvPool);
+      assert.ok(coreAsk && coreAsk.askRecoveryMode === true);
+
+      // Pool TVL dips to $70k (MEME_FRESH -> NON_VETERAN_FOR_CORE for CORE_ARB) while price rallies above upperBinId
+      tvlUsd = 70000;
+      now += 65000;
+      curMkt = makeMkt(nvPool, nvMint, 20, coreAsk.upperBinId + 2, 306, now, {bidDepth: 20, askDepth: 20});
+      await h.autonomousTick();
+
+      const dEnd = await h.getDashboardPayload();
+      const stillOpen = dEnd.activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === nvPool);
+      assert.equal(stillOpen, undefined, 'CORE_ARB askRecoveryMode must NOT deadlock when askWallCleared coincides with NON_VETERAN_FOR_CORE');
+      const closeRec = dEnd.closedBotHistory.find(c => c.strategyId === 'alpha_portfolio' && c.pool === nvPool && String(c.exitReason).includes('NON_VETERAN_FOR_CORE'));
+      assert.ok(closeRec, 'closedBotHistory must record NON_VETERAN_FOR_CORE clean exit');
+      const alpStrat = dEnd.strategies.find(s => s.id === 'alpha_portfolio');
+      assert.ok(Math.abs((alpStrat.cashSol + alpStrat.deployedSol - alpStrat.initialVaultSol) - (alpStrat.realizedPnlSol + alpStrat.openUnrealizedPnlSol)) < 1e-8);
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  // 2b. CORE_ARB askRecoveryMode with pureSol exits cleanly once askWallCleared under SHALLOW_EXIT
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const shPool = new PublicKey(Buffer.alloc(32, 197)).toBase58();
+      const shMint = new PublicKey(Buffer.alloc(32, 198)).toBase58();
+      let curMkt = makeMkt(shPool, shMint, 20, -500, 400, now, {bidDepth: 20, askDepth: 20});
+      const h = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        fetcher: async () => new Response(JSON.stringify({
+          data: [{
+            address: shPool,
+            token_x: {address: shMint, symbol: 'SHCORE', decimals: 6, holders: 45000, market_cap: 120000000},
+            token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+            tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+          }]
+        }), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await h.autonomousTick();
+      const core0 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.sleeveRole === 'CORE_ARB' && b.pool === shPool);
+      assert.ok(core0);
+
+      for (let s = 1; s <= 4; s++) {
+        now += 10000;
+        curMkt = makeMkt(shPool, shMint, 20, core0.lowerBinId - s, 400 + s, now, {bidDepth: 20, askDepth: 20});
+        await h.autonomousTick();
+      }
+      now += 190000;
+      curMkt = makeMkt(shPool, shMint, 20, core0.lowerBinId - 4, 405, now, {bidDepth: 20, askDepth: 20});
+      await h.autonomousTick();
+
+      const coreAsk = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === shPool);
+      assert.ok(coreAsk && coreAsk.askRecoveryMode === true);
+
+      // Rally above upperBinId with shallow bidDepth = 0.02 (exitDepthQuote = 0.16 < 1.5 -> SHALLOW_EXIT) while pureSol === true
+      now += 65000;
+      curMkt = makeMkt(shPool, shMint, 20, coreAsk.upperBinId + 2, 406, now, {bidDepth: 0.02, askDepth: 20});
+      await h.autonomousTick();
+
+      const dEnd = await h.getDashboardPayload();
+      const stillOpen = dEnd.activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === shPool);
+      assert.equal(stillOpen, undefined, 'CORE_ARB askRecoveryMode with pureSol must exit cleanly when askWallCleared under SHALLOW_EXIT');
+      const closeRec = dEnd.closedBotHistory.find(c => c.strategyId === 'alpha_portfolio' && c.pool === shPool && String(c.exitReason).includes('SHALLOW_EXIT'));
+      assert.ok(closeRec, 'closedBotHistory must record SHALLOW_EXIT clean exit');
+    } finally {
+      Date.now = realNow;
+    }
+  }
+});
+
+test('M3 Final P0-5: !askRecoveryMode !pureSol upside breakout (balanced & CORE_ARB + NON_VETERAN_FOR_CORE), 1.0085e-5 SOL sub-gas close without EXIT_LIQUIDITY_CRUNCH, and CORE_ARB askRecoveryMode exit at netTrend=-0.042', async () => {
+  const makeMkt = (pool, mintX, binStep, activeId, slot, now, {bidDepth = 20, askDepth = 20, feeXByBin = null} = {}) => {
+    const binMap = new Map(), nearbyBins = [];
+    for (let off = -35; off <= 35; off++) {
+      const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+      const yH = bid <= activeId ? bidDepth : 0, xH = bid >= activeId ? askDepth / price : 0;
+      const ax = BigInt(Math.round(xH * 1e6)).toString(), ay = BigInt(Math.round(yH * 1e9)).toString();
+      const liq = (BigInt(ay) * K.Q + BigInt(ax) * pq).toString();
+      const fx = feeXByBin && feeXByBin.has(bid) ? feeXByBin.get(bid) : '0';
+      const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw: ax, amountYRaw: ay, xHuman: xH, yHuman: yH, valueInQuote: yH + xH * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: fx, feeYPerTokenRaw: '0'};
+      binMap.set(bid, row); nearbyBins.push(row);
+    }
+    const act = binMap.get(activeId);
+    return {
+      pool, sequence: slot, slot, rawHash: `final-p05-${slot}`, receivedAt: now, ageSeconds: 0,
+      mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+      binStep, activeId, activePrice: act.price, activePriceQ64Raw: act.priceQ64Raw, oracle: null,
+      feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: binStep, variableFeeBps: 0, totalFeeBps: binStep, feeRateRaw: String(binStep * 100000)},
+      totalPoolX: (askDepth * 35) / act.price, totalPoolY: bidDepth * 35, exitDepthQuote: bidDepth * 8, nearbyBins, binMap, recentChainTxs: []
+    };
+  };
+
+  // 1a. Two-sided balanced & CORE_ARB (!askRecoveryMode) with ~4.5e-5 SOL accruedFeeX (> 1e-5 SOL, !pureSol)
+  //     must honor upTrailThreshold at +4 bins and rebalance cleanly upward at +8 bins without AUTO_SELL_SWEEP or askRecoveryMode
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const uPool = new PublicKey(Buffer.alloc(32, 201)).toBase58();
+      const uMint = new PublicKey(Buffer.alloc(32, 202)).toBase58();
+      let curMkt = makeMkt(uPool, uMint, 20, -500, 100, now, {bidDepth: 20, askDepth: 20});
+      const feed = [{
+        address: uPool,
+        token_x: {address: uMint, symbol: 'UP45', decimals: 6, holders: 45000, market_cap: 120000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+      }];
+      const h = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await h.autonomousTick();
+      const d0 = await h.getDashboardPayload();
+      const bal0 = d0.activeBots.find(b => b.strategyId === 'balanced' && b.pool === uPool);
+      const core0 = d0.activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.sleeveRole === 'CORE_ARB' && b.pool === uPool);
+      assert.ok(bal0 && core0, 'both balanced and CORE_ARB must open');
+
+      // Accrue ~4.5e-5 SOL of accruedFeeX naturally via feeXPerTokenRaw while in-range
+      const feeMap = new Map();
+      for (let id = -515; id <= -485; id++) feeMap.set(id, (1n << 48n).toString());
+      now += 10000;
+      curMkt = makeMkt(uPool, uMint, 20, -499, 101, now, {bidDepth: 20, askDepth: 20, feeXByBin: feeMap});
+      await h.autonomousTick();
+      const dFee = await h.getDashboardPayload();
+      const balFee = dFee.activeBots.find(b => b.strategyId === 'balanced' && b.pool === uPool);
+      const coreFee = dFee.activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === uPool);
+      const balFeeSol = (balFee.accruedFeeX || 0) * curMkt.activePrice;
+      const coreFeeSol = (coreFee.accruedFeeX || 0) * curMkt.activePrice;
+      assert.ok(balFeeSol > 1.05e-5 && balFeeSol <= 1e-4, `expected balanced accruedFeeX in (1.05e-5, 1e-4] SOL, got ${balFeeSol}`);
+      assert.ok(coreFeeSol > 1.05e-5 && coreFeeSol <= 1e-4, `expected CORE_ARB accruedFeeX in (1.05e-5, 1e-4] SOL, got ${coreFeeSol}`);
+
+      // Step to +4 bins above balanced upperBinId -> balanced must NOT chase (< upTrailThreshold 6)
+      const topBin = Math.max(bal0.upperBinId, core0.upperBinId);
+      now += 5000;
+      curMkt = makeMkt(uPool, uMint, 20, bal0.upperBinId + 4, 102, now, {bidDepth: 20, askDepth: 20, feeXByBin: feeMap});
+      await h.autonomousTick();
+      now += 190000;
+      curMkt = makeMkt(uPool, uMint, 20, bal0.upperBinId + 4, 103, now, {bidDepth: 20, askDepth: 20, feeXByBin: feeMap});
+      await h.autonomousTick();
+      const dNoChase = await h.getDashboardPayload();
+      const balNoChase = dNoChase.activeBots.find(b => b.strategyId === 'balanced' && b.pool === uPool);
+      assert.equal(balNoChase.rebalanceCount, 0, 'balanced !pureSol must NOT chase at +4 bins (< upTrailThreshold 6)');
+
+      // Rally to +8 bins above upperBinId (>= upTrailThreshold 6) -> both must rebalance cleanly upward
+      now += 190000;
+      curMkt = makeMkt(uPool, uMint, 20, topBin + 8, 104, now, {bidDepth: 20, askDepth: 20, feeXByBin: feeMap});
+      await h.autonomousTick();
+
+      const dAfter = await h.getDashboardPayload();
+      const balAfter = dAfter.activeBots.find(b => b.strategyId === 'balanced' && b.pool === uPool);
+      const coreAfter = dAfter.activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === uPool);
+      assert.ok(balAfter, 'balanced must remain active after upside rebalance');
+      assert.equal(balAfter.inRange, true, 'balanced must rebalance back inRange=true');
+      assert.equal(Boolean(balAfter.askRecoveryMode), false, 'balanced must NOT enter askRecoveryMode on upside breakout');
+      assert.equal(balAfter.singleSidedSol, false, 'balanced must remain two-sided singleSidedSol=false');
+      assert.ok(balAfter.rebalanceCount >= 1 && balAfter.consecutiveUpTrails === 1, 'balanced must increment rebalanceCount and consecutiveUpTrails');
+      assert.ok(coreAfter && coreAfter.inRange === true && !coreAfter.askRecoveryMode && coreAfter.singleSidedSol === false && coreAfter.rebalanceCount >= 1, 'CORE_ARB must also rebalance cleanly upward as two-sided');
+      assert.equal(dAfter.interceptedReceipts.some(r => (r.strategyId === 'balanced' || r.strategyId === 'alpha_portfolio') && r.pool === uPool && r.type === 'AUTO_SELL_SWEEP'), false, 'net upside rebalance must NOT emit AUTO_SELL_SWEEP');
+      assert.equal(dAfter.interceptedReceipts.some(r => (r.strategyId === 'balanced' || r.strategyId === 'alpha_portfolio') && r.pool === uPool && r.type === 'AUTO_ASK_RECOVERY'), false, 'upside breakout must NOT emit AUTO_ASK_RECOVERY');
+      for (const s of dAfter.strategies) {
+        assert.ok(Math.abs((s.cashSol + s.deployedSol - s.initialVaultSol) - (s.realizedPnlSol + s.openUnrealizedPnlSol)) < 1e-8, `ledger conservation on ${s.id}`);
+      }
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  // 1b. CORE_ARB (!askRecoveryMode) with > 1e-5 SOL accruedFeeX breaking upward when TVL drops to $70k (NON_VETERAN_FOR_CORE) exits cleanly without waiting for 45m deadRotate
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const nvPool = new PublicKey(Buffer.alloc(32, 203)).toBase58();
+      const nvMint = new PublicKey(Buffer.alloc(32, 204)).toBase58();
+      let curMkt = makeMkt(nvPool, nvMint, 20, -500, 200, now, {bidDepth: 20, askDepth: 20});
+      let tvlUsd = 350000;
+      const h = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        fetcher: async () => new Response(JSON.stringify({
+          data: [{
+            address: nvPool,
+            token_x: {address: nvMint, symbol: 'NVUP', decimals: 6, holders: 45000, market_cap: 120000000},
+            token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+            tvl: tvlUsd, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+          }]
+        }), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await h.autonomousTick();
+      const core0 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.sleeveRole === 'CORE_ARB' && b.pool === nvPool);
+      assert.ok(core0);
+
+      const feeMap = new Map();
+      for (let id = -515; id <= -485; id++) feeMap.set(id, (1n << 48n).toString());
+      now += 10000;
+      curMkt = makeMkt(nvPool, nvMint, 20, -499, 201, now, {bidDepth: 20, askDepth: 20, feeXByBin: feeMap});
+      await h.autonomousTick();
+
+      tvlUsd = 70000;
+      now += 190000;
+      curMkt = makeMkt(nvPool, nvMint, 20, core0.upperBinId + 8, 202, now, {bidDepth: 20, askDepth: 20, feeXByBin: feeMap});
+      await h.autonomousTick();
+      now += 190000;
+      curMkt = makeMkt(nvPool, nvMint, 20, core0.upperBinId + 8, 203, now, {bidDepth: 20, askDepth: 20, feeXByBin: feeMap});
+      await h.autonomousTick();
+
+      const dEnd = await h.getDashboardPayload();
+      assert.equal(dEnd.activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === nvPool), undefined, 'CORE_ARB !askRecoveryMode upside breakout with NON_VETERAN_FOR_CORE must exit cleanly before 45m deadRotate');
+      assert.ok(dEnd.closedBotHistory.some(c => c.strategyId === 'alpha_portfolio' && c.pool === nvPool && String(c.exitReason).includes('NON_VETERAN_FOR_CORE')));
+      const alpStrat = dEnd.strategies.find(s => s.id === 'alpha_portfolio');
+      assert.ok(Math.abs((alpStrat.cashSol + alpStrat.deployedSol - alpStrat.initialVaultSol) - (alpStrat.realizedPnlSol + alpStrat.openUnrealizedPnlSol)) < 1e-8);
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  // 2a & 2b. Residual ~1.0085e-5 SOL in autonomousCloseBot:
+  //   - When sq.feasible && !sq.partialFill (sub-gas non-crunch), must NOT emit EXIT_LIQUIDITY_CRUNCH or pollute strandedInventory
+  //   - When !sq.feasible (true bid vacuum), > 1e-5 SOL MUST emit EXIT_LIQUIDITY_CRUNCH and record in strandedInventory
+  for (const trueVacuum of [false, true]) {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const gPool = new PublicKey(Buffer.alloc(32, trueVacuum ? 207 : 205)).toBase58();
+      const gMint = new PublicKey(Buffer.alloc(32, trueVacuum ? 208 : 206)).toBase58();
+      let curMkt = makeMkt(gPool, gMint, 20, -500, 300, now, {bidDepth: 20, askDepth: 20});
+      let tvlUsd = 350000;
+      const events = [];
+      const h = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        fetcher: async () => new Response(JSON.stringify({
+          data: [{
+            address: gPool,
+            token_x: {address: gMint, symbol: trueVacuum ? 'VACM' : 'GAPF', decimals: 6, holders: 45000, market_cap: 120000000},
+            token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+            tvl: tvlUsd, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+          }]
+        }), {status: 200}),
+        fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt,
+        logger: {logEvent: (type, payload) => events.push({type, ...payload}), logTrade: () => {}, recordError: () => {}}
+      });
+      await h.autonomousTick();
+      const core0 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.sleeveRole === 'CORE_ARB' && b.pool === gPool);
+      assert.ok(core0);
+
+      for (let s = 1; s <= 4; s++) {
+        now += 10000;
+        curMkt = makeMkt(gPool, gMint, 20, core0.lowerBinId - s, 300 + s, now, {bidDepth: 20, askDepth: 20});
+        await h.autonomousTick();
+      }
+      now += 190000;
+      curMkt = makeMkt(gPool, gMint, 20, core0.lowerBinId - 4, 305, now, {bidDepth: 20, askDepth: 20});
+      await h.autonomousTick();
+
+      const coreAsk = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === gPool);
+      assert.ok(coreAsk && coreAsk.askRecoveryMode === true);
+
+      // Calibrate exact feeXPerTokenRaw on coreAsk's first bin so (carryoverX + accruedFeeX) * exitPrice == 1.0085e-5 SOL
+      const exitBin = coreAsk.upperBinId + 2;
+      const exitPrice = (Number(K.qPrice(exitBin, 20n)) / Number(K.Q)) * 1e-3;
+      const targetFeeX = Math.max(0, (1.0085e-5 / exitPrice) - (coreAsk.carryoverX || 0));
+      const firstBinId = coreAsk.lowerBinId;
+      const refBin = curMkt.binMap.get(firstBinId);
+      const effExt = BigInt(refBin.liquiditySupplyRaw);
+      const posValQ64 = BigInt(Math.round((coreAsk.allocatedSol - 0.05740608) * 1e9)) * K.Q / BigInt(coreAsk.binCount || 10);
+      const estShare = (effExt * posValQ64) / (BigInt(refBin.amountXRaw) * BigInt(refBin.priceQ64Raw));
+      const rawFxTarget = BigInt(Math.max(1, Math.round(targetFeeX * 1e6)));
+      const dGx = (rawFxTarget * ((effExt + estShare) << 128n)) / (effExt * estShare);
+      const feeMap = new Map([[firstBinId, dGx.toString()]]);
+
+      // Accrue feeX at firstBinId, then drop TVL to $70k (NON_VETERAN_FOR_CORE) and rally to exitBin
+      now += 5000;
+      curMkt = makeMkt(gPool, gMint, 20, firstBinId, 306, now, {bidDepth: 20, askDepth: 20, feeXByBin: feeMap});
+      await h.autonomousTick();
+
+      const coreCal = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === gPool);
+      const resSolAtExit = ((coreCal.carryoverX || 0) + (coreCal.accruedFeeX || 0)) * exitPrice;
+      assert.ok(resSolAtExit > 1.001e-5 && resSolAtExit < 1.015e-5, `expected calibrated residual ~1.0085e-5 SOL, got ${resSolAtExit}`);
+
+      tvlUsd = 70000;
+      now += 65000;
+      curMkt = makeMkt(gPool, gMint, 20, exitBin, 307, now, {bidDepth: trueVacuum ? 0 : 20, askDepth: 20, feeXByBin: feeMap});
+      if (trueVacuum) curMkt.exitDepthQuote = 2;
+      await h.autonomousTick();
+
+      const dEnd = await h.getDashboardPayload();
+      const alpStrat = dEnd.strategies.find(s => s.id === 'alpha_portfolio');
+      assert.equal(dEnd.activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === gPool), undefined, 'CORE_ARB must exit cleanly on NON_VETERAN_FOR_CORE');
+      if (trueVacuum) {
+        assert.equal(alpStrat.strandedInventory.length, 1, 'true !sq.feasible bid vacuum > 1e-5 SOL must record strandedInventory');
+        assert.equal(events.some(e => e.type === 'EXIT_LIQUIDITY_CRUNCH' && e.pool === gPool), true, 'true !sq.feasible bid vacuum must emit EXIT_LIQUIDITY_CRUNCH');
+      } else {
+        assert.equal(alpStrat.strandedInventory.length, 0, 'sub-gas non-crunch ~1.0085e-5 SOL must NOT pollute strandedInventory');
+        assert.equal(events.some(e => e.type === 'EXIT_LIQUIDITY_CRUNCH' && e.pool === gPool), false, 'sub-gas non-crunch ~1.0085e-5 SOL must NOT emit EXIT_LIQUIDITY_CRUNCH');
+      }
+      assert.ok(Math.abs((alpStrat.cashSol + alpStrat.deployedSol - alpStrat.initialVaultSol) - (alpStrat.realizedPnlSol + alpStrat.openUnrealizedPnlSol)) < 1e-8);
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  // 3. CORE_ARB askRecoveryMode with askWallCleared and netTrend = -0.042 (adm.admitted === false, adm.regime === 'HEALTHY_RANGE') exits cleanly without deadlocking
+  {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const tPool = new PublicKey(Buffer.alloc(32, 209)).toBase58();
+      const tMint = new PublicKey(Buffer.alloc(32, 210)).toBase58();
+      let curMkt = makeMkt(tPool, tMint, 20, -500, 400, now, {bidDepth: 20, askDepth: 20});
+      let candleCloses = [1, 1.0002, 0.9999, 1.0001];
+      const h = createAutoHunterEngine({
+        enableNetworkRpc: true,
+        fetcher: async () => new Response(JSON.stringify({
+          data: [{
+            address: tPool,
+            token_x: {address: tMint, symbol: 'TRGAP', decimals: 6, holders: 45000, market_cap: 120000000},
+            token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+            tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+          }]
+        }), {status: 200}),
+        fetchCandles: async () => ({candles: candleCloses.map(close => ({close}))}),
+        listLocalPools: async () => [],
+        loadPoolMarket: async () => curMkt
+      });
+      await h.autonomousTick();
+      const core0 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.sleeveRole === 'CORE_ARB' && b.pool === tPool);
+      assert.ok(core0);
+
+      for (let s = 1; s <= 4; s++) {
+        now += 10000;
+        curMkt = makeMkt(tPool, tMint, 20, core0.lowerBinId - s, 400 + s, now, {bidDepth: 20, askDepth: 20});
+        await h.autonomousTick();
+      }
+      now += 190000;
+      curMkt = makeMkt(tPool, tMint, 20, core0.lowerBinId - 4, 405, now, {bidDepth: 20, askDepth: 20});
+      await h.autonomousTick();
+
+      const coreAsk = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === tPool);
+      assert.ok(coreAsk && coreAsk.askRecoveryMode === true);
+
+      // Choppy candle series giving netTrend = ln(0.9589) ~ -0.0420 (in [-0.045, -0.04]) and efficiency ~ 0.22 <= 0.52
+      // -> evaluate6LayerAdmission returns admitted=false, regime='HEALTHY_RANGE'
+      candleCloses = [1.0, 1.03, 0.99, 1.02, 0.98, 1.01, 0.9589];
+      now += 65000;
+      curMkt = makeMkt(tPool, tMint, 20, coreAsk.upperBinId + 2, 406, now, {bidDepth: 20, askDepth: 20});
+      await h.autonomousTick();
+
+      const dEnd = await h.getDashboardPayload();
+      const stillOpen = dEnd.activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === tPool);
+      assert.equal(stillOpen, undefined, 'CORE_ARB askRecoveryMode with askWallCleared and netTrend=-0.042 (HEALTHY_RANGE, admitted=false) must exit cleanly without deadlocking');
+      const closeRec = dEnd.closedBotHistory.find(c => c.strategyId === 'alpha_portfolio' && c.pool === tPool && String(c.exitReason).includes('HEALTHY_RANGE'));
+      assert.ok(closeRec, 'closedBotHistory must record clean HEALTHY_RANGE non-admitted exit');
+      const alpStrat = dEnd.strategies.find(s => s.id === 'alpha_portfolio');
+      assert.ok(Math.abs((alpStrat.cashSol + alpStrat.deployedSol - alpStrat.initialVaultSol) - (alpStrat.realizedPnlSol + alpStrat.openUnrealizedPnlSol)) < 1e-8);
+    } finally {
+      Date.now = realNow;
+    }
+  }
+});
+
+test('M3 v4 P0-5: !askRecoveryMode pureSol upside breakout with estReopenSol < 0.35 closes cleanly instead of deadlocking out-of-range', async () => {
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    const sPool = new PublicKey(Buffer.alloc(32, 251)).toBase58();
+    const sMint = new PublicKey(Buffer.alloc(32, 252)).toBase58();
+    const makeMkt = (activeId, slot, ts) => {
+      const binStep = 20, binMap = new Map(), nearbyBins = [];
+      for (let off = -35; off <= 35; off++) {
+        const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+        const yH = bid <= activeId ? 5 : 0;
+        const xH = bid >= activeId ? 0.03 / price : 0;
+        const ax = BigInt(Math.round(xH * 1e6)).toString(), ay = BigInt(Math.round(yH * 1e9)).toString();
+        const liq = (BigInt(ay) * K.Q + BigInt(ax) * pq).toString();
+        const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw: ax, amountYRaw: ay, xHuman: xH, yHuman: yH, valueInQuote: yH + xH * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+        binMap.set(bid, row); nearbyBins.push(row);
+      }
+      const act = binMap.get(activeId);
+      return {
+        pool: sPool, sequence: slot, slot, rawHash: `v4-small-reopen-${slot}`, receivedAt: ts, ageSeconds: 0,
+        mintX: sMint, mintY: WSOL_MINT, vaultX: sMint, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+        binStep, activeId, activePrice: act.price, activePriceQ64Raw: act.priceQ64Raw, oracle: null,
+        feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps: binStep, variableFeeBps: 0, totalFeeBps: binStep, feeRateRaw: String(binStep * 100000)},
+        totalPoolX: (0.03 * 35) / act.price, totalPoolY: 5 * 35, exitDepthQuote: 40, nearbyBins, binMap, recentChainTxs: []
+      };
+    };
+    let curMkt = makeMkt(-500, 100, now);
+    const h = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      fetcher: async () => new Response(JSON.stringify({
+        data: [{
+          address: sPool,
+          token_x: {address: sMint, symbol: 'SMAL', decimals: 6, holders: 45000, market_cap: 120000000},
+          token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+          tvl: 350000, volume: {'24h': 1800000, '30m': 45000}, fees: {'24h': 3200, '30m': 75}, bin_step: 20, current_price: curMkt.activePrice
+        }]
+      }), {status: 200}),
+      fetchCandles: async () => ({candles: [1, 1.0002, 0.9999, 1.0001].map(close => ({close}))}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async () => curMkt
+    });
+    await h.autonomousTick();
+    const bal0 = (await h.getDashboardPayload()).activeBots.find(b => b.strategyId === 'balanced' && b.pool === sPool);
+    assert.ok(bal0, 'balanced must open on thin near-ask pool');
+    assert.ok(bal0.allocatedSol >= 0.22 && bal0.allocatedSol < 0.35, `expected small initial allocation in [0.22, 0.35) SOL, got ${bal0.allocatedSol}`);
+
+    // Rally +12 bins above upperBinId and advance beyond rebalanceOutMs (180s) -> pureSol with estReopenSol < 0.35 must close cleanly
+    const targetActiveId = bal0.upperBinId + 12;
+    now += 5000;
+    curMkt = makeMkt(targetActiveId, 101, now);
+    await h.autonomousTick();
+    now += 200000;
+    curMkt = makeMkt(targetActiveId, 102, now);
+    await h.autonomousTick();
+
+    const dEnd = await h.getDashboardPayload();
+    assert.equal(dEnd.activeBots.find(b => b.strategyId === 'balanced' && b.pool === sPool), undefined, 'small pureSol bot (<0.35 estReopenSol) must NOT deadlock out-of-range after +12 bin rally');
+    const closeRec = dEnd.closedBotHistory.find(c => c.strategyId === 'balanced' && c.pool === sPool && String(c.exitReason).includes('资金不足重挂'));
+    assert.ok(closeRec, 'closedBotHistory must record clean close due to insufficient reopen capital');
+    for (const s of dEnd.strategies) {
+      assert.ok(Math.abs((s.cashSol + s.deployedSol - s.initialVaultSol) - (s.realizedPnlSol + s.openUnrealizedPnlSol)) < 1e-8, `ledger conservation on ${s.id}`);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+
+

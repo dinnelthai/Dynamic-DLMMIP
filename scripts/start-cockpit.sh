@@ -15,11 +15,17 @@ port_listening() {
   "$NODE_BIN" -e 'const net=require("net");const s=net.connect(Number(process.argv[1]),"127.0.0.1",()=>{s.end();process.exit(0)});s.on("error",()=>process.exit(1))' "$1"
 }
 
+cockpit_pid=""
 started_collector_pid=""
 cleanup() {
   trap - EXIT INT TERM
+  if [ -n "$cockpit_pid" ]; then
+    kill -TERM "$cockpit_pid" 2>/dev/null || true
+    wait "$cockpit_pid" 2>/dev/null || true
+  fi
   if [ -n "$started_collector_pid" ]; then
     kill -TERM "$started_collector_pid" 2>/dev/null || true
+    wait "$started_collector_pid" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -35,4 +41,6 @@ else
 fi
 
 echo "Launching Shadow Cockpit on http://127.0.0.1:$COCKPIT_PORT ..."
-exec "$NODE_BIN" research/live/cockpit/cockpit-server.mjs --port "$COCKPIT_PORT"
+"$NODE_BIN" research/live/cockpit/cockpit-server.mjs --port "$COCKPIT_PORT" &
+cockpit_pid=$!
+wait "$cockpit_pid"

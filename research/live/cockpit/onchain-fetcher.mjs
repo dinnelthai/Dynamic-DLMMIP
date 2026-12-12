@@ -6,14 +6,14 @@ import {createReadRpc} from '../rpc-read.mjs';
 import sdk,{binIdToBinArrayIndex,deriveBinArray,deriveBinArrayBitmapExtension,getBinArrayLowerUpperBinId} from '../sdk-runtime.mjs';
 import {PROGRAM} from '../inspect-pool.mjs';
 import {IntegerKernel as K} from '../../integer.mjs';
-import {computeEffectiveVolatilityAccumulator,q64ToHumanPrice,rawToHuman,resolveQuoteSymbol} from './simulator-core.mjs';
+import {computeEffectiveVolatilityState,q64ToHumanPrice,rawToHuman,resolveQuoteSymbol} from './simulator-core.mjs';
 const BN=anchor.BN,CLASSIC_TOKEN_STR=TOKEN_PROGRAM_ID.toBase58(),TOKEN_2022_STR=TOKEN_2022_PROGRAM_ID.toBase58();
-const MAX_MULTI_ACCOUNTS=100,INTERNAL_BITMAP_MIN=-512,INTERNAL_BITMAP_MAX=511;
+const MAX_MULTI_ACCOUNTS=100,MAX_ARRAYS_PER_POOL=16,INTERNAL_BITMAP_MIN=-512,INTERNAL_BITMAP_MAX=511;
 const toUintStr=v=>{if(v==null)return '0';const s=v.toString();return /^\d+$/.test(s)?s:'0';};
 const CANONICAL_MINTS=new Map([
-  ['So11111111111111111111111111111111111111112',{decimals:9,tokenProgramId:CLASSIC_TOKEN_STR}],
-  ['EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',{decimals:6,tokenProgramId:CLASSIC_TOKEN_STR}],
-  ['Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',{decimals:6,tokenProgramId:CLASSIC_TOKEN_STR}]
+  ['So11111111111111111111111111111111111111112',{decimals:9,tokenProgramId:CLASSIC_TOKEN_STR,transferFeeBps:0,hasTransferHook:false,hasPermanentDelegate:false,isNonTransferable:false,hasMintAuthority:false,hasFreezeAuthority:false}],
+  ['EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',{decimals:6,tokenProgramId:CLASSIC_TOKEN_STR,transferFeeBps:0,hasTransferHook:false,hasPermanentDelegate:false,isNonTransferable:false,hasMintAuthority:false,hasFreezeAuthority:false}],
+  ['Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',{decimals:6,tokenProgramId:CLASSIC_TOKEN_STR,transferFeeBps:0,hasTransferHook:false,hasPermanentDelegate:false,isNonTransferable:false,hasMintAuthority:false,hasFreezeAuthority:false}]
 ]);
 function estimateCenterArrayIndex({currentPrice,binStep,decimalsX=6,decimalsY=9}){
   if(!Number.isFinite(currentPrice)||currentPrice<=0||!Number.isFinite(binStep)||binStep<=0)return null;
@@ -59,40 +59,80 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
     const baseFactor=Number(p.base_factor??10000),baseFeePowerFactor=Number(p.base_fee_power_factor??0);
     const variableFeeControl=Number(p.variable_fee_control??0),rawVolatilityAccumulator=Number(vp.volatility_accumulator??0),protocolShare=Number(p.protocol_share??500);
     const collectFeeMode=Number(p.collect_fee_mode??0),filterPeriod=Number(p.filter_period??0),decayPeriod=Number(p.decay_period??0),reductionFactor=Number(p.reduction_factor??0),maxVolatilityAccumulator=Number(p.max_volatility_accumulator??0);
-    const volatilityReference=Number(vp.volatility_reference??0),indexReference=Number(vp.index_reference??activeId);
-    const volatilityAccumulator=computeEffectiveVolatilityAccumulator(p,vp,activeId,nowSec);
+    const {volatilityAccumulator,volatilityReference,indexReference}=computeEffectiveVolatilityState(p,vp,activeId,nowSec);
     const rate=K.feeRate({binStep:BigInt(binStep),baseFactor:BigInt(baseFactor),baseFeePowerFactor:BigInt(baseFeePowerFactor),variableFeeControl:BigInt(variableFeeControl),volatilityAccumulator:BigInt(volatilityAccumulator)});
     const totalFeeBps=Number(rate.total)/1e5,baseFeeBps=Math.min(totalFeeBps,Number(rate.base)/1e5),variableFeeBps=Math.max(0,totalFeeBps-baseFeeBps);
     return {activeId,binStep,mintX,mintY,vaultX,vaultY,oracle,feeParams:{baseFactor,baseFeePowerFactor,variableFeeControl,volatilityAccumulator,rawVolatilityAccumulator,volatilityReference,indexReference,filterPeriod,decayPeriod,reductionFactor,maxVolatilityAccumulator,collectFeeMode,protocolShare,oracle,baseFeeBps,variableFeeBps,totalFeeBps,feeRateRaw:rate.total.toString()}};
   }
-  function deriveNearbyArrays(poolKey,centerIdx){
-    const out=[]; for(let off=-2;off<=2;off++)out.push({index:centerIdx+off,address:deriveBinArray(poolKey,new BN(centerIdx+off),PROGRAM)[0].toBase58()});
-    return out;
+  const isValidI32=v=>Number.isSafeInteger(v)&&v>=-2147483648&&v<=2147483647;
+  function extractExtraArrayIndices(item){
+    if(!item||typeof item!=='object')return [];
+    const idxSet=new Set();
+    if(Array.isArray(item.positionRanges)){
+      for(const r of item.positionRanges){
+        if(!r)continue;
+        const loBin=Math.trunc(Number(r.lowerBinId)),hiBin=Math.trunc(Number(r.upperBinId));
+        if(!isValidI32(loBin)||!isValidI32(hiBin))continue;
+        const lo=Math.min(loBin,hiBin),hi=Math.max(loBin,hiBin);
+        const loIdx=binIdToBinArrayIndex(new BN(lo)).toNumber();
+        const hiIdx=binIdToBinArrayIndex(new BN(hi)).toNumber();
+        for(let idx=loIdx;idx<=hiIdx&&idx-loIdx<MAX_ARRAYS_PER_POOL;idx++)idxSet.add(idx);
+      }
+    }
+    if(Array.isArray(item.extraBinIds)){
+      for(const rawBin of item.extraBinIds){
+        const binId=Math.trunc(Number(rawBin));
+        if(!isValidI32(binId))continue;
+        idxSet.add(binIdToBinArrayIndex(new BN(binId)).toNumber());
+      }
+    }
+    return [...idxSet];
+  }
+  function selectArrayIndices(centerIdx,extraIndices=[]){
+    const chosen=new Set();
+    for(let off=-2;off<=2;off++)chosen.add(centerIdx+off);
+    if(Array.isArray(extraIndices)){
+      for(const rawIdx of extraIndices){
+        if(chosen.size>=MAX_ARRAYS_PER_POOL)break;
+        const idx=Math.trunc(Number(rawIdx));
+        if(isValidI32(idx))chosen.add(idx);
+      }
+    }
+    return [...chosen].sort((a,b)=>a-b);
+  }
+  function deriveNearbyArrays(poolKey,centerIdx,extraIndices=[]){
+    return selectArrayIndices(centerIdx,extraIndices).map(index=>({index,address:deriveBinArray(poolKey,new BN(index),PROGRAM)[0].toBase58()}));
   }
   function cacheMintAccount(mintStr,rec,fallbackDecimals){
+    const canonical=CANONICAL_MINTS.get(mintStr);
+    if(canonical)return canonical;
     const hit=mintMetaCache.get(mintStr);
     if(hit)return hit;
-    if(!rec)return {decimals:fallbackDecimals,tokenProgramId:CLASSIC_TOKEN_STR,transferFeeBps:0,hasTransferHook:false,hasPermanentDelegate:false,isNonTransferable:false,provisional:true};
+    if(!rec)return {decimals:fallbackDecimals,tokenProgramId:CLASSIC_TOKEN_STR,transferFeeBps:0,hasTransferHook:false,hasPermanentDelegate:false,isNonTransferable:false,hasMintAuthority:false,hasFreezeAuthority:false,provisional:true};
     const is2022=rec.owner.equals(TOKEN_2022_PROGRAM_ID);
     const prog=is2022?TOKEN_2022_PROGRAM_ID:TOKEN_PROGRAM_ID;
     try{
       const unpacked=unpackMint(new PublicKey(mintStr),rec,prog);
+      const hasMintAuthority=Boolean(unpacked.mintAuthority),hasFreezeAuthority=Boolean(unpacked.freezeAuthority);
       let transferFeeBps=0,hasTransferHook=false,hasPermanentDelegate=false,isNonTransferable=false;
       if(is2022){
         try{
           const tfc=getTransferFeeConfig(unpacked);
-          const feeObj=tfc?.newerTransferFee??tfc?.olderTransferFee;
-          if(feeObj&&Number.isFinite(Number(feeObj.transferFeeBasisPoints)))transferFeeBps=Math.max(0,Number(feeObj.transferFeeBasisPoints));
+          const olderRaw=Number(tfc?.olderTransferFee?.transferFeeBasisPoints);
+          const newerRaw=Number(tfc?.newerTransferFee?.transferFeeBasisPoints);
+          const olderBps=Number.isFinite(olderRaw)?Math.max(0,olderRaw):0;
+          const newerBps=Number.isFinite(newerRaw)?Math.max(0,newerRaw):0;
+          transferFeeBps=Math.max(olderBps,newerBps);
         }catch{}
         try{hasTransferHook=Boolean(getTransferHook(unpacked)?.programId&&!getTransferHook(unpacked).programId.equals(PublicKey.default));}catch{}
         try{hasPermanentDelegate=Boolean(getPermanentDelegate(unpacked)?.delegate&&!getPermanentDelegate(unpacked).delegate.equals(PublicKey.default));}catch{}
         try{isNonTransferable=Boolean(getNonTransferable(unpacked));}catch{}
       }
-      const meta={decimals:unpacked.decimals,tokenProgramId:is2022?TOKEN_2022_STR:CLASSIC_TOKEN_STR,transferFeeBps,hasTransferHook,hasPermanentDelegate,isNonTransferable};
+      const meta={decimals:unpacked.decimals,tokenProgramId:is2022?TOKEN_2022_STR:CLASSIC_TOKEN_STR,transferFeeBps,hasTransferHook,hasPermanentDelegate,isNonTransferable,hasMintAuthority,hasFreezeAuthority};
       setBounded(mintMetaCache,mintStr,meta,512);
       return meta;
     }catch{
-      return {decimals:fallbackDecimals,tokenProgramId:is2022?TOKEN_2022_STR:CLASSIC_TOKEN_STR,transferFeeBps:0,hasTransferHook:false,hasPermanentDelegate:false,isNonTransferable:false,provisional:true};
+      return {decimals:fallbackDecimals,tokenProgramId:is2022?TOKEN_2022_STR:CLASSIC_TOKEN_STR,transferFeeBps:0,hasTransferHook:false,hasPermanentDelegate:false,isNonTransferable:false,hasMintAuthority:false,hasFreezeAuthority:false,provisional:true};
     }
   }
   function primePoolHint(pool,info={}){
@@ -121,6 +161,9 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
   }
   function buildMarketFromAccounts(pool,parsed,arraySpecs,bitmapExtAddr,accountMap,slot,now){
     const prevHit=cache.get(pool),hint=metaHints.get(pool);
+    if(prevHit&&Number.isFinite(slot)&&Number.isFinite(prevHit.market?.slot)&&slot<prevHit.market.slot){
+      return prevHit.market;
+    }
     const metaX=cacheMintAccount(parsed.mintX,accountMap.get(parsed.mintX),hint?.decimalsXHint??6);
     const metaY=cacheMintAccount(parsed.mintY,accountMap.get(parsed.mintY),hint?.decimalsYHint??9);
     const decimalsX=metaX.decimals,decimalsY=metaY.decimals;
@@ -152,32 +195,52 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
     const nearbyBins=[]; for(let off=-40;off<=40;off++)nearbyBins.push(binMap.get(activeId+off));
     const extRec=bitmapExtAddr?accountMap.get(bitmapExtAddr):null;
     const bitmapExtensionExists=Boolean(extRec&&extRec.owner.equals(PROGRAM));
+    const fetchedArrayIndices=arraySpecs.map(a=>a.index);
     const market={
       pool,sequence:(prevHit?.market?.sequence??0)+1,slot,rawHash:`rpc-slot-${slot}`,receivedAt:now,ageSeconds:0,captureSource:'mainnet-rpc-direct',
       mintX:parsed.mintX,mintY:parsed.mintY,vaultX:parsed.vaultX,vaultY:parsed.vaultY,
       tokenProgramX:metaX.tokenProgramId,tokenProgramY:metaY.tokenProgramId,
       transferFeeBpsX:metaX.transferFeeBps||0,transferFeeBpsY:metaY.transferFeeBps||0,
       hasTransferHookX:Boolean(metaX.hasTransferHook),hasPermanentDelegateX:Boolean(metaX.hasPermanentDelegate),isNonTransferableX:Boolean(metaX.isNonTransferable),
-      bitmapExtensionAddress:bitmapExtAddr,bitmapExtensionExists,
+      hasMintAuthorityX:Boolean(metaX.hasMintAuthority),hasFreezeAuthorityX:Boolean(metaX.hasFreezeAuthority),
+      bitmapExtensionAddress:bitmapExtAddr,bitmapExtensionExists,fetchedArrayIndices,
       decimalsX,decimalsY,quoteSymbol,binStep,activeId,activePrice:activeBin.price,activePriceQ64Raw:activeBin.priceQ64Raw,oracle:parsed.oracle,feeParams,
       totalPoolX:rawToHuman(totalPoolXRaw,decimalsX),totalPoolY:rawToHuman(totalPoolYRaw,decimalsY),exitDepthQuote,nearbyBins,binMap,recentChainTxs:[]
     };
-    cache.set(pool,{fetchedAt:now,market});
+    const centerIdx=binIdToBinArrayIndex(new BN(activeId)).toNumber();
+    cache.set(pool,{fetchedAt:now,market,centerIdx,fetchedArrayIndices:new Set(fetchedArrayIndices)});
     if(cache.size>64)cache.delete(cache.keys().next().value);
     return market;
   }
   async function fetchBatchLiveSnapshots(poolSpecs,{maxAgeMs=20000}={}){
     const now0=Date.now(),out=new Map(),toFetch=[],waitJobs=[];
     const entries=Array.isArray(poolSpecs)?poolSpecs:[...poolSpecs];
+    const aggregatedSpecs=new Map();
     for(const item of entries){
       const pool=typeof item==='string'?item:item?.pool;
       if(!pool)continue;
       const itemMaxAge=typeof item==='object'&&Number.isFinite(item?.maxAgeMs)?item.maxAgeMs:maxAgeMs;
+      const extra=extractExtraArrayIndices(item);
+      const existing=aggregatedSpecs.get(pool);
+      if(!existing){
+        aggregatedSpecs.set(pool,{pool,maxAgeMs:itemMaxAge,extraIndices:new Set(extra)});
+      }else{
+        existing.maxAgeMs=Math.min(existing.maxAgeMs,itemMaxAge);
+        for(const idx of extra)existing.extraIndices.add(idx);
+      }
+    }
+    for(const spec of aggregatedSpecs.values()){
+      const pool=spec.pool,extraIndices=[...spec.extraIndices];
       const hit=cache.get(pool);
-      if(hit&&now0-hit.fetchedAt<=itemMaxAge){
-        hit.market.ageSeconds=Math.max(0,Math.round((now0-hit.fetchedAt)/1000));
-        out.set(pool,hit.market);
-        continue;
+      if(hit&&now0-hit.fetchedAt<=spec.maxAgeMs){
+        const hitCenter=Number.isInteger(hit.centerIdx)?hit.centerIdx:binIdToBinArrayIndex(new BN(hit.market.activeId)).toNumber();
+        const neededIndices=selectArrayIndices(hitCenter,extraIndices);
+        const covered=hit.fetchedArrayIndices&&neededIndices.every(idx=>hit.fetchedArrayIndices.has(idx));
+        if(covered){
+          hit.market.ageSeconds=Math.max(0,Math.round((now0-hit.fetchedAt)/1000));
+          out.set(pool,hit.market);
+          continue;
+        }
       }
       const badAt=badPoolCache.get(pool);
       if(badAt&&now0-badAt<30000)continue;
@@ -185,7 +248,7 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
         waitJobs.push(inFlight.get(pool).then(m=>{if(m)out.set(pool,m);}));
         continue;
       }
-      toFetch.push(pool);
+      toFetch.push({pool,extraIndices});
     }
     if(!toFetch.length){
       if(waitJobs.length)await Promise.all(waitJobs);
@@ -193,26 +256,26 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
     }
     let resolveBatch;
     const sharedPromise=new Promise(r=>{resolveBatch=r;});
-    for(const p of toFetch)inFlight.set(p,sharedPromise.then(resMap=>resMap.get(p)??cache.get(p)?.market??null));
+    for(const f of toFetch)inFlight.set(f.pool,sharedPromise.then(resMap=>resMap.get(f.pool)??cache.get(f.pool)?.market??null));
     const t0=Date.now(),batchResults=new Map();
     let rpcCallsUsed=0;
     try{
       await ensureInit();
       const firstPassAddrs=[],poolPlans=new Map();
-      for(const pool of toFetch){
+      for(const {pool,extraIndices} of toFetch){
         const poolKey=new PublicKey(pool),hint=metaHints.get(pool);
         firstPassAddrs.push(pool);
         if(hint&&Number.isInteger(hint.centerIdx)){
-          const arraySpecs=deriveNearbyArrays(poolKey,hint.centerIdx);
+          const arraySpecs=deriveNearbyArrays(poolKey,hint.centerIdx,extraIndices);
           const checkExt=arraySpecs.some(a=>a.index<INTERNAL_BITMAP_MIN||a.index>INTERNAL_BITMAP_MAX);
           const bitmapExtAddr=checkExt?deriveBinArrayBitmapExtension(poolKey,PROGRAM)[0].toBase58():null;
           for(const a of arraySpecs)firstPassAddrs.push(a.address);
           if(bitmapExtAddr)firstPassAddrs.push(bitmapExtAddr);
-          if(hint.mintX&&!mintMetaCache.has(hint.mintX))firstPassAddrs.push(hint.mintX);
-          if(hint.mintY&&!mintMetaCache.has(hint.mintY))firstPassAddrs.push(hint.mintY);
-          poolPlans.set(pool,{poolKey,arraySpecs,bitmapExtAddr});
+          if(hint.mintX&&!CANONICAL_MINTS.has(hint.mintX)&&!mintMetaCache.has(hint.mintX))firstPassAddrs.push(hint.mintX);
+          if(hint.mintY&&!CANONICAL_MINTS.has(hint.mintY)&&!mintMetaCache.has(hint.mintY))firstPassAddrs.push(hint.mintY);
+          poolPlans.set(pool,{poolKey,centerIdx:hint.centerIdx,extraIndices,arraySpecs,bitmapExtAddr,snapshotSlot:0});
         }else{
-          poolPlans.set(pool,{poolKey,arraySpecs:null,bitmapExtAddr:null});
+          poolPlans.set(pool,{poolKey,centerIdx:null,extraIndices,arraySpecs:null,bitmapExtAddr:null,snapshotSlot:0});
         }
       }
       const pass1=await fetchMultiAccountMap(firstPassAddrs);
@@ -220,8 +283,9 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
       const accountMap=pass1.map;
       let latestSlot=pass1.slot;
       const secondPassAddrs=[],parsedByPool=new Map();
-      for(const pool of toFetch){
+      for(const {pool} of toFetch){
         const plan=poolPlans.get(pool);
+        plan.snapshotSlot=pass1.slot;
         let parsed;
         try{parsed=parseLbPair(accountMap.get(pool),Math.floor(Date.now()/1000));}catch(err){
           onDiagnostic({type:'RPC_SNAPSHOT_ERR',pool,durationMs:Date.now()-t0,error:err.message||'POOL_DECODE_FAILED'});
@@ -234,19 +298,23 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
         const trueCenter=binIdToBinArrayIndex(new BN(parsed.activeId)).toNumber();
         const prevHint=metaHints.get(pool);
         setBounded(metaHints,pool,{mintX:parsed.mintX,mintY:parsed.mintY,vaultX:parsed.vaultX,vaultY:parsed.vaultY,decimalsXHint:prevHint?.decimalsXHint??6,decimalsYHint:prevHint?.decimalsYHint??9,centerIdx:trueCenter},256);
-        if(!mintMetaCache.has(parsed.mintX)&&!accountMap.has(parsed.mintX))secondPassAddrs.push(parsed.mintX);
-        if(!mintMetaCache.has(parsed.mintY)&&!accountMap.has(parsed.mintY))secondPassAddrs.push(parsed.mintY);
-        const needReshift=!plan.arraySpecs||Math.abs(trueCenter-plan.arraySpecs[2].index)>1;
+        if(!CANONICAL_MINTS.has(parsed.mintX)&&!mintMetaCache.has(parsed.mintX)&&!accountMap.has(parsed.mintX))secondPassAddrs.push(parsed.mintX);
+        if(!CANONICAL_MINTS.has(parsed.mintY)&&!mintMetaCache.has(parsed.mintY)&&!accountMap.has(parsed.mintY))secondPassAddrs.push(parsed.mintY);
+        const fetchedIdxSet=plan.arraySpecs?new Set(plan.arraySpecs.map(a=>a.index)):null;
+        const expectedWithCap=plan.centerIdx!=null?selectArrayIndices(plan.centerIdx,plan.extraIndices):[];
+        const missingExtra=!fetchedIdxSet||expectedWithCap.some(idx=>!fetchedIdxSet.has(idx));
+        const needReshift=!plan.arraySpecs||plan.centerIdx==null||Math.abs(trueCenter-plan.centerIdx)>1||missingExtra;
         if(needReshift){
-          plan.arraySpecs=deriveNearbyArrays(plan.poolKey,trueCenter);
+          plan.centerIdx=trueCenter;
+          plan.arraySpecs=deriveNearbyArrays(plan.poolKey,trueCenter,plan.extraIndices);
           secondPassAddrs.push(pool);
           plan.refetchPairInPass2=true;
-          for(const a of plan.arraySpecs)if(!accountMap.has(a.address))secondPassAddrs.push(a.address);
+          for(const a of plan.arraySpecs)secondPassAddrs.push(a.address);
         }
         const checkExt=plan.arraySpecs.some(a=>a.index<INTERNAL_BITMAP_MIN||a.index>INTERNAL_BITMAP_MAX);
-        if(checkExt&&!plan.bitmapExtAddr){
-          plan.bitmapExtAddr=deriveBinArrayBitmapExtension(plan.poolKey,PROGRAM)[0].toBase58();
-          if(!accountMap.has(plan.bitmapExtAddr))secondPassAddrs.push(plan.bitmapExtAddr);
+        if(checkExt){
+          if(!plan.bitmapExtAddr)plan.bitmapExtAddr=deriveBinArrayBitmapExtension(plan.poolKey,PROGRAM)[0].toBase58();
+          if(needReshift||!accountMap.has(plan.bitmapExtAddr))secondPassAddrs.push(plan.bitmapExtAddr);
         }
       }
       if(secondPassAddrs.length){
@@ -257,31 +325,34 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
         const pass2Sec=Math.floor(Date.now()/1000);
         for(const [pool,plan] of poolPlans.entries()){
           if(plan.refetchPairInPass2&&pass2.map.has(pool)){
-            try{parsedByPool.set(pool,parseLbPair(pass2.map.get(pool),pass2Sec));}catch{}
+            try{
+              parsedByPool.set(pool,parseLbPair(pass2.map.get(pool),pass2Sec));
+              if(pass2.slot>0)plan.snapshotSlot=pass2.slot;
+            }catch{}
           }
         }
       }
       const nowDone=Date.now();
       for(const [pool,parsed] of parsedByPool.entries()){
         const plan=poolPlans.get(pool);
-        const mkt=buildMarketFromAccounts(pool,parsed,plan.arraySpecs,plan.bitmapExtAddr,accountMap,latestSlot,nowDone);
+        const mkt=buildMarketFromAccounts(pool,parsed,plan.arraySpecs,plan.bitmapExtAddr,accountMap,plan.snapshotSlot||latestSlot,nowDone);
         batchResults.set(pool,mkt);
         out.set(pool,mkt);
       }
       onDiagnostic({
         type:toFetch.length>1?'RPC_BATCH_SNAPSHOT_OK':'RPC_SNAPSHOT_OK',
-        pool:toFetch.length===1?toFetch[0]:undefined,
+        pool:toFetch.length===1?toFetch[0].pool:undefined,
         poolCount:batchResults.size,
         rpcCalls:rpcCallsUsed,
         slot:latestSlot,
         durationMs:nowDone-t0
       });
     }catch(err){
-      onDiagnostic({type:'RPC_SNAPSHOT_ERR',pool:toFetch[0],poolCount:toFetch.length,durationMs:Date.now()-t0,error:err.message||'RPC_FETCH_FAILED'});
-      for(const p of toFetch){const hit=cache.get(p);if(hit){batchResults.set(p,hit.market);out.set(p,hit.market);}}
+      onDiagnostic({type:'RPC_SNAPSHOT_ERR',pool:toFetch[0]?.pool,poolCount:toFetch.length,durationMs:Date.now()-t0,error:err.message||'RPC_FETCH_FAILED'});
+      for(const {pool} of toFetch){const hit=cache.get(pool);if(hit){batchResults.set(pool,hit.market);out.set(pool,hit.market);}}
     }finally{
       resolveBatch(batchResults);
-      for(const p of toFetch)inFlight.delete(p);
+      for(const {pool} of toFetch)inFlight.delete(pool);
     }
     if(waitJobs.length)await Promise.all(waitJobs);
     return out;

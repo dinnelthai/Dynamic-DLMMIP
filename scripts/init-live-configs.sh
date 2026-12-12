@@ -142,3 +142,49 @@ write_cfg data/terminal-config-dual-pool.json << 'JSON_EOF'
   }
 }
 JSON_EOF
+
+write_cfg data/live-config-basket.json << 'JSON_EOF'
+{
+  "pool": "EXWUUH9Au6XimBjgaJ5RxP1ZfWz6JVxzjs8cNRyyxLNr",
+  "positions": [],
+  "references": [],
+  "autoReferenceDiscovery": true,
+  "provider": "solana-rpc",
+  "idl": "data/raw/dlmm-idl.json",
+  "pollSeconds": 30,
+  "positionPollSeconds": 30,
+  "referencePollSeconds": 60,
+  "historyPollSeconds": 30,
+  "maxAgeSeconds": 180,
+  "historyPages": 2,
+  "historyLimit": 25,
+  "historyRetention": 4000,
+  "historyTimeoutSeconds": 120
+}
+JSON_EOF
+
+write_cfg data/terminal-config-basket.json << 'JSON_EOF'
+{
+  "pool": "EXWUUH9Au6XimBjgaJ5RxP1ZfWz6JVxzjs8cNRyyxLNr",
+  "researchPools": [],
+  "maxAgeSeconds": 180,
+  "dynamicCapture": {
+    "enabled": true,
+    "provider": "solana-rpc",
+    "idl": "data/raw/dlmm-idl.json"
+  },
+  "externalMarket": {
+    "fallback": true,
+    "slippageBps": 50,
+    "maxDiscountBps": 200
+  },
+  "monitoring": {
+    "enabled": false,
+    "intervalSeconds": 30
+  },
+  "walletEvidence": {
+    "enabled": true,
+    "expectedGenesisHash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+  }
+}
+JSON_EOF

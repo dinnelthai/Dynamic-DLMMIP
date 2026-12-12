@@ -1,4 +1,4 @@
-import {realpath,open,readFile,writeFile,rename,unlink} from 'node:fs/promises';
+import {realpath,open,readFile,writeFile,rename,unlink,stat} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {resolve,join,relative,isAbsolute} from 'node:path';
 import {spawn} from 'node:child_process';
@@ -13,12 +13,27 @@ export async function atomicJson(path,value){
 function isPidAlive(pid){
   if(!Number.isInteger(pid)||pid<=0)return false; try{process.kill(pid,0);return true}catch(e){return e.code==='EPERM'}
 }
-export async function acquireWriterLock(path){
-  try{return await open(path,'wx',0o600)}
-  catch(e){
-    if(e.code!=='EEXIST')throw e; let text='';try{text=(await readFile(path,'utf8')).trim()}catch{}
-    const pid=/^\d{1,10}$/.test(text)?Number(text):NaN; if(isPidAlive(pid))throw e; try{await unlink(path)}catch(u){if(u.code!=='ENOENT')throw u}
-    return await open(path,'wx',0o600); }
+export async function acquireWriterLock(path,{staleEmptyMs=1500,maxAttempts=5,retryDelayMs=50}={}){
+  for(let attempt=0;attempt<maxAttempts;attempt++){
+    try{return await open(path,'wx',0o600)}
+    catch(e){
+      if(e.code!=='EEXIST')throw e;
+      let text='';try{text=(await readFile(path,'utf8')).trim()}catch(r){if(r.code==='ENOENT')continue;throw r}
+      if(/^\d{1,10}$/.test(text)){
+        const pid=Number(text);if(isPidAlive(pid))throw e;
+        try{await unlink(path)}catch(u){if(u.code!=='ENOENT')throw u}
+        continue;
+      }
+      let st;try{st=await stat(path)}catch(s){if(s.code==='ENOENT')continue;throw s}
+      if(Date.now()-st.mtimeMs>=staleEmptyMs){
+        try{await unlink(path)}catch(u){if(u.code!=='ENOENT')throw u}
+        continue;
+      }
+      if(attempt+1<maxAttempts){await sleep(retryDelayMs);continue}
+      throw e;
+    }
+  }
+  return await open(path,'wx',0o600);
 }
 export async function withWriterLock(dir,fn){
   const path=join(dir,'writer.lock'),h=await acquireWriterLock(path); try{await h.writeFile(String(process.pid));return await fn()}

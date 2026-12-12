@@ -17,7 +17,7 @@ function fitCanvas(canvas){
   if(!canvas)return null; const dpr=Math.min(2,window.devicePixelRatio||1),w=canvas.clientWidth,h=canvas.clientHeight; if(w<=0||h<=0)return null;
   const pw=Math.round(w*dpr),ph=Math.round(h*dpr); if(canvas.width!==pw||canvas.height!==ph){canvas.width=pw;canvas.height=ph;}
   const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);return {ctx,w,h}; }
-const COCKPIT_TOKEN=(()=>{try{const sp=new URLSearchParams(location.search),u=sp.get('token');if(u){sessionStorage.setItem('cockpitAuthToken',u);sp.delete('token');const qs=sp.toString();history.replaceState(null,'',location.pathname+(qs?'?'+qs:'')+location.hash);return u;}return sessionStorage.getItem('cockpitAuthToken')||'';}catch{return '';}})();
+const COCKPIT_TOKEN=(()=>{try{const rawHash=String(location.hash||'').replace(/^#/,''),hp=new URLSearchParams(rawHash),u=hp.get('token');if(u){sessionStorage.setItem('cockpitAuthToken',u);hp.delete('token');const nh=hp.toString();history.replaceState(null,'',location.pathname+location.search+(nh?'#'+nh:''));return u;}return sessionStorage.getItem('cockpitAuthToken')||'';}catch{return '';}})();
 async function apiReq(url,opts={}){
   const hdrs={...(opts.headers||{})};
   if(COCKPIT_TOKEN)hdrs['X-Cockpit-Token']=COCKPIT_TOKEN;
@@ -28,8 +28,36 @@ async function apiReq(url,opts={}){
 const apiGet=url=>apiReq(url),apiPost=(url,body)=>apiReq(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 function connectStream(){
   if(state.sse)state.sse.close(); const fp=state.detailPool?`?focus=${encodeURIComponent(state.detailPool)}`:'';
-  const es=new EventSource(`./api/cockpit/autopilot-stream${fp}`);state.sse=es;
-  es.addEventListener('warroom',ev=>{try{applyWarRoomPayload(JSON.parse(ev.data));}catch{}}); }
+  if(!COCKPIT_TOKEN){
+    const es=new EventSource(`./api/cockpit/autopilot-stream${fp}`);state.sse=es;
+    es.addEventListener('warroom',ev=>{try{applyWarRoomPayload(JSON.parse(ev.data));}catch{}});
+    return;
+  }
+  const ac=new AbortController();let closed=false;
+  state.sse={close(){closed=true;ac.abort();}};
+  (async()=>{
+    try{
+      const res=await fetch(`./api/cockpit/autopilot-stream${fp}`,{headers:{'X-Cockpit-Token':COCKPIT_TOKEN},signal:ac.signal});
+      if(!res.ok||!res.body)return;
+      const reader=res.body.getReader(),dec=new TextDecoder();let buf='';
+      while(!closed){
+        const {done,value}=await reader.read();if(done)break;
+        buf+=dec.decode(value,{stream:true});
+        let idx;
+        while((idx=buf.indexOf('\n\n'))>=0){
+          const chunk=buf.slice(0,idx);buf=buf.slice(idx+2);
+          let evName='message',dataLines=[];
+          for(const line of chunk.split(/\r?\n/)){
+            if(line.startsWith('event:'))evName=line.slice(6).trim();
+            else if(line.startsWith('data:'))dataLines.push(line.slice(5).trimStart());
+          }
+          if(evName==='warroom'&&dataLines.length){try{applyWarRoomPayload(JSON.parse(dataLines.join('\n')));}catch{}}
+        }
+      }
+    }catch{}
+    if(!closed&&state.sse?.close)setTimeout(()=>{if(!closed)connectStream();},3000);
+  })();
+}
 let lastFeedTopId=null;
 function applyWarRoomPayload(payload){
   const first=!state.data;state.data=payload;const s=payload.summary;

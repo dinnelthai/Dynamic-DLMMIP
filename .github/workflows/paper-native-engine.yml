@@ -9,9 +9,13 @@ on:
       - 'research/engine-*.mjs'
       - 'research/test.mjs'
       - 'research/integer.mjs'
+      - 'research/*.test.mjs'
       - 'research/live/**'
       - 'a100_research/**'
       - 'legacy_v0/**'
+      - 'data/vendor/**'
+      - 'data/raw/dlmm-idl.json'
+      - 'scripts/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,6 +41,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r a100_research/requirements.txt
+      - name: Install live Node dependencies and apply bigint-buffer patch
+        run: |
+          (cd research/live && npm ci --ignore-scripts --no-audit --no-fund && node ../../scripts/patch-bigint-buffer.mjs)
       - name: Record runtime and revision
         run: |
           node --version
@@ -49,26 +56,12 @@ jobs:
           PYTHONPATH=legacy_v0 python -c 'import config; assert config.primary_metric_name({}) == "net_pnl_pct"; assert config.primary_metric_value({"net_pnl_pct": -2}) == -2; assert config.primary_metric_value({"primary_metric_value": 3, "net_pnl_pct": -2}) == 3'
           python -m unittest discover -s legacy_v0/tests -p "test_*.py" -v
           python -m unittest discover -s a100_research/tests -p "test_*.py" -v
-      - name: Native engine and paper lifecycle tests
+      - name: Native engine & full research tests
         shell: bash
         run: |
           set -o pipefail
-          node --test --test-reporter=tap \
-            research/test.mjs \
-            research/engine-exit.test.mjs \
-            research/engine-guard.test.mjs \
-            research/engine-liquidity.test.mjs \
-            research/engine-parity.test.mjs \
-            research/engine-path-risk.test.mjs \
-            research/engine-rebalance.test.mjs \
-            research/engine-volume.test.mjs \
-            research/live/engine-input.test.mjs \
-            research/live/preview-management.test.mjs \
-            research/live/paper-adaptive-core.test.mjs \
-            research/live/paper-snapshot-run-core.test.mjs \
-            research/live/paper-core.test.mjs \
-            research/live/paper-event-core.test.mjs \
-            research/live/paper-interval-core.test.mjs | tee native-engine.tap
+          node research/test.mjs
+          node --test --test-reporter=tap research/*.test.mjs | tee native-engine.tap
       - name: Retain test output
         if: always()
         uses: actions/upload-artifact@v4
@@ -79,7 +72,7 @@ jobs:
           retention-days: 7
   native-paper-service:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -87,41 +80,24 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.16.0'
-      - name: Real service on disposable filesystem
+      - name: Install live Node dependencies and apply bigint-buffer patch
+        run: |
+          (cd research/live && npm ci --ignore-scripts --no-audit --no-fund && node ../../scripts/patch-bigint-buffer.mjs)
+      - name: Live stack, cockpit, offline verifier & ops script checks
         shell: bash
         run: |
           set -o pipefail
-          node --test --test-reporter=tap \
-            research/live/diagnostic-log.test.mjs \
-            research/live/terminal-paper-service.test.mjs \
-            research/live/local-http-probe.test.mjs \
-            research/live/paper-snapshot.test.mjs \
-            research/live/paper-auto-core.test.mjs \
-            research/live/paper-router-http.test.mjs \
-            research/live/terminal-router.test.mjs \
-            research/live/paper-pool-manager.test.mjs \
-            research/live/terminal-ui.test.mjs \
-            research/live/research-input-status.test.mjs \
-            research/live/paper-reference-fallback.test.mjs \
-            research/live/paper-usdc-quote.test.mjs \
-            research/live/market-api.test.mjs \
-            research/live/reference-math.test.mjs \
-            research/live/state-core.test.mjs \
-            research/live/source-inventory.test.mjs \
-            research/live/paper-history-store.test.mjs \
-            research/live/paper-report-core.test.mjs \
-            research/live/paper-history-core.test.mjs \
-            research/live/paper-history-fs.test.mjs \
-            research/live/research-snapshot.test.mjs \
-            research/live/research-replay.test.mjs \
-            research/live/review-core.test.mjs \
-            research/live/wallet-evidence-core.test.mjs \
-            research/live/research-catalog.test.mjs | tee native-paper-service.tap
+          node --test --test-reporter=tap research/live/*.test.mjs | tee native-paper-service.tap
+          node --test --test-reporter=tap research/live/cockpit/cockpit.test.mjs | tee cockpit.tap
+          node research/live/verify-offline.mjs
+          bash -n scripts/deploy-vps-dlmm.sh scripts/sync-vps-logs.sh scripts/init-live-configs.sh scripts/start-cockpit.sh
       - name: Retain service output
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: native-paper-service-tap
-          path: native-paper-service.tap
+          path: |
+            native-paper-service.tap
+            cockpit.tap
           if-no-files-found: warn
           retention-days: 7

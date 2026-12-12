@@ -33,19 +33,29 @@ async function getIdlCoder(idlPath){
     cachedIdlCoder=new anchor.BorshAccountsCoder(idlObj||sdk.IDL);
   }
   return cachedIdlCoder; }
-export function computeEffectiveVolatilityAccumulator(parameters={},vParameters={},activeId=0,nowSec=Math.floor(Date.now()/1000)){
+export function computeEffectiveVolatilityState(parameters={},vParameters={},activeId=0,nowSec=Math.floor(Date.now()/1000)){
   const rawVolAcc=Math.max(0,Number(vParameters.volatility_accumulator??0)||0);
+  const rawVolRef=Math.max(0,Number(vParameters.volatility_reference??0)||0);
+  const rawIndexRef=Number(vParameters.index_reference??activeId);
   const filterPeriod=Math.max(0,Number(parameters.filter_period??0)||0);
   const decayPeriod=Math.max(0,Number(parameters.decay_period??0)||0);
   const reductionFactor=Math.max(0,Number(parameters.reduction_factor??0)||0);
   const maxVolAcc=Math.max(0,Number(parameters.max_volatility_accumulator??0)||0);
   const clampMax=v=>maxVolAcc>0?Math.min(v,maxVolAcc):v;
   const lastUpdateTs=Number(vParameters.last_update_timestamp?.toString?.()??vParameters.last_update_timestamp??0)||0;
-  if(!(lastUpdateTs>0)||!(decayPeriod>0))return clampMax(rawVolAcc);
+  const fallbackIndexRef=Number.isFinite(rawIndexRef)?rawIndexRef:activeId;
+  if(!(lastUpdateTs>0)||!(decayPeriod>0)){
+    return {volatilityAccumulator:clampMax(rawVolAcc),volatilityReference:clampMax(rawVolRef),indexReference:fallbackIndexRef};
+  }
   const elapsed=Math.max(0,Math.floor(nowSec)-lastUpdateTs);
-  if(elapsed<filterPeriod)return clampMax(rawVolAcc);
-  const volRef=elapsed<decayPeriod?Math.floor((rawVolAcc*reductionFactor)/10000):0;
-  return clampMax(volRef);
+  if(elapsed<filterPeriod){
+    return {volatilityAccumulator:clampMax(rawVolAcc),volatilityReference:clampMax(rawVolRef),indexReference:fallbackIndexRef};
+  }
+  const volatilityReference=clampMax(elapsed<decayPeriod?Math.floor((rawVolAcc*reductionFactor)/10000):0);
+  return {volatilityAccumulator:clampMax(volatilityReference),volatilityReference,indexReference:activeId};
+}
+export function computeEffectiveVolatilityAccumulator(parameters={},vParameters={},activeId=0,nowSec=Math.floor(Date.now()/1000)){
+  return computeEffectiveVolatilityState(parameters,vParameters,activeId,nowSec).volatilityAccumulator;
 }
 export async function decodeLiveMarketState(stateObj,{rootDir,idlPath}={}){
   const mStream=stateObj?.streams?.market,ev=mStream?.evidence??mStream?.previousEvidence,id=ev?.identity,binsEv=ev?.bins;
@@ -62,9 +72,8 @@ export async function decodeLiveMarketState(stateObj,{rootDir,idlPath}={}){
         const baseFactor=Number(p.base_factor??10000),baseFeePowerFactor=Number(p.base_fee_power_factor??0);
         const variableFeeControl=Number(p.variable_fee_control??0),rawVolatilityAccumulator=Number(vp.volatility_accumulator??0),protocolShare=Number(p.protocol_share??500);
         const collectFeeMode=Number(p.collect_fee_mode??0),filterPeriod=Number(p.filter_period??0),decayPeriod=Number(p.decay_period??0),reductionFactor=Number(p.reduction_factor??0),maxVolatilityAccumulator=Number(p.max_volatility_accumulator??0);
-        const volatilityReference=Number(vp.volatility_reference??0),indexReference=Number(vp.index_reference??activeId);
         const captureSec=Math.floor((mStream.receivedAt??Date.now())/1000);
-        const volatilityAccumulator=computeEffectiveVolatilityAccumulator(p,vp,activeId,captureSec);
+        const {volatilityAccumulator,volatilityReference,indexReference}=computeEffectiveVolatilityState(p,vp,activeId,captureSec);
         const oracle=pair.oracle?new PublicKey(pair.oracle).toBase58():null;
         const rate=K.feeRate({binStep:BigInt(binStep),baseFactor:BigInt(baseFactor),baseFeePowerFactor:BigInt(baseFeePowerFactor),variableFeeControl:BigInt(variableFeeControl),volatilityAccumulator:BigInt(volatilityAccumulator)});
         const totalFeeBps=Number(rate.total)/1e5,baseFeeBps=Math.min(totalFeeBps,Number(rate.base)/1e5),variableFeeBps=Math.max(0,totalFeeBps-baseFeeBps);
@@ -102,7 +111,7 @@ export async function decodeLiveMarketState(stateObj,{rootDir,idlPath}={}){
     activePrice:activeBin.price,activePriceQ64Raw:activeBin.priceQ64Raw,oracle:feeParams.oracle,feeParams,
     totalPoolX:rawToHuman(totalPoolXRaw,decimalsX),totalPoolY:rawToHuman(totalPoolYRaw,decimalsY),exitDepthQuote,nearbyBins,binMap,recentChainTxs }; }
 export function inferInterSlotActivity(prev,curr){
-  if(!prev||!curr||prev.pool!==curr.pool||curr.slot<=prev.slot)return [];
+  if(!prev||!curr||prev.pool!==curr.pool||!Number.isFinite(prev.slot)||!Number.isFinite(curr.slot)||curr.slot<=prev.slot)return [];
   const events=[],protoKeep=Math.max(0.5,1-Math.min(0.5,(curr.feeParams?.protocolShare??500)/10000));
   const rateFloat=Math.max((curr.feeParams.totalFeeBps/10000)*protoKeep,0.0001),touchedBins=[]; let accruedFeeXRaw=0n,accruedFeeYRaw=0n;
   for(const [binId,cb] of curr.binMap.entries()){
@@ -120,6 +129,17 @@ export function inferInterSlotActivity(prev,curr){
     events.push({id:`chain-${curr.slot}-sell`,time:curr.receivedAt,slot:curr.slot,side:'SELL',price:curr.activePrice,volumeQuote:feeYHuman/rateFloat,feeQuote:feeYHuman,deltaBins,touchedBins:uniqTouched,source:'ONCHAIN_FEE_ACCUMULATOR'});
     return events;
   }
+  if(onlyYMode&&feeYHuman>0&&feeXHuman<=0&&deltaBins===0){
+    const prevActive=prev.binMap?.get(curr.activeId),currActive=curr.binMap?.get(curr.activeId);
+    const dX=BigInt(currActive?.amountXRaw||'0')-BigInt(prevActive?.amountXRaw||'0');
+    const dY=BigInt(currActive?.amountYRaw||'0')-BigInt(prevActive?.amountYRaw||'0');
+    if(prevActive&&currActive&&dX>0n&&dY<0n){
+      events.push({id:`chain-${curr.slot}-sell`,time:curr.receivedAt,slot:curr.slot,side:'SELL',price:curr.activePrice,volumeQuote:feeYHuman/rateFloat,feeQuote:feeYHuman,deltaBins,touchedBins:uniqTouched,source:'ONCHAIN_FEE_ACCUMULATOR'});
+    }else if(prevActive&&currActive&&dX<0n&&dY>0n){
+      events.push({id:`chain-${curr.slot}-buy`,time:curr.receivedAt,slot:curr.slot,side:'BUY',price:curr.activePrice,volumeQuote:feeYHuman/rateFloat,feeQuote:feeYHuman,deltaBins,touchedBins:uniqTouched,source:'ONCHAIN_FEE_ACCUMULATOR'});
+    }
+    return events;
+  }
   if(feeYHuman>0||deltaBins>0)events.push({id:`chain-${curr.slot}-buy`,time:curr.receivedAt,slot:curr.slot,side:'BUY',price:curr.activePrice,volumeQuote:feeYHuman>0?feeYHuman/rateFloat:Math.abs(deltaBins)*0.05,feeQuote:feeYHuman,deltaBins,touchedBins:uniqTouched,source:feeYHuman>0?'ONCHAIN_FEE_ACCUMULATOR':'ACTIVE_BIN_SHIFT'});
   if(feeXHuman>0||deltaBins<0)events.push({id:`chain-${curr.slot}-sell`,time:curr.receivedAt,slot:curr.slot,side:'SELL',price:curr.activePrice,volumeQuote:feeXHuman>0?(feeXHuman*curr.activePrice)/rateFloat:Math.abs(deltaBins)*0.05,feeX:feeXHuman,deltaBins,touchedBins:uniqTouched,source:feeXHuman>0?'ONCHAIN_FEE_ACCUMULATOR':'ACTIVE_BIN_SHIFT'});
   return events; }
@@ -131,7 +151,7 @@ export function quoteSpotSwap(market,{side='BUY',amountIn=0,slippageBps=50,walle
   const indexRef=Number(market.feeParams.indexReference??market.activeId);
   const maxVolAcc=Math.max(0,Number(market.feeParams.maxVolatilityAccumulator??0)||0);
   const onlyYOutFee=swapForY&&Number(market.feeParams?.collectFeeMode??0)===1;
-  const txFeeBpsX=Math.max(0,Math.min(5000,Math.round(Number(market.transferFeeBpsX)||0)));
+  const txFeeBpsX=Math.max(0,Math.min(10000,Math.round(Number(market.transferFeeBpsX)||0)));
   const poolInTarget=(!buy&&txFeeBpsX>0)?(rawInTotal*BigInt(10000-txFeeBpsX))/10000n:rawInTotal;
   if(poolInTarget<=0n)return {feasible:false,reason:'扣除 Token-2022 转账税后有效输入为零',sweptBins:[]};
   const baseParams={binStep:BigInt(market.binStep),baseFactor:BigInt(market.feeParams.baseFactor),baseFeePowerFactor:BigInt(market.feeParams.baseFeePowerFactor),variableFeeControl:BigInt(market.feeParams.variableFeeControl),protocolShare:BigInt(market.feeParams.protocolShare)};
@@ -405,9 +425,7 @@ export function createCockpitSession({initialQuoteCapital=10,walletAddress=null}
             const maxTickFeeQuote=Math.max(0.05*Math.max(0.01,binValQuote),0.005);
             const dGx=BigInt(mb.feeXPerTokenRaw)-BigInt(b.checkpointFeeXRaw),dGy=BigInt(mb.feeYPerTokenRaw)-BigInt(b.checkpointFeeYRaw);
             if(dGx>0n){const rawFx=(effExtSupply*dGx*share)/(totalSupply<<128n),addFx=rawToHuman(rawFx,market.decimalsX);if(rawFx>0n&&addFx>0){const rawFeeQuote=addFx*market.activePrice,addFeeQuote=Math.min(rawFeeQuote,maxTickFeeQuote),cappedFx=rawFeeQuote>0?addFx*(addFeeQuote/rawFeeQuote):0;pos.unclaimedFeeX+=cappedFx;b.checkpointFeeXRaw=mb.feeXPerTokenRaw;}}
-            else if(dGx<0n)b.checkpointFeeXRaw=mb.feeXPerTokenRaw;
             if(dGy>0n){const rawFy=(effExtSupply*dGy*share)/(totalSupply<<128n),addFy=rawToHuman(rawFy,market.decimalsY);if(rawFy>0n&&addFy>0){const addFeeQuote=Math.min(addFy,maxTickFeeQuote);pos.unclaimedFeeY+=addFeeQuote;b.checkpointFeeYRaw=mb.feeYPerTokenRaw;}}
-            else if(dGy<0n)b.checkpointFeeYRaw=mb.feeYPerTokenRaw;
             b.lastExtSupplyRaw=extSupply.toString();
           }
         }
@@ -423,10 +441,11 @@ export function createCockpitSession({initialQuoteCapital=10,walletAddress=null}
   function portfolioSummary(market){
     const p=market?.activePrice??0,spotBaseValue=wallet.base*p,openLps=lpPositions.filter(x=>x.status==='OPEN');
     const lpValueQuote=openLps.reduce((s,x)=>s+(x.currentValueQuote||0),0),lpUnclaimedFeeQuote=openLps.reduce((s,x)=>s+x.unclaimedFeeY+x.unclaimedFeeX*p,0);
-    const humanNav=wallet.quote+spotBaseValue+lpValueQuote; return {
+    const lockedRentQuote=openLps.reduce((s,x)=>s+(x.lockedRentQuote||0),0);
+    const humanNav=wallet.quote+spotBaseValue+lpValueQuote+lockedRentQuote; return {
       initialCapital,quoteSymbol:market?.quoteSymbol??'SOL',walletQuote:wallet.quote,walletBase:wallet.base,avgEntryPrice:wallet.avgEntryPrice,
       spotValueQuote:spotBaseValue,unrealizedSpotPnlQuote:wallet.base>0&&wallet.avgEntryPrice>0?wallet.base*(p-wallet.avgEntryPrice):0,
-      realizedPnlQuote:wallet.realizedPnlQuote,totalFeesPaidQuote:wallet.totalFeesPaidQuote,openLpCount:openLps.length,lpValueQuote,lpUnclaimedFeeQuote,
+      realizedPnlQuote:wallet.realizedPnlQuote,totalFeesPaidQuote:wallet.totalFeesPaidQuote,openLpCount:openLps.length,lpValueQuote,lpUnclaimedFeeQuote,lockedRentQuote,
       humanNav,humanPnlQuote:humanNav-initialCapital,humanPnlPct:((humanNav-initialCapital)/initialCapital)*100,
       aiNav:aiLatest.navQuote,aiPnlQuote:aiLatest.navQuote-initialCapital,hodlNav:initialCapital,humanVsAiQuote:humanNav-aiLatest.navQuote }; }
   function recordEquityTick(market){
@@ -436,7 +455,10 @@ export function createCockpitSession({initialQuoteCapital=10,walletAddress=null}
   function onMarketSnapshot(market){
     if(!market)return null; if(pool&&pool!==market.pool){reset(market,initialCapital);return getPublicState(market);}
     if(!pool){pool=market.pool;openingPrice=market.activePrice;}
-    const isNewSlot=!prevMarket||market.slot>prevMarket.slot,interSlot=isNewSlot?inferInterSlotActivity(prevMarket,market):[];
+    if(prevMarket&&(!Number.isFinite(market.slot)||(Number.isFinite(prevMarket.slot)&&market.slot<prevMarket.slot))){
+      return getPublicState(prevMarket);
+    }
+    const isNewSlot=!prevMarket||(Number.isFinite(market.slot)&&(!Number.isFinite(prevMarket.slot)||market.slot>prevMarket.slot)),interSlot=isNewSlot?inferInterSlotActivity(prevMarket,market):[];
     if(interSlot.length)liveTape=[...interSlot,...liveTape].slice(0,50); settleLpPositions(market); if(isNewSlot||!aiSession){
       stepAiEngine(market,interSlot); const s=portfolioSummary(market),lastPt=equityCurve[equityCurve.length-1]; if(!lastPt||lastPt.slot!==market.slot){
         equityCurve.push({time:market.receivedAt,slot:market.slot,price:market.activePrice,humanNav:s.humanNav,aiNav:s.aiNav,hodlNav:s.hodlNav});
@@ -462,18 +484,18 @@ export function createCockpitSession({initialQuoteCapital=10,walletAddress=null}
     }; receipts.unshift(receipt);if(receipts.length>60)receipts.length=60; recordEquityTick(market);return {receipt,state:getPublicState(market)}; }
   function executeLpOpen(market,params){
     const q=quoteLpDeposit(market,{...params,walletAddress:params.traderWallet??walletAddress}); if(!q.feasible)throw new Error(q.reason||'LP 区间挂单不可行');
-    const netFeeQuote=gasInQuote(market,q.xray.estimatedNetworkFeeSol),swap=q.autoSwapQuote;
+    const netFeeQuote=gasInQuote(market,q.xray.estimatedNetworkFeeSol),rentQuote=gasInQuote(market,POSITION_RENT_SOL),swap=q.autoSwapQuote;
     const swapInSol=swap?.swappedSol??0,swapOutSol=swap?.receivedSol??0,swapInToken=swap?.swappedToken??0,swapOutToken=swap?.receivedToken??0;
     const rawQuoteDelta=q.deployedY+swapInSol+netFeeQuote-swapOutSol;
     const totalQuoteNeeded=Math.max(0,rawQuoteDelta),leftoverSwapQuote=Math.max(0,-rawQuoteDelta);
     const rawTokenDelta=q.deployedX+swapInToken-swapOutToken;
     const directTokenNeeded=Math.max(0,rawTokenDelta),leftoverSwapToken=Math.max(0,-rawTokenDelta);
-    if(totalQuoteNeeded>wallet.quote+1e-9)throw new Error(`虚拟 ${market.quoteSymbol} 余额不足（需 ${totalQuoteNeeded.toFixed(4)}，可用 ${wallet.quote.toFixed(4)}）`);
+    if(totalQuoteNeeded+rentQuote>wallet.quote+1e-9)throw new Error(`虚拟 ${market.quoteSymbol} 余额不足（需 ${(totalQuoteNeeded+rentQuote).toFixed(4)}，可用 ${wallet.quote.toFixed(4)}）`);
     if(directTokenNeeded>wallet.base+1e-6)throw new Error(`虚拟代币余额不足（需 ${directTokenNeeded.toFixed(2)}，可用 ${wallet.base.toFixed(2)}）`);
     if(swap?.side==='SELL'&&swapInToken>0){
       wallet.realizedPnlQuote+=swapOutSol-swapInToken*wallet.avgEntryPrice;
     }
-    wallet.quote=Math.max(0,wallet.quote-totalQuoteNeeded+leftoverSwapQuote);
+    wallet.quote=Math.max(0,wallet.quote-totalQuoteNeeded-rentQuote+leftoverSwapQuote);
     wallet.base=Math.max(0,wallet.base-directTokenNeeded+leftoverSwapToken);
     if(wallet.base<=1e-9){wallet.base=0;wallet.avgEntryPrice=0;}
     wallet.totalFeesPaidQuote+=netFeeQuote+(swap?.feeInQuote??0); const posId=`lp-${randomUUID().slice(0,8)}`;
@@ -482,7 +504,7 @@ export function createCockpitSession({initialQuoteCapital=10,walletAddress=null}
       id:posId,positionPubkey:xray.positionPubkey,openedAt:Date.now(),openedSlot:market.slot,status:'OPEN',shape:q.shape,
       lowerBinId:q.lowerBinId,upperBinId:q.upperBinId,binCount:q.binCount,initialX:q.deployedX,initialY:q.deployedY,
       initialValueQuote:q.deployedValueQuote+(q.autoSwapQuote?.feeInQuote??0),currentX:q.deployedX,currentY:q.deployedY,currentValueQuote:q.deployedValueQuote,
-      unclaimedFeeX:0,unclaimedFeeY:0,claimedFeeQuote:0,pnlQuote:-(q.autoSwapQuote?.feeInQuote??0),
+      lockedRentQuote:rentQuote,unclaimedFeeX:0,unclaimedFeeY:0,claimedFeeQuote:0,pnlQuote:-(q.autoSwapQuote?.feeInQuote??0),
       inRange:market.activeId>=q.lowerBinId&&market.activeId<=q.upperBinId,bins:q.bins.map(b=>({...b,currentX:b.xHuman,currentY:b.yHuman})) };
     lpPositions.unshift(pos);
     const receipt={id:`rx-${randomUUID().slice(0,8)}`,timestamp:Date.now(),slot:market.slot,type:'LP_OPEN',summary:`模拟建仓 LP [${q.lowerBinId} ~ ${q.upperBinId}] (${q.shape.toUpperCase()}) · 估值 ${q.deployedValueQuote.toFixed(4)} ${market.quoteSymbol}`,executionPrice:market.activePrice,priceImpactBps:q.autoSwapQuote?.priceImpactBps??0,feeInQuote:netFeeQuote+(q.autoSwapQuote?.feeInQuote??0),binsCrossed:q.binCount,xray};
@@ -502,11 +524,12 @@ export function createCockpitSession({initialQuoteCapital=10,walletAddress=null}
         const prevCost=wallet.base*wallet.avgEntryPrice;wallet.base+=withdrawX;
         wallet.avgEntryPrice=wallet.base>0?(prevCost+withdrawX*market.activePrice)/wallet.base:0; }
     }
-    wallet.quote=Math.max(0,wallet.quote+withdrawY+autoSoldQuote-netFeeQuote-swapGasQuote);
+    const rentRefundQuote=bps>=10000?(pos.lockedRentQuote||0):0;
+    wallet.quote=Math.max(0,wallet.quote+withdrawY+autoSoldQuote+rentRefundQuote-netFeeQuote-swapGasQuote);
     wallet.totalFeesPaidQuote+=netFeeQuote+swapFeeQuote;
-    if(bps>=10000){pos.status='CLOSED';pos.closedAt=Date.now();pos.currentX=0;pos.currentY=0;pos.currentValueQuote=0;}
+    if(bps>=10000){pos.status='CLOSED';pos.closedAt=Date.now();pos.currentX=0;pos.currentY=0;pos.currentValueQuote=0;pos.lockedRentQuote=0;}
     else{
-      const keep=1-frac;pos.initialValueQuote*=keep;pos.initialX*=keep;pos.initialY*=keep;pos.claimedFeeQuote*=keep; for(const b of pos.bins){
+      const keep=1-frac;pos.initialValueQuote*=keep;pos.initialX*=keep;pos.initialY*=keep; for(const b of pos.bins){
         b.shareRaw=((BigInt(b.shareRaw||'0')*BigInt(10000-bps))/10000n).toString();
         b.virtualLiquidityQ64=((BigInt(b.virtualLiquidityQ64||'0')*BigInt(10000-bps))/10000n).toString();
         b.xHuman*=keep;b.yHuman*=keep;b.currentX*=keep;b.currentY*=keep; }

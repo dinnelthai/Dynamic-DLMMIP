@@ -285,13 +285,17 @@ console.log(JSON.stringify({
         ledger.update_on_snapshot({-1: b0}, {-1: b1})
         fee_before_reduce = ledger.pending_fee_y_raw
         self.assertGreater(fee_before_reduce, 0)
-        # Failed REDUCE (missing bin) must NOT deduct operation cost
+        # Failed REDUCE (unfunded cost or invalid fraction) must NOT deduct operation cost or mutate shares/principals
         wallet_before_fail = ledger.wallet_y_raw
         cost_before_fail = ledger.cost_y_raw
+        shares_before_fail = list(ledger.shares)
         with self.assertRaises(LedgerError):
-            ledger.apply_action("REDUCE", {}, 0, q // 1000, 1010, 0.002, 1.0, 0.1, 8, 30.0, reduce_fraction=0.5)
+            ledger.apply_action("REDUCE", {-1: b1}, 0, q // 1000, 1010, 1000.0, 1.0, 0.1, 8, 30.0, reduce_fraction=0.5)
+        with self.assertRaises(LedgerError):
+            ledger.apply_action("REDUCE", {-1: b1}, 0, q // 1000, 1010, 0.002, 1.0, 0.1, 8, 30.0, reduce_fraction=0.0)
         self.assertEqual(ledger.wallet_y_raw, wallet_before_fail)
         self.assertEqual(ledger.cost_y_raw, cost_before_fail)
+        self.assertEqual(ledger.shares, shares_before_fail)
         # Successful REDUCE must preserve fee_before_reduce and add new fees on next snapshot
         ledger.apply_action("REDUCE", {-1: b1}, 0, q // 1000, 1020, 0.002, 1.0, 0.1, 8, 30.0, reduce_fraction=0.5)
         self.assertEqual(ledger.fee_carry_y_raw, fee_before_reduce)
@@ -654,6 +658,179 @@ console.log(JSON.stringify({
         self.assertIn("SLOW_BLEED_STRESS", g_bl["flags"])
         self.assertEqual(g_bl["regime"], js_out["gBl"]["regime"])
         self.assertEqual(g_bl["flags"], js_out["gBl"]["flags"])
+
+    def test_exact_human_03_and_snap_gt_2p53_three_way_parity(self) -> None:
+        from a100_research._c_kernel import AVAILABLE as C_AVAIL, evaluate_plans_c
+        from a100_research.engine import (
+            _exact_human,
+            _get_price_lut,
+            _snap_active_bin_integer,
+            _weights_tuple,
+            market_admission,
+        )
+
+        x_big = (1 << 53) + 1
+        y_big = 12345678901234567
+        js_out = _run_node(
+            f"""
+import {{exactHuman, snapActiveBinInteger, scaledFloatBigInt}} from './research/engine/liquidity.mjs';
+const h03 = exactHuman(300000n, 6);
+const s03 = snapActiveBinInteger(0.3, 0.3, {{xRaw: '30000000', yRaw: '30000000', decimalsX: 6, decimalsY: 6}});
+const sBig = snapActiveBinInteger(0.01, 0.01, {{xRaw: '{x_big}', yRaw: '{y_big}', decimalsX: 18, decimalsY: 18}});
+console.log(JSON.stringify({{
+  h03,
+  sf03: String(scaledFloatBigInt(h03, 6)),
+  s03,
+  sBig
+}}));
+"""
+        )
+        py_h03 = _exact_human(300000, 6)
+        self.assertEqual(py_h03, js_out["h03"])
+        self.assertEqual(str(scaled_float(py_h03, 6)), js_out["sf03"])
+
+        py_s03 = _snap_active_bin_integer(0.3, 0.3, {"xRaw": 30000000, "yRaw": 30000000, "decimalsX": 6, "decimalsY": 6})
+        self.assertEqual(list(py_s03), js_out["s03"])
+
+        py_sbig = _snap_active_bin_integer(0.01, 0.01, {"xRaw": x_big, "yRaw": y_big, "decimalsX": 18, "decimalsY": 18})
+        self.assertEqual(list(py_sbig), js_out["sBig"])
+        rx, ry = scaled_float(py_sbig[0], 18), scaled_float(py_sbig[1], 18)
+        self.assertGreater(rx, 0)
+        self.assertGreater(ry, 0)
+        self.assertLessEqual(abs(rx * y_big - ry * x_big), max(x_big, y_big))
+
+        q = 1 << 64
+        b_active = BinState(0, 30_000_000, 30_000_000, q, 1000 * q, 0, 0, 2)
+        alloc = proportional_share(b_active, scaled_float(py_s03[0], 6), scaled_float(py_s03[1], 6), 0)
+        self.assertGreater(alloc.share_raw, 0)
+
+        if C_AVAIL:
+            c = config({
+                "binStepBps": 100, "anchorPrice": 1.0, "operationCostSol": 0.0,
+                "minSolReserve": 0.0, "executionDelaySeconds": 0,
+                "maxInventoryRatio": 1.0, "maxLossSol": 100.0,
+            })
+            s = new_state({"entry": "holding", "pool": "PARITY", "meme": 0.3, "sol": 0.3, "initialPrice": 1.0}, c)
+            s["market"] = {
+                "t": 1000,
+                "paperTargetMode": True,
+                "exitDepth": 100.0,
+                "activeBinAllowed": True,
+                "activeBinRaw": {"xRaw": 30_000_000, "yRaw": 30_000_000, "decimalsX": 6, "decimalsY": 6},
+                "ref": {"valid": True, "price": 1.0, "depth": 100.0, "expiresAt": 2000},
+            }
+            s["lastTime"] = 1000
+            g = {"regime": "HEALTHY_RANGE", "flags": [], "features": {"volatility": 0.02}}
+            sc = [{"name": "flat", "weight": 1.0, "_compiled": [(0, 1060, 1.0, True, 1180, {}, {})]}]
+            plan = {"type": "OPEN", "spec": {"shape": "spot", "width": 2, "bidFraction": 1.0, "askFraction": 1.0, "active": 1.0}}
+            res = evaluate_plans_c(
+                s, c, [plan], sc, g, None,
+                lut=_get_price_lut(c), weights_fn=_weights_tuple,
+                fallback_eval_fn=evaluate, classify_fn=classify, market_admission_fn=market_admission,
+            )
+            self.assertIsNotNone(res)
+            self.assertTrue(res[0]["feasible"], msg=res[0])
+            c_mid = next(b for b in res[0]["allocation"] if b["id"] == 0)
+            self.assertEqual(c_mid["x"], py_s03[0])
+            self.assertEqual(c_mid["y"], py_s03[1])
+
+    def test_p0_6_double_rounding_gt_2p53_exact_human_and_snap_three_way_parity(self) -> None:
+        from a100_research._c_kernel import AVAILABLE as C_AVAIL, evaluate_plans_c
+        from a100_research.engine import (
+            _exact_human,
+            _get_price_lut,
+            _snap_active_bin_integer,
+            _weights_tuple,
+            market_admission,
+        )
+
+        probes = [
+            (90071992547409911, 1),
+            (14073748835532797, 2),
+            (28147497671065594, 2),
+            (10995116277759993, 4),
+            (87960930222079991, 4),
+            (85899345919999991, 7),
+            (83886079999999991, 10),
+            (11258999068426231, 1),
+        ]
+        js_out = _run_node(
+            f"""
+import {{exactHuman, snapActiveBinInteger, scaledFloatBigInt}} from './research/engine/liquidity.mjs';
+const probes = {json.dumps([[str(r), d] for r, d in probes])};
+const eh = probes.map(([r, d]) => exactHuman(BigInt(r), d));
+const snapReject = snapActiveBinInteger(9007199254740992.0, 9007199254740992.0, {{
+  xRaw: '90071992547409911', yRaw: '90071992547409920', decimalsX: 1, decimalsY: 1
+}});
+const snapMatch = snapActiveBinInteger(9007199254740992.0, 90071992547409920.0, {{
+  xRaw: '90071992547409919', yRaw: '900719925474099200', decimalsX: 1, decimalsY: 1
+}});
+console.log(JSON.stringify({{eh, snapReject, snapMatch}}));
+"""
+        )
+        for (r, dec), jv in zip(probes, js_out["eh"]):
+            pv = _exact_human(r, dec)
+            self.assertEqual(pv, jv, msg=f"mismatch at r={r}, dec={dec}")
+            self.assertGreaterEqual(scaled_float(pv, dec), r)
+
+        py_reject = _snap_active_bin_integer(
+            9007199254740992.0, 9007199254740992.0,
+            {"xRaw": 90071992547409911, "yRaw": 90071992547409920, "decimalsX": 1, "decimalsY": 1},
+        )
+        self.assertEqual(list(py_reject), [0.0, 0.0])
+        self.assertEqual(list(py_reject), js_out["snapReject"])
+
+        py_match = _snap_active_bin_integer(
+            9007199254740992.0, 90071992547409920.0,
+            {"xRaw": 90071992547409919, "yRaw": 900719925474099200, "decimalsX": 1, "decimalsY": 1},
+        )
+        self.assertEqual(list(py_match), [9007199254740992.0, 90071992547409920.0])
+        self.assertEqual(list(py_match), js_out["snapMatch"])
+
+        if C_AVAIL:
+            c = config({
+                "binStepBps": 100, "anchorPrice": 1.0, "operationCostSol": 0.0,
+                "minSolReserve": 0.0, "executionDelaySeconds": 0,
+                "maxInventoryRatio": 1.0, "maxLossSol": 1e20, "maxInventoryTokens": 1e20,
+            })
+            sc = [{"name": "flat", "weight": 1.0, "_compiled": [(0, 1060, 1.0, True, 1180, {}, {})]}]
+            g = {"regime": "HEALTHY_RANGE", "flags": [], "features": {"volatility": 0.02}}
+            plan = {"type": "OPEN", "spec": {"shape": "spot", "width": 2, "bidFraction": 1.0, "askFraction": 1.0, "active": 1.0}}
+
+            # Case 1: 90071992547409911 / 90071992547409920 must reject active bin identically in C
+            s_rej = new_state({"entry": "holding", "pool": "P_REJ", "meme": 9007199254740992.0, "sol": 9007199254740992.0, "initialPrice": 1.0}, c)
+            s_rej["market"] = {
+                "t": 1000, "paperTargetMode": True, "exitDepth": 1e20, "activeBinAllowed": True,
+                "activeBinRaw": {"xRaw": 90071992547409911, "yRaw": 90071992547409920, "decimalsX": 1, "decimalsY": 1},
+                "ref": {"valid": True, "price": 1.0, "depth": 1e20, "expiresAt": 2000},
+            }
+            s_rej["lastTime"] = 1000
+            res_rej = evaluate_plans_c(
+                s_rej, c, [plan], sc, g, None,
+                lut=_get_price_lut(c), weights_fn=_weights_tuple,
+                fallback_eval_fn=evaluate, classify_fn=classify, market_admission_fn=market_admission,
+            )
+            self.assertIsNotNone(res_rej)
+            self.assertTrue(res_rej[0]["feasible"], msg=res_rej[0])
+            self.assertFalse(any(b["id"] == 0 for b in res_rej[0]["allocation"]))
+
+            # Case 2: 90071992547409919 / 900719925474099200 must snap to (9007199254740992.0, 90071992547409920.0) identically in C
+            s_ok = new_state({"entry": "holding", "pool": "P_OK", "meme": 9007199254740992.0, "sol": 90071992547409920.0, "initialPrice": 1.0}, c)
+            s_ok["market"] = {
+                "t": 1000, "paperTargetMode": True, "exitDepth": 1e20, "activeBinAllowed": True,
+                "activeBinRaw": {"xRaw": 90071992547409919, "yRaw": 900719925474099200, "decimalsX": 1, "decimalsY": 1},
+                "ref": {"valid": True, "price": 1.0, "depth": 1e20, "expiresAt": 2000},
+            }
+            s_ok["lastTime"] = 1000
+            res_ok = evaluate_plans_c(
+                s_ok, c, [plan], sc, g, None,
+                lut=_get_price_lut(c), weights_fn=_weights_tuple,
+                fallback_eval_fn=evaluate, classify_fn=classify, market_admission_fn=market_admission,
+            )
+            self.assertIsNotNone(res_ok)
+            self.assertTrue(res_ok[0]["feasible"], msg=res_ok[0])
+            c_mid = next(b for b in res_ok[0]["allocation"] if b["id"] == 0)
+            self.assertEqual((c_mid["x"], c_mid["y"]), py_match)
 
 
 if __name__ == "__main__":

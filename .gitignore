@@ -1,8 +1,17 @@
 # Environment & secrets
 .env
 
-# Cached data
-data/
+# Dependencies
+node_modules/
+
+# Cached data (keep pinned SDK tarball & IDL tracked)
+data/*
+!data/vendor/
+data/vendor/*
+!data/vendor/meteora-ag-dlmm-1.9.15.tgz
+!data/raw/
+data/raw/*
+!data/raw/dlmm-idl.json
 
 # Experiment logs
 experiments/

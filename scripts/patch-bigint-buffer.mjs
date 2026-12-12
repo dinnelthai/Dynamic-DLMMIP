@@ -66,6 +66,9 @@ function checkWidthAndSign(num, width) {
   if (!Number.isInteger(width) || width < 0) throw new RangeError('Invalid byte width');
   if (typeof num !== 'bigint') num = BigInt(num);
   if (num < 0n) throw new RangeError('Negative BigInt not supported for unsigned buffer');
+  if (width === 0 ? num > 0n : (num >> BigInt(width * 8)) > 0n) {
+    throw new RangeError('BigInt exceeds byte width');
+  }
   return num;
 }
 

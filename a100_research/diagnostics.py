@@ -1,5 +1,5 @@
 from __future__ import annotations; from bisect import bisect_left; from collections import Counter, defaultdict; import math; from typing import Any
-from .engine import DEFAULTS, ReplayResult, empirical_forecast, replay_segment_exact, weights as shape_weights
+from .engine import DEFAULTS, ReplayResult, _js_round, empirical_forecast, replay_segment_exact, weights as shape_weights
 from .ledger import LedgerError, interval_fees, principal_for_shares, proportional_share, raw_to_human, scaled_float
 from .warehouse import PoolDataset, PoolSegment, PoolSnapshot
 def _eval_fixed_window_exact(snaps: list[PoolSnapshot], shape: str, width: int, dx: int, dy: int, init_x_raw: int, init_y_raw: int, op_cost_quote: float, max_bin_share: float, min_quote_reserve: float) -> tuple[bool, float, float, float]:
@@ -130,12 +130,15 @@ def run_ablation_diagnostics(dataset: PoolDataset, train_segs: list[PoolSegment]
     oos_segs = val_segs + test_segs; oracle = compute_oracle_bounds(oos_segs or train_segs, initial_quote_y=initial_quote_y, entry=entry)
     focus_bundle = sweep_out['challenger'] or sweep_out['incumbent']; focus_ov = focus_bundle['row']['overrides'] if focus_bundle else {}
     hor = int(focus_ov.get('forecastHorizonSeconds', DEFAULTS['forecastHorizonSeconds']))
-    emp_paths = _extract_empirical_paths(train_segs, horizon_sec=hor, steps=int(DEFAULTS['forecastSteps'])); o01_emp_alpha = o01_syn_alpha = None
+    ref_segs = oos_segs or train_segs
+    bin_step = float(getattr(dataset, 'bin_step', None) or (ref_segs[0].bin_step if ref_segs else DEFAULTS['binStepBps']))
+    eff_hor = int(_js_round(480.0 * min(15.0, (100.0 / max(10.0, bin_step)) ** 1.65))) if bin_step <= 50 and hor == int(DEFAULTS['forecastHorizonSeconds']) else hor
+    emp_paths = _extract_empirical_paths(train_segs, horizon_sec=eff_hor, steps=int(DEFAULTS['forecastSteps'])); o01_emp_alpha = o01_syn_alpha = None
     if oos_segs and emp_paths:
         syn_replays = [r for sk in ('validation', 'test') for r in ((focus_bundle or {}).get(sk) or {}).get('replays', ())]
         if not syn_replays:
-            syn_replays = [replay_segment_exact(s, cfg_overrides=focus_ov, mode='adaptive', initial_quote_y=initial_quote_y, entry=entry, record_steps=False) for s in oos_segs if len(s.snapshots) >= 2]
-        emp_res = [replay_segment_exact(s, cfg_overrides=focus_ov, mode='adaptive', initial_quote_y=initial_quote_y, entry=entry, forecast_fn=lambda st, cf: empirical_forecast(st, cf, emp_paths), record_steps=False) for s in oos_segs if len(s.snapshots) >= 2]
+            syn_replays = [replay_segment_exact(s, cfg_overrides=focus_ov, mode='adaptive', initial_quote_y=initial_quote_y, entry=entry, record_steps=False) for s in oos_segs if sum(1 for snap in s.snapshots if snap.price_human is not None and snap.price_human > 0) >= 2]
+        emp_res = [replay_segment_exact(s, cfg_overrides=focus_ov, mode='adaptive', initial_quote_y=initial_quote_y, entry=entry, forecast_fn=lambda st, cf: empirical_forecast(st, cf, emp_paths), record_steps=False) for s in oos_segs if sum(1 for snap in s.snapshots if snap.price_human is not None and snap.price_human > 0) >= 2]
         if syn_replays and emp_res:
             o01_syn_alpha = round(sum((r.net_alpha_pct for r in syn_replays)) / len(syn_replays), 6)
             o01_emp_alpha = round(sum((r.net_alpha_pct for r in emp_res)) / len(emp_res), 6)
@@ -143,7 +146,7 @@ def run_ablation_diagnostics(dataset: PoolDataset, train_segs: list[PoolSegment]
     for seg in oos_segs or train_segs:
         snaps = [s for s in seg.snapshots if s.price_human is not None and s.price_human > 0]; times = [s.t for s in snaps]
         for s0 in snaps:
-            if (j := bisect_left(times, s0.t + hor)) < len(snaps):
+            if (j := bisect_left(times, s0.t + eff_hor)) < len(snaps):
                 realized_hor_rets.append(math.log(float(snaps[j].price_human) / float(s0.price_human)))
     realized_hor_vol = math.sqrt(sum((r * r for r in realized_hor_rets)) / len(realized_hor_rets)) if realized_hor_rets else None
     oos_replays: list[ReplayResult] = [r for sk in ('validation', 'test') for r in ((focus_bundle or {}).get(sk) or {}).get('replays', ())]

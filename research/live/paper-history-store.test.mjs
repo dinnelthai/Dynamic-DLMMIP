@@ -11,3 +11,34 @@ test('tail damage blocks append; older record damage is detected by explicit aud
 test('report may verify a committed prefix without accepting an uncommitted crash tail',async()=>{const {store}=fixture(),a=await store.append('/run',mk(1),null);await store.append('/run',mk(2),a);const seen=[];assert.equal((await store.verify('/run',a,{committedPrefix:true,onRecord:r=>seen.push(r.sequence)})).records,1);assert.deepEqual(seen,[1]);await assert.rejects(()=>store.verify('/run',a),/PAPER_HISTORY_MISSING_OR_EXTRA/)});
 
 test('pinned report tolerates multiple subsequent records in its final shard',async()=>{const {store}=fixture(),a=await store.append('/run',mk(1),null),b=await store.append('/run',mk(2),a);await store.append('/run',mk(3),b);const seen=[];await store.verify('/run',a,{committedPrefix:true,onRecord:r=>seen.push(r.sequence)});assert.deepEqual(seen,[1]);await assert.rejects(()=>store.verify('/run',a),/PAPER_HISTORY_MISSING_OR_EXTRA/)});
+
+test('recoverOrphan replaces uncommitted mid-shard and shard-boundary tails while rejecting corrupted tails',async()=>{
+  const files=new Map(),read=async p=>{if(!files.has(p))throw Object.assign(Error('missing'),{code:'ENOENT'});return files.get(p)},atomic=async(p,v)=>files.set(p,JSON.stringify(v));
+  const strict=createPaperHistoryStore({read,atomic});
+  const recovering=createPaperHistoryStore({read,atomic,recoverOrphan:true});
+  const mkAt=(n,slot=n,extra={})=>({...mk(n),last:{slot,proof:{}},rows:Array.from({length:8},(_,i)=>({mode:String(i),status:'HOLD_ONLY',points:[{slot,navYRaw:'100'}]})),...extra});
+
+  // Mid-shard orphan recovery (sequence 2)
+  const a=await strict.append('/run',mkAt(1,10),null);
+  await strict.append('/run',mkAt(2,20),a);
+  const replacement2=mkAt(2,25,{gapCount:1});
+  await assert.rejects(()=>strict.append('/run',replacement2,a),/PAPER_HISTORY_ORPHAN_CONFLICT/);
+  const b=await recovering.append('/run',replacement2,a);
+  assert.equal((await recovering.verify('/run',b)).records,2);
+
+  // Shard-boundary orphan recovery (sequence 129)
+  let cp=b;
+  for(let n=3;n<=128;n++)cp=await recovering.append('/run',mkAt(n,100+n),cp);
+  await strict.append('/run',mkAt(129,400),cp);
+  const replacement129=mkAt(129,500,{gapCount:2});
+  const next=await recovering.append('/run',replacement129,cp);
+  assert.equal((await recovering.verify('/run',next)).records,129);
+
+  // Corrupt orphan hash/chain must still fail even with recoverOrphan: true
+  await strict.append('/run',mkAt(130,600),next);
+  const shard1='/run/history-000001.json';
+  const arr=JSON.parse(files.get(shard1));
+  arr[1].slot=777;
+  files.set(shard1,JSON.stringify(arr));
+  await assert.rejects(()=>recovering.append('/run',mkAt(130,650,{gapCount:3}),next),/PAPER_HISTORY_CHAIN/);
+});

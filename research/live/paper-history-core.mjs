@@ -33,8 +33,14 @@ export function validateHistoryRecord(record,{id,pool,sequence,previousHash}){
   const {recordHash,...body}=record??{};
   assert(hash(recordHash)&&sha(JSON.stringify(body))===recordHash&&body.schemaVersion===1&&body.id===id&&body.pool===pool&&body.sequence===sequence&&body.previousHash===previousHash&&Array.isArray(body.rows)&&(body.rows.length===8||body.rows.length===2&&body.rows[0].mode==='NO_LP'&&body.rows[1].mode==='adaptive'),'PAPER_HISTORY_CHAIN');
   return recordHash; }
-export function appendHistoryShard(records,record){
+export function appendHistoryShard(records,record,{allowOrphanReplace=false}={}){
   assert(Array.isArray(records)&&records.length<=HISTORY_SHARD_SIZE,'PAPER_HISTORY_SHARD'); const offset=(record.sequence-1)%HISTORY_SHARD_SIZE;
-  if(records.length===offset+1){assert(JSON.stringify(records[offset])===JSON.stringify(record),'PAPER_HISTORY_ORPHAN_CONFLICT');return records}
+  if(records.length===offset+1){
+    if(JSON.stringify(records[offset])===JSON.stringify(record))return records;
+    assert(allowOrphanReplace,'PAPER_HISTORY_ORPHAN_CONFLICT');
+    validateHistoryRecord(records[offset],{id:record.id,pool:record.pool,sequence:record.sequence,previousHash:record.previousHash});
+    if(offset)assert(records[offset-1].recordHash===record.previousHash,'PAPER_HISTORY_SHARD_LINK');
+    return [...records.slice(0,offset),record];
+  }
   assert(records.length===offset,'PAPER_HISTORY_SHARD_SEQUENCE');
   if(offset)assert(records[offset-1].recordHash===record.previousHash,'PAPER_HISTORY_SHARD_LINK'); return [...records,record]; }

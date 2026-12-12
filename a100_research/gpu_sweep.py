@@ -1,4 +1,4 @@
-from __future__ import annotations; import math; import multiprocessing as mp; import os; import time; from typing import Any; import numpy as np
+from __future__ import annotations; import math; import multiprocessing as mp; import os; import sys; import time; from typing import Any; import numpy as np
 from .engine import DEFAULTS, ReplayResult, price as bin_price, replay_segment_exact, weights as shape_weights; from .warehouse import PoolSegment
 Q64_FLOAT = float(1 << 64)
 class _ArrayOps:
@@ -100,7 +100,9 @@ def _prepare_segment_tensors(segment: PoolSegment) -> dict[str, Any]:
     active_ids, timestamps = (np.zeros(T, dtype=np.int64), np.zeros(T, dtype=np.int64)); fee_bps = np.full(T, float(DEFAULTS['feeBps']), dtype=np.float64)
     proto_share = np.full(T, float(DEFAULTS['protocolShare']), dtype=np.float64)
     bin_prices = np.array([bin_price(base_cfg, b) for b in all_bids], dtype=np.float64)
-    amt_x, amt_y, supply, fg_x, fg_y = (np.zeros((T, M), dtype=np.float64) for _ in range(5))
+    amt_x, amt_y, supply, dfg_x, dfg_y = (np.zeros((T, M), dtype=np.float64) for _ in range(5))
+    prev_fg_x: list[int | None] = [None] * M
+    prev_fg_y: list[int | None] = [None] * M
     toxic_bid, toxic_ask = (np.zeros(T, dtype=bool), np.zeros(T, dtype=bool))
     sw_cur, mk_sec, max_age = (0, int(DEFAULTS['markoutSeconds']), int(DEFAULTS['maxReferenceAge']))
     min_samp, tox_bps = (int(DEFAULTS['toxicMarkoutMinSamples']), float(DEFAULTS['toxicMarkoutBps']))
@@ -114,11 +116,21 @@ def _prepare_segment_tensors(segment: PoolSegment) -> dict[str, Any]:
             fee_bps[i] = float(s.fee_bps)
         if s.protocol_share is not None:
             proto_share[i] = float(s.protocol_share)
+        curr_fg_x: list[int | None] = [None] * M
+        curr_fg_y: list[int | None] = [None] * M
         for bid, bs in s.bins.items():
             j = bid_to_col.get(bid)
             if j is not None and (not bs.has_active_orders):
                 amt_x[i, j], amt_y[i, j] = (bs.amount_x_raw / sx, bs.amount_y_raw / sy); supply[i, j] = float(bs.liquidity_supply_raw)
-                fg_x[i, j], fg_y[i, j] = (float(bs.fee_x_per_token_raw) / Q64_FLOAT, float(bs.fee_y_per_token_raw) / Q64_FLOAT)
+                fx_raw, fy_raw = (int(bs.fee_x_per_token_raw), int(bs.fee_y_per_token_raw))
+                curr_fg_x[j], curr_fg_y[j] = (fx_raw, fy_raw)
+                if i > 0:
+                    px_raw, py_raw = (prev_fg_x[j], prev_fg_y[j])
+                    if px_raw is not None:
+                        dfg_x[i, j] = float(max(0, fx_raw - px_raw)) / Q64_FLOAT
+                    if py_raw is not None:
+                        dfg_y[i, j] = float(max(0, fy_raw - py_raw)) / Q64_FLOAT
+        prev_fg_x, prev_fg_y = (curr_fg_x, curr_fg_y)
         while sw_cur < len(segment.swaps) and segment.swaps[sw_cur].slot <= s.slot:
             sw = segment.swaps[sw_cur]; sw_cur += 1
             if sw.amount_in_raw > 0 and sw.amount_out_raw > 0:
@@ -138,7 +150,34 @@ def _prepare_segment_tensors(segment: PoolSegment) -> dict[str, Any]:
             toxic_bid[i] = True
         if len(mat_ask) >= min_samp and sum((mb for _, mb in mat_ask)) / len(mat_ask) < -tox_bps:
             toxic_ask[i] = True
-    return {'T': T, 'M': M, 'bids': np.array(all_bids, dtype=np.int64), 'bid_to_col': bid_to_col, 'bin_prices': bin_prices, 'prices': prices, 'active_ids': active_ids, 'timestamps': timestamps, 'exit_depths': exit_depths, 'flows': flows, 'flow_wins': flow_wins, 'fee_bps': fee_bps, 'proto_share': proto_share, 'amt_x': amt_x, 'amt_y': amt_y, 'supply': supply, 'fg_x': fg_x, 'fg_y': fg_y, 'toxic_bid': toxic_bid, 'toxic_ask': toxic_ask, 'bin_step': segment.bin_step, 'scale_x': sx, 'scale_y': sy}
+    return {'T': T, 'M': M, 'bids': np.array(all_bids, dtype=np.int64), 'bid_to_col': bid_to_col, 'bin_prices': bin_prices, 'prices': prices, 'active_ids': active_ids, 'timestamps': timestamps, 'exit_depths': exit_depths, 'flows': flows, 'flow_wins': flow_wins, 'fee_bps': fee_bps, 'proto_share': proto_share, 'amt_x': amt_x, 'amt_y': amt_y, 'supply': supply, 'dfg_x': dfg_x, 'dfg_y': dfg_y, 'toxic_bid': toxic_bid, 'toxic_ask': toxic_ask, 'bin_step': segment.bin_step, 'scale_x': sx, 'scale_y': sy}
+def _eval_bin_principals(
+    ops: _ArrayOps,
+    shares: Any,
+    sup: Any,
+    amt_x: Any,
+    amt_y: Any,
+    d_bids: Any,
+    d_bin_prices: Any,
+    pos_L: Any,
+    prev_px: Any,
+    prev_py: Any,
+    aid: int,
+) -> tuple[Any, Any, Any]:
+    has_pos = shares > 0
+    has_sup = (sup > 0) & ((amt_x > 0) | (amt_y > 0))
+    normal_mask = has_pos & has_sup
+    fallback_mask = has_pos & ~has_sup
+    sup_safe = ops.clamp_min(sup, 1e-12)
+    norm_px = shares * amt_x / sup_safe
+    norm_py = shares * amt_y / sup_safe
+    bp_safe = ops.clamp_min(d_bin_prices, 1e-18)
+    fb_px = ops.where(d_bids > aid, pos_L / bp_safe, ops.where(d_bids == aid, prev_px, 0.0))
+    fb_py = ops.where(d_bids < aid, pos_L, ops.where(d_bids == aid, prev_py, 0.0))
+    bin_px = ops.where(normal_mask, norm_px, ops.where(fallback_mask, fb_px, 0.0))
+    bin_py = ops.where(normal_mask, norm_py, ops.where(fallback_mask, fb_py, 0.0))
+    next_L = ops.where(normal_mask, bin_px * d_bin_prices + bin_py, pos_L)
+    return (bin_px, bin_py, next_L)
 def screen_configs_gpu(segments: list[PoolSegment], configs: list[dict[str, Any]], initial_quote_y: float=10.0, entry: str='holding', device: str='cpu') -> list[dict[str, Any]]:
     B = len(configs)
     if not segments or B == 0:
@@ -150,6 +189,7 @@ def screen_configs_gpu(segments: list[PoolSegment], configs: list[dict[str, Any]
     eff_th, tr_th, st_th_vec, hor_sec = (param('trendEfficiencyThreshold'), param('trendLogReturnThreshold'), param('stressLogReturnThreshold'), param('forecastHorizonSeconds'))
     templates = _build_candidate_templates(); C = len(templates)
     op_cost, min_res, max_share, max_reb = (float(DEFAULTS['operationCostSol']), min(1.0, initial_quote_y * 0.1), float(DEFAULTS['maxBinShare']), int(DEFAULTS['maxRebalances']))
+    max_inv_ratio, stress_drop = (float(DEFAULTS['maxInventoryRatio']), float(DEFAULTS['stressDrop']))
     t_lam, t_kap, t_tgt = (ops.arr(lam), ops.arr(kap), ops.arr(tgt)); agg_alpha = np.zeros(B, dtype=np.float64); agg_dd = np.zeros(B, dtype=np.float64)
     agg_fees = np.zeros(B, dtype=np.float64); agg_reb = np.zeros(B, dtype=np.float64); agg_act = np.zeros(B, dtype=np.float64); total_steps = used_segs = 0
     rel_offsets = np.arange(-8, 9, dtype=np.int64); cand_wx = np.zeros((C, len(rel_offsets)), dtype=np.float64)
@@ -163,12 +203,16 @@ def screen_configs_gpu(segments: list[PoolSegment], configs: list[dict[str, Any]
         if T < 3 or M == 0:
             continue
         total_steps += T; used_segs += 1; p0 = float(data['prices'][0])
+        max_inv_tokens = max(float(DEFAULTS['maxInventoryTokens']), initial_quote_y * 10.0 / p0)
+        max_loss_sol = max(float(DEFAULTS['maxLossSol']), initial_quote_y * 0.8)
         init_y, init_x = (initial_quote_y * 0.5, initial_quote_y * 0.5 / p0) if entry == 'holding' else (initial_quote_y, 0.0)
         init_nav = init_y + init_x * p0; wallet_x, wallet_y = (ops.full((B,), init_x), ops.full((B,), init_y)); shares = ops.zeros((B, M))
+        pos_L, prev_px, prev_py = (ops.zeros((B, M)), ops.zeros((B, M)), ops.zeros((B, M)))
+        d_bids, d_bin_prices = (ops.arr(data['bids'], dtype='i64')[None, :], ops.arr(data['bin_prices'])[None, :])
         pending_fx, pending_fy, realized_fee_y, cost_y = (ops.zeros((B,)) for _ in range(4))
         peak_nav, max_dd, active_steps = (ops.full((B,), init_nav), ops.zeros((B,)), ops.zeros((B,))); rebalances = ops.zeros((B,), dtype='i64')
         last_act_t = ops.full((B,), -1000000000000.0); d_amt_x, d_amt_y, d_sup = (ops.arr(data['amt_x']), ops.arr(data['amt_y']), ops.arr(data['supply']))
-        d_fg_x, d_fg_y = (ops.arr(data['fg_x']), ops.arr(data['fg_y'])); log_rets = np.zeros(T, dtype=np.float64)
+        d_dfg_x, d_dfg_y = (ops.arr(data['dfg_x']), ops.arr(data['dfg_y'])); log_rets = np.zeros(T, dtype=np.float64)
         log_rets[1:] = np.log(np.maximum(1e-18, data['prices'][1:]) / np.maximum(1e-18, data['prices'][:-1])); dts = np.full(T, 60.0, dtype=np.float64)
         dts[1:] = np.where(data['timestamps'][1:] > data['timestamps'][:-1], (data['timestamps'][1:] - data['timestamps'][:-1]).astype(np.float64), 60.0)
         prev_regime = np.zeros(B, dtype=np.int8); bid_to_col = data['bid_to_col']; step_ratio = 1.0 + data['bin_step'] / 10000.0
@@ -186,14 +230,18 @@ def screen_configs_gpu(segments: list[PoolSegment], configs: list[dict[str, Any]
             if t_idx > 0:
                 s0, s1 = (d_sup[t_idx - 1][None, :], d_sup[t_idx][None, :]); has_sh = (shares > 0) & (s0 > 0) & (s1 > 0); s_sum = s0 + s1
                 disc = ops.where(has_sh, s_sum / ops.clamp_min(s_sum + 2.0 * shares, 1e-12), 0.0)
-                dfx = ops.clamp_min(d_fg_x[t_idx] - d_fg_x[t_idx - 1], 0.0)[None, :]; dfy = ops.clamp_min(d_fg_y[t_idx] - d_fg_y[t_idx - 1], 0.0)[None, :]
+                dfx = d_dfg_x[t_idx][None, :]; dfy = d_dfg_y[t_idx][None, :]
                 pending_fx = pending_fx + ops.sum(shares * disc * dfx, 1) / (Q64_FLOAT * data['scale_x'])
-                pending_fy = pending_fy + ops.sum(shares * disc * dfy, 1) / (Q64_FLOAT * data['scale_y']); s1_safe = ops.clamp_min(s1, 1e-12)
-                princ_x = ops.sum(ops.where(s1 > 0, shares * d_amt_x[t_idx][None, :] / s1_safe, 0.0), 1)
-                princ_y = ops.sum(ops.where(s1 > 0, shares * d_amt_y[t_idx][None, :] / s1_safe, 0.0), 1)
+                pending_fy = pending_fy + ops.sum(shares * disc * dfy, 1) / (Q64_FLOAT * data['scale_y'])
+                bin_px, bin_py, pos_L = _eval_bin_principals(ops, shares, s1, d_amt_x[t_idx][None, :], d_amt_y[t_idx][None, :], d_bids, d_bin_prices, pos_L, prev_px, prev_py, aid)
+                prev_px, prev_py = (bin_px, bin_py)
+                princ_x, princ_y = (ops.sum(bin_px, 1), ops.sum(bin_py, 1))
             else:
+                bin_px, bin_py = (ops.zeros((B, M)), ops.zeros((B, M)))
                 princ_x, princ_y = (ops.zeros((B,)), ops.zeros((B,)))
-            tot_x, tot_y = (wallet_x + princ_x + pending_fx, wallet_y + princ_y + pending_fy); nav_v = tot_x * px + tot_y
+            wx, wy = (wallet_x + pending_fx, wallet_y + pending_fy)
+            bx, by = (princ_x, princ_y)
+            tot_x, tot_y = (wx + bx, wy + by); nav_v = tot_x * px + tot_y
             peak_nav = ops.max2(peak_nav, nav_v); max_dd = ops.max2(max_dd, ops.clamp_min(peak_nav - nav_v, 0.0) / ops.clamp_min(peak_nav, 1e-12))
             is_open = ops.sum(ops.to_f64(shares > 0), 1) > 0; active_steps = active_steps + ops.to_f64(is_open)
             trends, vols, effs = (np.zeros(B, dtype=np.float64), np.zeros(B, dtype=np.float64), np.zeros(B, dtype=np.float64))
@@ -243,9 +291,31 @@ def screen_configs_gpu(segments: list[PoolSegment], configs: list[dict[str, Any]
                 step_vol_y = np.zeros(B, dtype=np.float64)
             amp = np.clip(np.round(np.where(vols > 0, vols, 0.02) / math.log(step_ratio)), 2.0, 8.0); s_wx, s_wy = (ops.arr(sub_wx), ops.arr(sub_wy))
             r_bp, r_sup, r_ax, r_ay = (ops.arr(obs_bp), ops.arr(obs_sup), ops.arr(obs_ax), ops.arr(obs_ay))
-            avail_y = ops.clamp_min(tot_y - min_res - op_cost, 0.0); max_bid_cap = ops.min2(avail_y, max(0.0, ex_depth))
+            stress_p = px * (1.0 - stress_drop)
+            post_x = tot_x
+            post_y = ops.clamp_min(tot_y - op_cost, 0.0)
+            post_nav = post_x * px + post_y
+            stressed_val = post_x * stress_p + post_y
+            cur_loss = ops.clamp_min(ops.max2(post_nav - stressed_val, init_nav - stressed_val), 0.0)
+            worst_ratio = (post_x * px) / ops.clamp_min(post_x * px + post_y, 1e-9)
+            prosp_headroom = ex_depth - post_x * px
+            raw_avail_y = tot_y - min_res - op_cost
+            risk_violated = (post_nav <= 1e-9) | (tot_y + 1e-9 < op_cost) | (raw_avail_y < -1e-9) | (prosp_headroom < -1e-9) | (post_x > max_inv_tokens + 1e-9) | (worst_ratio > max_inv_ratio + 1e-9) | (cur_loss > max_loss_sol + 1e-9)
+            sum_swy = ops.sum(s_wy, 1)
+            has_bid_tpl = sum_swy > 0.0
+            u_wy = ops.where(has_bid_tpl[:, None], s_wy / ops.clamp_min(sum_swy[:, None], 1e-18), 0.0)
+            qty = ops.sum(u_wy / ops.clamp_min(r_bp[None, :], 1e-18), 1)
+            st = ops.sum(ops.where(stress_p < r_bp[None, :], u_wy * (1.0 - stress_p / ops.clamp_min(r_bp[None, :], 1e-18)), 0.0), 1)
+            r_slope = (1.0 - max_inv_ratio) * qty * px + max_inv_ratio
+            cap1 = raw_avail_y[:, None]
+            cap2 = ops.where((qty > 0.0)[None, :], (max_inv_tokens - post_x)[:, None] / ops.clamp_min(qty[None, :], 1e-18), 1e30)
+            cap3 = ops.where(((qty > 0.0) & (r_slope > 0.0))[None, :], (max_inv_ratio * (post_x * px + post_y) - post_x * px)[:, None] / ops.clamp_min(r_slope[None, :], 1e-18), 1e30)
+            cap4 = ops.where(((qty > 0.0) & (px > 0.0))[None, :], prosp_headroom[:, None] / ops.clamp_min(qty[None, :] * px, 1e-18), 1e30)
+            cap5 = ops.where((st > 0.0)[None, :], (max_loss_sol - cur_loss)[:, None] / ops.clamp_min(st[None, :], 1e-18), 1e30)
+            bid_cap = ops.min2(cap1, ops.min2(cap2, ops.min2(cap3, ops.min2(cap4, cap5))))
+            bid_cap = ops.where((~risk_violated[:, None]) & has_bid_tpl[None, :], ops.clamp_min(bid_cap, 0.0), 0.0)
             dt_mask = ops.arr((~(downtrend | tox_b)).astype(np.float64))[:, None, None]
-            dep_y = ops.min2(max_bid_cap[:, None, None] * s_wy[None, :, :], (r_ay * max_share)[None, None, :]) * dt_mask
+            dep_y = ops.min2(bid_cap[:, :, None] * s_wy[None, :, :], (r_ay * max_share)[None, None, :]) * dt_mask
             dep_x = ops.min2(tot_x[:, None, None] * s_wx[None, :, :], (r_ax * max_share)[None, None, :]); bin_liq_y = (r_ax * r_bp + r_ay)[None, None, :]
             pos_liq_y = dep_x * r_bp[None, None, :] + dep_y
             part_share = ops.where(bin_liq_y > 0, pos_liq_y / ops.clamp_min(bin_liq_y + pos_liq_y, 1e-12), 0.0); d_amp = ops.arr(amp)[:, None, None]
@@ -261,8 +331,21 @@ def screen_configs_gpu(segments: list[PoolSegment], configs: list[dict[str, Any]
                 best_u, best_ci = ops.xp.max(cand_util, dim=1)
             else:
                 best_ci = np.argmax(cand_util, axis=1); best_u = cand_util[np.arange(B), best_ci]
-            eff_margin = ops.where(is_open, t_reb_margin, t_open_margin)
-            can_act = ops.arr(admitted, dtype='b8') & (ts - last_act_t >= d_seg_cool) & (rebalances < max_reb) & (best_u > eff_margin)
+            h_abs_offs = ops.arr(np.abs(data['bids'] - aid).astype(np.float64))[None, :]
+            h_d_amp = ops.arr(amp)[:, None]
+            h_visit_w = ops.where(h_abs_offs <= h_d_amp, 1.0, 0.15) / ops.clamp_min(2.0 * h_d_amp, 2.0)
+            h_bin_liq_y = d_amt_x[t_idx][None, :] * d_bin_prices + d_amt_y[t_idx][None, :]
+            h_pos_liq_y = bin_px * d_bin_prices + bin_py
+            h_part_share = ops.where((h_bin_liq_y > 0.0) & (d_sup[t_idx][None, :] > 0.0), h_pos_liq_y / ops.clamp_min(h_bin_liq_y + h_pos_liq_y, 1e-12), 0.0)
+            h_exp_fee = ops.arr(step_vol_y * fee_rate) * ops.sum(ops.where(h_pos_liq_y > 0.0, h_part_share * h_visit_w, 0.0), 1)
+            h_st_move = ops.arr(np.minimum(0.5, 1.5 * amp * (step_ratio - 1.0)))
+            h_bid_tot, h_ask_tot = (princ_y, princ_x * px)
+            h_alpha_loss = ops.max2(0.5 * h_bid_tot * h_st_move, 0.25 * h_ask_tot * h_st_move)
+            h_term_ratio = ops.where(nav_v > 1e-09, (h_ask_tot + h_bid_tot * 0.3) / ops.clamp_min(nav_v, 1e-09), 0.0)
+            h_exp_il = 0.25 * (h_bid_tot + h_ask_tot) * (h_st_move * h_st_move)
+            hold_util = ops.where(is_open, h_exp_fee - h_exp_il - t_lam * h_alpha_loss - t_kap * (h_term_ratio - t_tgt) ** 2, 0.0)
+            u_gate = ops.where(is_open, (best_u > -1e17) & ((best_u - hold_util) > t_reb_margin), best_u > t_open_margin)
+            can_act = ops.arr(admitted, dtype='b8') & (ts - last_act_t >= d_seg_cool) & (rebalances < max_reb) & u_gate
             pos_liq_tot = princ_x * px + princ_y
             dt_exit = ops.arr(confirmed_dt, dtype='b8') & is_open & (pos_liq_tot > 1e-09) & (princ_y > 0.15 * pos_liq_tot)
             must_exit = ops.arr(stress_flag, dtype='b8') & is_open | dt_exit
@@ -272,7 +355,9 @@ def screen_configs_gpu(segments: list[PoolSegment], configs: list[dict[str, Any]
                 realized_fee_y = ops.where(must_exit, realized_fee_y + pending_fx * px + pending_fy, realized_fee_y)
                 pending_fx, pending_fy = (ops.where(must_exit, 0.0, pending_fx), ops.where(must_exit, 0.0, pending_fy))
                 shares = ops.where(must_exit[:, None], 0.0, shares); last_act_t = ops.where(must_exit, ts, last_act_t)
-            do_open = can_act & ~must_exit & (~is_open | (best_u > t_reb_margin * 2.0))
+                pos_L = ops.where(must_exit[:, None], 0.0, pos_L)
+                prev_px = ops.where(must_exit[:, None], 0.0, prev_px); prev_py = ops.where(must_exit[:, None], 0.0, prev_py)
+            do_open = can_act & ~must_exit
             if ops.any(do_open):
                 if ops.use_torch:
                     idx_g = best_ci.view(B, 1, 1).expand(B, 1, len(cols_idx))
@@ -283,17 +368,24 @@ def screen_configs_gpu(segments: list[PoolSegment], configs: list[dict[str, Any]
                 sh_y = rsup_b * sel_dy / ops.clamp_min(ray_b, 1e-12)
                 new_sh_sub = ops.where((rax_b > 0) & (ray_b > 0), ops.min2(sh_x, sh_y), ops.where(rax_b > 0, sh_x, ops.where(ray_b > 0, sh_y, 0.0)))
                 new_sh_full = ops.zeros((B, M)); col_arr = ops.arr(cols_idx, dtype='i64') if ops.use_torch else cols_idx
-                new_sh_full[:, col_arr] = new_sh_sub; used_x, used_y = (ops.sum(sel_dx, 1), ops.sum(sel_dy, 1))
+                new_sh_full[:, col_arr] = new_sh_sub
+                new_L_full = ops.zeros((B, M)); new_px_full = ops.zeros((B, M)); new_py_full = ops.zeros((B, M))
+                new_L_full[:, col_arr] = ops.where(new_sh_sub > 0, sel_dx * r_bp[None, :] + sel_dy, 0.0)
+                new_px_full[:, col_arr] = ops.where(new_sh_sub > 0, sel_dx, 0.0)
+                new_py_full[:, col_arr] = ops.where(new_sh_sub > 0, sel_dy, 0.0)
+                used_x, used_y = (ops.sum(sel_dx, 1), ops.sum(sel_dy, 1))
                 was_open = is_open.clone() if ops.use_torch else is_open.copy(); wallet_x = ops.where(do_open, tot_x - used_x, wallet_x)
                 wallet_y = ops.where(do_open, ops.clamp_min(tot_y - used_y - op_cost, 0.0), wallet_y)
                 cost_y = ops.where(do_open, cost_y + op_cost, cost_y)
                 realized_fee_y = ops.where(do_open, realized_fee_y + pending_fx * px + pending_fy, realized_fee_y)
                 pending_fx, pending_fy = (ops.where(do_open, 0.0, pending_fx), ops.where(do_open, 0.0, pending_fy))
                 shares = ops.where(do_open[:, None], new_sh_full, shares); rebalances = ops.where(do_open & was_open, rebalances + 1, rebalances)
+                pos_L = ops.where(do_open[:, None], new_L_full, pos_L)
+                prev_px = ops.where(do_open[:, None], new_px_full, prev_px); prev_py = ops.where(do_open[:, None], new_py_full, prev_py)
                 last_act_t = ops.where(do_open, ts, last_act_t)
-        p_end = float(data['prices'][-1]); hodl_end = init_x * p_end + init_y; s_last = d_sup[-1][None, :]; sl_safe = ops.clamp_min(s_last, 1e-12)
-        princ_x = ops.sum(ops.where(s_last > 0, shares * d_amt_x[-1][None, :] / sl_safe, 0.0), 1)
-        princ_y = ops.sum(ops.where(s_last > 0, shares * d_amt_y[-1][None, :] / sl_safe, 0.0), 1)
+        p_end = float(data['prices'][-1]); hodl_end = init_x * p_end + init_y; aid_last = int(data['active_ids'][-1])
+        end_bpx, end_bpy, _ = _eval_bin_principals(ops, shares, d_sup[-1][None, :], d_amt_x[-1][None, :], d_amt_y[-1][None, :], d_bids, d_bin_prices, pos_L, prev_px, prev_py, aid_last)
+        princ_x, princ_y = (ops.sum(end_bpx, 1), ops.sum(end_bpy, 1))
         end_nav = (wallet_x + princ_x + pending_fx) * p_end + (wallet_y + princ_y + pending_fy)
         agg_alpha += ops.to_np((end_nav - hodl_end) / init_nav * 100.0); agg_dd = np.maximum(agg_dd, ops.to_np(max_dd * 100.0))
         agg_fees += ops.to_np(realized_fee_y + pending_fx * p_end + pending_fy); agg_reb += ops.to_np(rebalances); agg_act += ops.to_np(active_steps)
@@ -328,15 +420,36 @@ def _verify_worker(task: dict[str, Any]) -> dict[str, Any]:
         sp = task['split']; segs = tr_s if sp == 'train' else va_s if sp == 'validation' else te_s
         return {'kind': 'challenger_split', 'split': sp, 'result': replay_split_exact(segs, task['overrides'], 'adaptive', initial_quote_y=iqy, entry=ent, record_steps=True)}
     raise ValueError(f'Unknown verify task kind: {kind}')
-def _run_verify_tasks(tasks: list[dict[str, Any]], workers: int) -> list[dict[str, Any]]:
+def _init_verify_worker(ctx_dict: dict[str, Any]) -> None:
+    _VERIFY_CTX.clear()
+    _VERIFY_CTX.update(ctx_dict)
+def _is_cuda_active(device: str='cpu') -> bool:
+    if device == 'cuda':
+        return True
+    try:
+        t = sys.modules.get('torch')
+        if t is None:
+            import torch as t
+        cuda_mod = getattr(t, 'cuda', None)
+        return bool(cuda_mod is not None and callable(getattr(cuda_mod, 'is_initialized', None)) and cuda_mod.is_initialized())
+    except Exception:
+        return False
+def _run_verify_tasks(tasks: list[dict[str, Any]], workers: int, device: str='cpu') -> list[dict[str, Any]]:
     eff_w = min(os.cpu_count() or 1, 12) if workers <= 0 else workers
     tot_snaps = sum((len(s.snapshots) for sp in ('train_segs', 'val_segs', 'test_segs') for s in _VERIFY_CTX.get(sp, ()) if hasattr(s, 'snapshots')))
-    if eff_w > 1 and len(tasks) >= 4 and (tot_snaps * len(tasks) >= 6000) and ('fork' in mp.get_all_start_methods()):
-        try:
-            with mp.get_context('fork').Pool(processes=min(eff_w, len(tasks))) as pool:
-                return pool.map(_verify_worker, tasks)
-        except Exception:
-            pass
+    if eff_w > 1 and len(tasks) >= 4 and (tot_snaps * len(tasks) >= 6000):
+        if _is_cuda_active(device):
+            try:
+                with mp.get_context('spawn').Pool(processes=min(eff_w, len(tasks)), initializer=_init_verify_worker, initargs=(dict(_VERIFY_CTX),)) as pool:
+                    return pool.map(_verify_worker, tasks)
+            except Exception:
+                pass
+        elif 'fork' in mp.get_all_start_methods():
+            try:
+                with mp.get_context('fork').Pool(processes=min(eff_w, len(tasks))) as pool:
+                    return pool.map(_verify_worker, tasks)
+            except Exception:
+                pass
     return [_verify_worker(t) for t in tasks]
 def run_gpu_sweep(train_segs: list[PoolSegment], val_segs: list[PoolSegment], test_segs: list[PoolSegment], initial_quote_y: float=10.0, entry: str='holding', device_request: str='auto', max_configs: int=256, top_k: int=12, seed: int=42, logger: Any=None, workers: int=0) -> dict[str, Any]:
     device, device_info = select_device(device_request); configs = generate_parameter_grid(max_configs=max_configs, seed=seed); t0 = time.perf_counter()
@@ -366,7 +479,7 @@ def run_gpu_sweep(train_segs: list[PoolSegment], val_segs: list[PoolSegment], te
                 hs = int(_js_round(480.0 * min(15.0, (100.0 / max(10.0, float(bc['binStepBps']))) ** 1.65))) if bc['binStepBps'] <= 50 else int(bc['forecastHorizonSeconds'])
                 _get_segment_precomp(seg, snaps, bc, hs, int(bc['forecastSteps']))
         tasks = [{'kind': 'adaptive', 'configId': cid, 'overrides': configs[cid]} for cid in selected_ids] + [{'kind': 'static', 'mode': sm} for sm in ('no_lp', 'spot', 'curve', 'bid_ask')]
-        outputs = _run_verify_tasks(tasks, workers=workers)
+        outputs = _run_verify_tasks(tasks, workers=workers, device=device)
         static_controls = {o['mode']: {'train': o['train'], 'validation': o['validation'], 'test': o['test']} for o in outputs if o['kind'] == 'static'}
         for o in (x for x in outputs if x['kind'] == 'adaptive'):
             cid, tr, va, te = (o['configId'], o['train'], o['validation'], o['test'])

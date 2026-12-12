@@ -1,5 +1,5 @@
-from __future__ import annotations; from bisect import bisect_left; from collections import Counter; import copy; from dataclasses import dataclass, field
-import math; from typing import Any, Callable; import numpy as np; from ._c_kernel import evaluate_plans_c
+from __future__ import annotations; from bisect import bisect_left; from collections import Counter, OrderedDict; import copy; from dataclasses import dataclass, field
+import math; import threading; from typing import Any, Callable; import numpy as np; from ._c_kernel import evaluate_plans_c
 from .ledger import CAP_SCALE, U64_MAX, LedgerError, PaperLedger, map_human_bins_to_shares, raw_to_human, scaled_float
 from .warehouse import PoolSegment, PoolSnapshot; EPS = 1e-09
 DEFAULTS: dict[str, Any] = {'binStepBps': 100, 'anchorPrice': 0.0001, 'maxInventoryRatio': 0.65, 'maxInventoryTokens': 200000, 'minSolReserve': 1, 'maxLossSol': 6, 'stressDrop': 0.6, 'maxBinShare': 0.1, 'lambda': 0.5, 'kappaSol': 0.2, 'targetRatio': 0.45, 'beta': 0.95, 'minImprovementSol': 0.005, 'uncertaintySol': 0.005, 'operationCostSol': 0.002, 'cooldownSeconds': 120, 'executionDelaySeconds': 10, 'maxRebalances': 8, 'maxTurnoverSol': 30, 'maxReferenceAge': 120, 'maxReferenceDivergence': 0.05, 'minDepthSol': 2, 'maxHolderShare': 0.55, 'minFlowSol': 1, 'markoutSeconds': 30, 'regimeLookback': 12, 'regimeMinObservations': 3, 'trendEfficiencyThreshold': 0.65, 'trendLogReturnThreshold': 0.025, 'stressLogReturnThreshold': 0.2, 'holderOutflowThreshold': 0.1, 'toxicMarkoutBps': 100, 'toxicMarkoutMinSamples': 3, 'forecastSteps': 8, 'forecastHorizonSeconds': 480, 'feeBps': 30, 'protocolShare': 0.05, 'slippageBps': 50, 'referencePrice': 0.0001}
@@ -11,7 +11,19 @@ _LUT_HALF = 16384
 _LUT_CACHE: dict[tuple[float, float], np.ndarray] = {}; _PRICE_OVERFLOW_CACHE: dict[tuple[float, float, int], float] = {}
 _WEIGHTS_CACHE: dict[tuple[int, str, float, float], tuple[float, ...]] = {}
 _STATIC_PLAN_CACHE: dict[Any, tuple[list[dict[str, Any]], list[dict[str, Any]], list[int]]] = {}
-_SEG_PRECOMP_CACHE: dict[tuple[int, int, int, int], dict[str, Any]] = {}
+_SEG_PRECOMP_MAX = 16
+_SEG_PRECOMP_LOCK = threading.Lock()
+_SEG_PRECOMP_CACHE: OrderedDict[tuple[int, int, int, int], dict[str, Any]] = OrderedDict()
+class _BoundedOrderedDict(OrderedDict):
+    def __init__(self, maxsize: int=2048) -> None:
+        super().__init__()
+        self._maxsize = maxsize
+    def __setitem__(self, key: Any, value: Any) -> None:
+        if key in self:
+            self.move_to_end(key)
+        super().__setitem__(key, value)
+        while len(self) > self._maxsize:
+            self.popitem(last=False)
 def _js_round(x: float) -> int:
     return int(math.floor(x + 0.5))
 def _clip(x: float, lo: float, hi: float) -> float:
@@ -64,14 +76,29 @@ def price(c: dict[str, Any], bid: int) -> float:
     key = (float(c['anchorPrice']), float(c['binStepBps']), bid); cached = _PRICE_OVERFLOW_CACHE.get(key)
     if cached is not None:
         return cached
-    p = key[0] * (1.0 + key[1] / 10000.0) ** bid
+    try:
+        p = key[0] * (1.0 + key[1] / 10000.0) ** bid
+    except OverflowError:
+        p = math.inf
     if not math.isfinite(p) or p <= 0.0:
         raise ValueError('bin price invalid')
     if len(_PRICE_OVERFLOW_CACHE) >= 4096:
         _PRICE_OVERFLOW_CACHE.clear()
     _PRICE_OVERFLOW_CACHE[key] = p; return p
 def bin_id(c: dict[str, Any], p: float) -> int:
-    _finite(p, 'price', 1e-300); return _js_round(math.log(p / c['anchorPrice']) / math.log(1.0 + c['binStepBps'] / 10000.0))
+    _finite(p, 'price', 1e-300)
+    anchor, step_bps = (float(c['anchorPrice']), float(c['binStepBps']))
+    if not math.isfinite(anchor) or anchor <= 0.0 or not math.isfinite(step_bps) or step_bps <= 0.0:
+        raise ValueError('SCENARIO_NUMERIC_INVALID')
+    ls = math.log(1.0 + step_bps / 10000.0)
+    if not math.isfinite(ls) or ls <= 0.0:
+        raise ValueError('SCENARIO_NUMERIC_INVALID')
+    ratio = p / anchor
+    log_ratio = math.log(ratio) if math.isfinite(ratio) and 1e-290 <= ratio <= 1e290 else (math.log(p) - math.log(anchor))
+    raw_id = log_ratio / ls
+    if not math.isfinite(raw_id) or abs(raw_id) > 2_000_000_000.0:
+        raise ValueError('SCENARIO_NUMERIC_INVALID')
+    return _js_round(raw_id)
 def cvar(losses: list[float], beta: float, weights_list: list[float] | None=None) -> float:
     if not losses:
         raise ValueError('empty loss sample')
@@ -124,7 +151,7 @@ def new_state(request: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
     x, y, p = (_finite(request['meme'], 'meme'), _finite(request['sol'], 'sol'), _finite(request['initialPrice'], 'initialPrice', 1e-300))
     bins = [{'id': int(b['id']), 'x': _finite(b['x'], 'bin x'), 'y': _finite(b['y'], 'bin y'), 'liquidity': _finite(b['x'], 'bin x') * price(c, int(b['id'])) + _finite(b['y'], 'bin y')} for b in request.get('positionBins') or []]
     pf = {'x': _finite(request.get('pendingFeeX', 0.0), 'pendingFeeX'), 'y': _finite(request.get('pendingFeeY', 0.0), 'pendingFeeY')}
-    s: dict[str, Any] = {'wallet': {'x': x, 'y': y}, 'bins': bins, 'pendingFees': pf, 'feesEarned': {'x': 0.0, 'y': 0.0}, 'rewardsEarned': {'x': 0.0, 'y': 0.0}, 'poolBins': {}, 'claimed': {'x': 0.0, 'y': 0.0}, 'fills': [], 'marks': [], 'market': None, 'history': [], 'baseline': {'x': 0.0, 'y': 0.0}, 'initialNav': 0.0, 'externalFlows': 0.0, 'cost': 0.0, 'turnover': 0.0, 'rebalances': 0, 'receipts': [], 'pending': None, 'lastActionTime': -1000000000000.0, 'curve': [], 'seen': set(), 'lastTime': -1, 'quality': [], 'status': 'OPEN' if bins else 'FLAT', 'decisions': [], 'allowDispose': request.get('allowDispose') is True, 'pool': request.get('pool'), 'goal': request.get('goal', 'balanced'), 'riskLog': [], 'rebalanceTurnover': 0.0, '_markCursor': 0}
+    s: dict[str, Any] = {'wallet': {'x': x, 'y': y}, 'bins': bins, 'pendingFees': pf, 'feesEarned': {'x': 0.0, 'y': 0.0}, 'rewardsEarned': {'x': 0.0, 'y': 0.0}, 'poolBins': {}, 'claimed': {'x': 0.0, 'y': 0.0}, 'fills': [], 'marks': [], 'market': None, 'history': [], '_bleedBuckets': [], 'baseline': {'x': 0.0, 'y': 0.0}, 'initialNav': 0.0, 'externalFlows': 0.0, 'cost': 0.0, 'turnover': 0.0, 'rebalances': 0, 'receipts': [], 'pending': None, 'lastActionTime': -1000000000000.0, 'curve': [], 'seen': set(), 'lastTime': -1, 'quality': [], 'status': 'OPEN' if bins else 'FLAT', 'decisions': [], 'allowDispose': request.get('allowDispose') is True, 'pool': request.get('pool'), 'goal': request.get('goal', 'balanced'), 'riskLog': [], 'rebalanceTurnover': 0.0, '_markCursor': 0}
     s['baseline'] = balances(s); s['initialNav'] = nav(s, p); return s
 def mature(s: dict[str, Any], c: dict[str, Any], m: dict[str, Any]) -> None:
     if not m['ref']['valid']:
@@ -232,6 +259,12 @@ def classify(s: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
                 ph = (full_h[idx_h].get('ref') or {}).get('price')
                 if _is_finite_num(ph) and ph > peak_p:
                     peak_p = float(ph)
+            bleed_buckets = s.get('_bleedBuckets')
+            if isinstance(bleed_buckets, list):
+                for b in bleed_buckets:
+                    b_min, b_maxp = (b.get('min'), b.get('maxP'))
+                    if _is_finite_num(b_min) and _is_finite_num(b_maxp) and (t_now_h - b_min * 60.0 <= 1800.0) and (b_maxp > peak_p):
+                        peak_p = float(b_maxp)
             bleed_th = max(0.065, min(0.14, max(2.6 * c['trendLogReturnThreshold'], 8.0 * (c['binStepBps'] / 10000.0))))
             if peak_p > p_now_h and math.log(p_now_h / peak_p) < -bleed_th:
                 bleed_stress = True; flags.append('SLOW_BLEED_STRESS')
@@ -343,18 +376,48 @@ def _weights_tuple(n: int, shape: str, alpha: float, skew: float) -> tuple[float
         weights(n, shape, alpha, skew)
     return _WEIGHTS_CACHE[key]
 def _exact_human(raw_i: int, decimals: int) -> float:
+    if isinstance(decimals, bool) or not isinstance(decimals, int) or not 0 <= decimals <= 18:
+        raise LedgerError('INVALID_RESEARCH_AMOUNT')
     if raw_i <= 0:
         return 0.0
-    v = raw_i / 10 ** decimals; return math.nextafter(v, math.inf) if scaled_float(v, decimals) < raw_i else v
+    v = raw_i / 10 ** decimals
+    while math.isfinite(v):
+        try:
+            chk = scaled_float(v, decimals)
+        except LedgerError:
+            return v
+        if chk >= raw_i:
+            return v
+        v = math.nextafter(v, math.inf)
+    return v
 def _snap_active_bin_integer(act_x: float, act_y: float, raw_info: dict[str, Any]) -> tuple[float, float]:
-    xr, yr, dx, dy = (int(raw_info['xRaw']), int(raw_info['yRaw']), int(raw_info['decimalsX']), int(raw_info['decimalsY'])); sx, sy = (10 ** dx, 10 ** dy)
+    xr, yr, dx, dy = (int(raw_info['xRaw']), int(raw_info['yRaw']), int(raw_info['decimalsX']), int(raw_info['decimalsY']))
+    if not (0 <= dx <= 18 and 0 <= dy <= 18):
+        raise LedgerError('INVALID_RESEARCH_AMOUNT')
     if xr <= 0 and yr <= 0:
         return (0.0, 0.0)
     if xr == 0:
-        dy_i = int(math.floor(max(0.0, act_y) * sy)); return (0.0, _exact_human(dy_i, dy) if dy_i > 0 else 0.0)
+        if not _is_finite_num(act_y) or act_y <= 0.0:
+            return (0.0, 0.0)
+        try:
+            dy_i = scaled_float(float(act_y), dy)
+        except LedgerError:
+            return (0.0, 0.0)
+        return (0.0, _exact_human(dy_i, dy) if dy_i > 0 else 0.0)
     if yr == 0:
-        dx_i = int(math.floor(max(0.0, act_x) * sx)); return (_exact_human(dx_i, dx) if dx_i > 0 else 0.0, 0.0)
-    dx_lim, dy_lim = (int(math.floor(max(0.0, act_x) * sx)), int(math.floor(max(0.0, act_y) * sy)))
+        if not _is_finite_num(act_x) or act_x <= 0.0:
+            return (0.0, 0.0)
+        try:
+            dx_i = scaled_float(float(act_x), dx)
+        except LedgerError:
+            return (0.0, 0.0)
+        return (_exact_human(dx_i, dx) if dx_i > 0 else 0.0, 0.0)
+    if not (_is_finite_num(act_x) and _is_finite_num(act_y) and act_x > 0.0 and act_y > 0.0):
+        return (0.0, 0.0)
+    try:
+        dx_lim, dy_lim = (scaled_float(float(act_x), dx), scaled_float(float(act_y), dy))
+    except LedgerError:
+        return (0.0, 0.0)
     if dx_lim <= 0 or dy_lim <= 0:
         return (0.0, 0.0)
     if dx_lim * yr <= dy_lim * xr:
@@ -363,7 +426,11 @@ def _snap_active_bin_integer(act_x: float, act_y: float, raw_info: dict[str, Any
         dy_i, dx_i = (dy_lim, min(dx_lim, (dy_lim * xr + yr // 2) // yr))
     if dx_i <= 0 or dy_i <= 0 or abs(dx_i * yr - dy_i * xr) > max(xr, yr):
         return (0.0, 0.0)
-    hx, hy = (_exact_human(dx_i, dx), _exact_human(dy_i, dy)); rx, ry = (scaled_float(hx, dx), scaled_float(hy, dy))
+    hx, hy = (_exact_human(dx_i, dx), _exact_human(dy_i, dy))
+    try:
+        rx, ry = (scaled_float(hx, dx), scaled_float(hy, dy))
+    except LedgerError:
+        return (0.0, 0.0)
     return (0.0, 0.0) if rx <= 0 or ry <= 0 or abs(rx * yr - ry * xr) > max(xr, yr) else (hx, hy)
 def _cap_bins_to_pool_liquidity(bins: list[dict[str, Any]], pool_bins: dict[int, float], c: dict[str, Any], mid: int, active_bin_raw: dict[str, Any] | None=None, blocked_bins: set[int] | None=None) -> list[dict[str, Any]]:
     if not bins or not pool_bins:
@@ -601,7 +668,19 @@ def event(s: dict[str, Any], c: dict[str, Any], e: dict[str, Any], record_risk: 
             s['riskLog'].append({'t': e['t'], 'event': eid, **r})
     return fill_res
 def _clone_state_for_sim(s: dict[str, Any], history_keep: int=64, *, lightweight: bool=False) -> dict[str, Any]:
-    return {'wallet': dict(s['wallet']), 'bins': [dict(b) for b in s['bins']], 'pendingFees': dict(s['pendingFees']), 'feesEarned': dict(s['feesEarned']), 'rewardsEarned': dict(s['rewardsEarned']), 'poolBins': s['poolBins'], 'claimed': dict(s['claimed']), 'fills': [] if lightweight else [dict(f) for f in s['fills']], 'marks': [] if lightweight else list(s['marks']), 'market': s['market'], 'history': [] if lightweight else s['history'][-history_keep:], 'baseline': dict(s['baseline']), 'initialNav': s['initialNav'], 'externalFlows': s['externalFlows'], 'cost': s['cost'], 'turnover': s['turnover'], 'rebalances': s['rebalances'], 'receipts': [] if lightweight else list(s['receipts']), 'pending': None if s.get('pending') is None else copy.deepcopy(s['pending']), 'lastActionTime': s['lastActionTime'], 'curve': [], 'seen': set() if lightweight else set(s.get('seen') or ()), 'lastTime': s['lastTime'], 'quality': [] if lightweight else list(s['quality']), 'status': s['status'], 'decisions': s['decisions'], 'allowDispose': s['allowDispose'], 'pool': s['pool'], 'goal': s['goal'], 'riskLog': [], 'rebalanceTurnover': s['rebalanceTurnover'], 'lastRegime': s.get('lastRegime'), 'proxyMarkout': s.get('proxyMarkout'), '_markCursor': s.get('_markCursor', 0)}
+    if lightweight:
+        cloned_hist = []
+    else:
+        raw_hist = s['history']
+        lt = s.get('lastTime')
+        if _is_finite_num(lt) and len(raw_hist) > history_keep:
+            cutoff_t = float(lt) - 1800.0
+            h_1800 = [h for h in raw_hist if not _is_finite_num(h.get('t')) or float(h['t']) >= cutoff_t]
+            cloned_hist = h_1800 if len(h_1800) >= history_keep else raw_hist[-history_keep:]
+        else:
+            cloned_hist = raw_hist[-history_keep:] if history_keep > 0 else []
+    bleed_buckets = [dict(b) for b in s['_bleedBuckets']] if isinstance(s.get('_bleedBuckets'), list) else []
+    return {'wallet': dict(s['wallet']), 'bins': [dict(b) for b in s['bins']], 'pendingFees': dict(s['pendingFees']), 'feesEarned': dict(s['feesEarned']), 'rewardsEarned': dict(s['rewardsEarned']), 'poolBins': s['poolBins'], 'claimed': dict(s['claimed']), 'fills': [] if lightweight else [dict(f) for f in s['fills']], 'marks': [] if lightweight else list(s['marks']), 'market': s['market'], 'history': cloned_hist, '_bleedBuckets': bleed_buckets, 'baseline': dict(s['baseline']), 'initialNav': s['initialNav'], 'externalFlows': s['externalFlows'], 'cost': s['cost'], 'turnover': s['turnover'], 'rebalances': s['rebalances'], 'receipts': [] if lightweight else list(s['receipts']), 'pending': None if s.get('pending') is None else copy.deepcopy(s['pending']), 'lastActionTime': s['lastActionTime'], 'curve': [], 'seen': set() if lightweight else set(s.get('seen') or ()), 'lastTime': s['lastTime'], 'quality': [] if lightweight else list(s['quality']), 'status': s['status'], 'decisions': s['decisions'], 'allowDispose': s['allowDispose'], 'pool': s['pool'], 'goal': s['goal'], 'riskLog': [], 'rebalanceTurnover': s['rebalanceTurnover'], 'lastRegime': s.get('lastRegime'), 'proxyMarkout': s.get('proxyMarkout'), '_markCursor': s.get('_markCursor', 0)}
 def execute_pending(s: dict[str, Any], c: dict[str, Any], t: float, record_curve: bool=True, *, pre_regime: dict[str, Any] | None=None) -> None:
     op = s.get('pending')
     if not op:
@@ -611,7 +690,8 @@ def execute_pending(s: dict[str, Any], c: dict[str, Any], t: float, record_curve
     if t < op['due']:
         return
     s['pending'] = None
-    trial = _clone_state_for_sim(s, history_keep=0 if pre_regime is not None else max(c['regimeLookback'], 64), lightweight=pre_regime is not None)
+    need_cls = pre_regime is None or bool(op['action'].get('acquireSol'))
+    trial = _clone_state_for_sim(s, history_keep=max(c['regimeLookback'], 64) if need_cls else 0, lightweight=not need_cls)
     trial['pending'] = None
     try:
         res = apply_action(trial, c, op['action'], t, op['options'])
@@ -734,9 +814,11 @@ def empirical_forecast(s: dict[str, Any], c: dict[str, Any], empirical_bin_paths
     if not empirical_bin_paths:
         return forecast(s, c)
     m, lut = (s['market'], _get_price_lut(c))
+    is_paper = m.get('paperTargetMode', True) is True
     mid, steps, fee_mult = (bin_id(c, m['ref']['price']), c['forecastSteps'], c['feeBps'] / 10000.0 * (1.0 - c['protocolShare']))
     fw = m.get('flowWindowSeconds') if _is_finite_num(m.get('flowWindowSeconds')) and m['flowWindowSeconds'] > 0 else None
-    step_vol = _finite(m['flowSol'], 'forecast observed flow') * (c['forecastHorizonSeconds'] / steps) / fw if fw and _is_finite_num(m.get('flowSol')) else 0.0
+    h_scale = (2.0 * fw / max(2.0 * fw, c['forecastHorizonSeconds'])) ** (0.08 if c['binStepBps'] <= 30 else 0.3) * (0.8 if c['binStepBps'] <= 30 else 0.62) if is_paper and fw else 1.0
+    step_vol = _finite(m['flowSol'], 'forecast observed flow') * (c['forecastHorizonSeconds'] / steps) / fw * h_scale if fw and _is_finite_num(m.get('flowSol')) else 0.0
     step1_regime_cache: dict[tuple[float, float], dict[str, Any]] = {}; out = []
     for j, path in enumerate(empirical_bin_paths):
         evs: list[dict[str, Any]] = []; mv = 0.0
@@ -914,7 +996,10 @@ def evaluate(s: dict[str, Any], c: dict[str, Any], action: dict[str, Any], scena
         exp_fee = sum((a['fee'] * wi for a, wi in zip(out, norm_w))); exp_cost = sum((a['cost'] * wi for a, wi in zip(out, norm_w)))
         tail, alpha_cvar, term_cvar = (cvar([a['loss'] for a in out], c['beta'], norm_w), cvar([a['alphaLoss'] for a in out], c['beta'], norm_w), cvar([a['terminalLoss'] for a in out], c['beta'], norm_w))
         inv_pen = sum(((a['ratio'] - c['targetRatio']) ** 2 * wi for a, wi in zip(out, norm_w)))
-        return {'action': action, 'feasible': True, 'utility': exp_alpha - c['lambda'] * alpha_cvar - c['kappaSol'] * inv_pen, 'expectedPnl': exp_pnl, 'expectedAlpha': exp_alpha, 'expectedFee': exp_fee, 'expectedOperationCost': exp_cost, 'cvar': tail, 'alphaCvar': alpha_cvar, 'terminalCvar': term_cvar, 'allocation': [{'id': b['id'], 'x': b['x'], 'y': b['y'], 'liquidity': b['liquidity']} for b in start['bins']], 'scenarios': out, 'risk': rr}
+        utility = exp_alpha - c['lambda'] * alpha_cvar - c['kappaSol'] * inv_pen
+        if not all((math.isfinite(val) for val in (utility, exp_pnl, exp_alpha, exp_fee, exp_cost, tail, alpha_cvar, term_cvar, inv_pen))):
+            raise ValueError('SCENARIO_NUMERIC_INVALID')
+        return {'action': action, 'feasible': True, 'utility': utility, 'expectedPnl': exp_pnl, 'expectedAlpha': exp_alpha, 'expectedFee': exp_fee, 'expectedOperationCost': exp_cost, 'cvar': tail, 'alphaCvar': alpha_cvar, 'terminalCvar': term_cvar, 'allocation': [{'id': b['id'], 'x': b['x'], 'y': b['y'], 'liquidity': b['liquidity']} for b in start['bins']], 'scenarios': out, 'risk': rr}
     except Exception as err:
         return {'action': action, 'feasible': False, 'reason': str(err)}
 def compare_with_hold(candidate: dict[str, Any], hold: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
@@ -1005,7 +1090,7 @@ def decide(s: dict[str, Any], c: dict[str, Any], mode: str='adaptive', allow_acq
         if p_cache_key is not None:
             _STATIC_PLAN_CACHE[p_cache_key] = (plans, unique_plans, plan_to_u)
     can_batch = use_c_fc or (_use_c and bool(sc) and all((scen.get('_compiled') and scen['_compiled'][0][0] == 0 for scen in sc)) and (eval_c['executionDelaySeconds'] >= 0) and (eval_c['executionDelaySeconds'] == 0 or all((scen['_compiled'][0][1] - s['lastTime'] >= eval_c['executionDelaySeconds'] for scen in sc))))
-    u_results = evaluate_plans_c(s, eval_c, unique_plans, sc, g, pre_fn, lut=_get_price_lut(eval_c), weights_fn=_weights_tuple, fallback_eval_fn=evaluate, classify_fn=classify, market_admission_fn=market_admission, c_alloc_ctx=_c_alloc_ctx, compact_candidates=_compact_candidates, c_paper_forecast=use_c_fc, plan_cache_key=p_cache_key) if can_batch else None
+    u_results = evaluate_plans_c(s, eval_c, unique_plans, sc, g, pre_fn, lut=_get_price_lut(eval_c), weights_fn=_weights_tuple, fallback_eval_fn=evaluate, classify_fn=classify, market_admission_fn=market_admission, c_alloc_ctx=_c_alloc_ctx, compact_candidates=_compact_candidates, c_paper_forecast=use_c_fc, plan_cache_key=p_cache_key, forecast_fn=lambda st, cf: forecast(st, cf, pre_regime=g)) if can_batch else None
     if u_results is None:
         if not sc:
             sc = forecast(s, eval_c, pre_regime=g)
@@ -1066,9 +1151,11 @@ class ReplayResult:
     warnings: list[str] = field(default_factory=list)
 def _get_segment_precomp(segment: PoolSegment, snaps: list[PoolSnapshot], base_c: dict[str, Any], hor_sec: int, f_steps: int) -> dict[str, Any]:
     key = (id(segment), len(snaps), int(base_c['markoutSeconds']), hor_sec * 1000 + f_steps if len(snaps) >= 150 else 0)
-    cached = _SEG_PRECOMP_CACHE.get(key)
-    if cached is not None and cached.get('_first_slot') == snaps[0].slot and (cached.get('_last_slot') == snaps[-1].slot):
-        return cached
+    with _SEG_PRECOMP_LOCK:
+        cached = _SEG_PRECOMP_CACHE.get(key)
+        if cached is not None and cached.get('_first_slot') == snaps[0].slot and (cached.get('_last_slot') == snaps[-1].slot):
+            _SEG_PRECOMP_CACHE.move_to_end(key)
+            return cached
     lut, dx, dy = (_get_price_lut(base_c), segment.decimals_x, segment.decimals_y)
     sx, sy, mk_sec, max_age = (10.0 ** dx, 10.0 ** dy, int(base_c['markoutSeconds']), int(base_c['maxReferenceAge']))
     pool_bins_list, act_ratios, act_raws, act_allowed = ([], [], [], [])
@@ -1126,10 +1213,13 @@ def _get_segment_precomp(segment: PoolSegment, snaps: list[PoolSnapshot], base_c
                 fl = 1 | (2 if 0 <= xr_k <= U64_MAX and 0 <= yr_k <= U64_MAX and (0 < sr_k < 1 << 128) and (pr_k > 0) else 0) | (4 if bs_k.array_version in (2, 3) and (not bs_k.has_active_orders) else 0)
                 r_bins[off_k] = (xr_k if 0 <= xr_k <= U64_MAX else 0, yr_k if 0 <= yr_k <= U64_MAX else 0, sr_k & U64_MAX, sr_k >> 64 & U64_MAX, fl)
         c_snap_arrays.append((int(bool(pb_cur)), b_id0, 257 if pb_cur else 0, p_ext, p_blk, r_bins))
-    res = {'cSnapArrays': c_snap_arrays, 'forecastCache': {}, '_first_slot': snaps[0].slot, '_last_slot': snaps[-1].slot, 'poolBins': pool_bins_list, 'actRatios': act_ratios, 'actRaws': act_raws, 'actAllowed': act_allowed, 'blockedLists': blocked_lists, 'blockedSets': blocked_sets, 'proxyMarks': proxy_marks, 'empPaths': emp_paths_list}
-    if len(_SEG_PRECOMP_CACHE) >= 64:
-        _SEG_PRECOMP_CACHE.clear()
-    _SEG_PRECOMP_CACHE[key] = res; return res
+    res = {'cSnapArrays': c_snap_arrays, 'forecastCache': _BoundedOrderedDict(2048), '_first_slot': snaps[0].slot, '_last_slot': snaps[-1].slot, 'poolBins': pool_bins_list, 'actRatios': act_ratios, 'actRaws': act_raws, 'actAllowed': act_allowed, 'blockedLists': blocked_lists, 'blockedSets': blocked_sets, 'proxyMarks': proxy_marks, 'empPaths': emp_paths_list}
+    with _SEG_PRECOMP_LOCK:
+        _SEG_PRECOMP_CACHE[key] = res
+        _SEG_PRECOMP_CACHE.move_to_end(key)
+        while len(_SEG_PRECOMP_CACHE) > _SEG_PRECOMP_MAX:
+            _SEG_PRECOMP_CACHE.popitem(last=False)
+    return res
 def replay_segment_exact(segment: PoolSegment, cfg_overrides: dict[str, Any] | None=None, mode: str='adaptive', initial_quote_y: float=10.0, entry: str='holding', forecast_fn: Callable[[dict[str, Any], dict[str, Any]], list[dict[str, Any]]] | None=None, record_steps: bool=True) -> ReplayResult:
     snaps = [s for s in segment.snapshots if s.price_human is not None and s.price_human > 0]
     if len(snaps) < 2:
@@ -1151,11 +1241,11 @@ def replay_segment_exact(segment: PoolSegment, cfg_overrides: dict[str, Any] | N
     action_counts: Counter[str] = Counter(); rejection_counts: Counter[str] = Counter(); regime_counts: Counter[str] = Counter()
     step_logs: list[dict[str, Any]] = []; in_range_steps = active_lp_steps = risk_breaches = 0; static_attempted = False
     pending_intent: dict[str, Any] | None = None; forecast_vs_realized: list[tuple[float, float]] = []
-    open_forecast_q: list[tuple[int, float, float]] = []; hist_cap = max(int(c['regimeLookback']) + 4, 160); prev_snap = first
+    open_forecast_q: list[tuple[int, float, float]] = []; min_hist_keep = max(int(c['regimeLookback']), 64); prev_snap = first
     for idx, snap in enumerate(snaps):
         p = float(snap.price_human)
         if idx > 0:
-            ledger.update_on_snapshot(prev_snap.bins, snap.bins)
+            ledger.update_on_snapshot(prev_snap.bins, snap.bins, active_id=snap.active_id)
         marks = ledger.mark_values(p)
         if ledger.is_open:
             active_lp_steps += 1
@@ -1166,14 +1256,34 @@ def replay_segment_exact(segment: PoolSegment, cfg_overrides: dict[str, Any] | N
         pfx_h, pfy_h = (raw_to_human(ledger.pending_fee_x_raw, dx), raw_to_human(ledger.pending_fee_y_raw, dy))
         cfx_h, cfy_h = (raw_to_human(ledger.claimed_fee_x_raw, dx), raw_to_human(ledger.claimed_fee_y_raw, dy))
         model.update({'wallet': {'x': wx_h, 'y': wy_h}, 'pendingFees': {'x': pfx_h, 'y': pfy_h}, 'claimed': {'x': cfx_h, 'y': cfy_h}, 'feesEarned': {'x': cfx_h + pfx_h, 'y': cfy_h + pfy_h}, 'cost': raw_to_human(ledger.cost_y_raw, dy), 'rebalanceTurnover': raw_to_human(ledger.turnover_y_raw, dy), 'rebalances': ledger.rebalances, 'lastActionTime': ledger.last_action_time, 'poolBins': pre['poolBins'][idx], 'lastTime': snap.t})
-        mbins = [{'id': bid, 'x': (bx := raw_to_human(sh * b.amount_x_raw // b.liquidity_supply_raw, dx)), 'y': (by := raw_to_human(sh * b.amount_y_raw // b.liquidity_supply_raw, dy)), 'liquidity': bx * _fast_price(step_cfg, lut, bid) + by} for bid, sh in ledger.shares if (b := snap.bins.get(bid)) and b.liquidity_supply_raw > 0]
+        mbins = []
+        for bid, _sh in ledger.shares:
+            px_i, py_i = ledger.bin_principals.get(bid, (0, 0))
+            bx, by = (raw_to_human(px_i, dx), raw_to_human(py_i, dy))
+            mbins.append({'id': bid, 'x': bx, 'y': by, 'liquidity': bx * _fast_price(step_cfg, lut, bid) + by})
         model['bins'], model['status'] = (mbins, 'OPEN' if mbins else 'FLAT'); ed = snap.exit_depth_y if snap.exit_depth_y is not None else 0.0
         ref = {'valid': True, 'price': p, 'depth': float(ed), 'pools': [snap.pool], 'basis': 'TARGET_POOL', 'confidence': 'LOW', 'divergence': None, 'referenceDivergent': False, 'expiresAt': snap.t + step_cfg['maxReferenceAge']} if ed >= 0.0 else {'valid': False, 'reason': 'REFERENCE_UNAVAILABLE'}
         model['market'] = {'type': 'MARKET', 'id': f'snap:{snap.slot}', 't': snap.t, 'pool': snap.pool, 'references': [], 'paperTargetMode': True, 'targetReference': {'pool': snap.pool, 'price': p, 'depth': ed, 'basis': 'TARGET_BIN_SNAPSHOT', 'observedAt': snap.t, 'availableAt': snap.t}, 'exitDepth': snap.exit_depth_y, 'activeBinRatio': pre['actRatios'][idx], 'activeBinRaw': pre['actRaws'][idx], 'activeBinAllowed': pre['actAllowed'][idx], 'blockedBins': pre['blockedLists'][idx], 'blockedBinsSet': pre['blockedSets'][idx], 'empiricalBinPaths': pre['empPaths'][idx], 'proxyMarkout': pre['proxyMarks'][idx], 'tokenSafe': None, 'holderShare': None, 'holderOutflow': None, 'buyImbalance': snap.buy_imbalance, 'flowSol': snap.flow_y, 'flowWindowSeconds': snap.flow_window_seconds, 'ref': ref}
         if ref['valid']:
-            model['history'].append(model['market'])
-            if len(model['history']) > hist_cap:
-                model['history'] = model['history'][-hist_cap:]
+            hist = model['history']
+            hist.append(model['market'])
+            if len(hist) > min_hist_keep:
+                cutoff_t = float(snap.t) - 1800.0
+                cut_idx = 0
+                max_cut = len(hist) - min_hist_keep
+                while cut_idx < max_cut and (float(hist[cut_idx]['t']) if hist[cut_idx].get('t') is not None else float(snap.t)) < cutoff_t:
+                    cut_idx += 1
+                if cut_idx > 0:
+                    model['history'] = hist[cut_idx:]
+            if _is_finite_num(snap.t) and _is_finite_num(p) and p > 0:
+                min_bucket = int(math.floor(float(snap.t) / 60.0))
+                buckets = model.setdefault('_bleedBuckets', [])
+                if not buckets or buckets[-1]['min'] != min_bucket:
+                    buckets.append({'min': min_bucket, 'maxP': p})
+                elif p > buckets[-1]['maxP']:
+                    buckets[-1]['maxP'] = p
+                while buckets and min_bucket - buckets[0]['min'] > 31:
+                    buckets.pop(0)
         if open_forecast_q:
             rem_q = []
             for dt_due, pred_f, base_f in open_forecast_q:
@@ -1193,6 +1303,8 @@ def replay_segment_exact(segment: PoolSegment, cfg_overrides: dict[str, Any] | N
         avail_wx = ledger.wallet_x_raw + (ledger.principal_x_raw + ledger.pending_fee_x_raw if ledger.is_open else 0)
         avail_wy = ledger.wallet_y_raw + (ledger.principal_y_raw + ledger.pending_fee_y_raw if ledger.is_open else 0)
         sbins, aid = (snap.bins, snap.active_id); bin_check_memo: dict[tuple[int, float, float], tuple[str | None, int, int]] = {}
+        active_bin_obj = sbins.get(aid)
+        active_pq = active_bin_obj.price_q64_raw if active_bin_obj is not None and active_bin_obj.price_q64_raw > 0 else max(1, int(round(p * (10.0 ** (dy - dx)) * (1 << 64))))
         def _fast_check_alloc(row: dict[str, Any]) -> str | None:
             alloc = row.get('allocation') or []
             if not alloc:
@@ -1254,7 +1366,7 @@ def replay_segment_exact(segment: PoolSegment, cfg_overrides: dict[str, Any] | N
                 if ev.get('feasible'):
                     if (err := _fast_check_alloc(ev)) is None:
                         try:
-                            ledger.apply_action('OPEN', sbins, aid, sbins[aid].price_q64_raw, snap.t, step_cfg['operationCostSol'], step_cfg['minSolReserve'], step_cfg['maxBinShare'], step_cfg['maxRebalances'], step_cfg['maxTurnoverSol'], planned_bins=ev['allocation'])
+                            ledger.apply_action('OPEN', sbins, aid, active_pq, snap.t, step_cfg['operationCostSol'], step_cfg['minSolReserve'], step_cfg['maxBinShare'], step_cfg['maxRebalances'], step_cfg['maxTurnoverSol'], planned_bins=ev['allocation'])
                             chosen_action, chosen_reason = (cand, 'FIXED_BENCHMARK_OPEN')
                         except LedgerError as exc:
                             rejection_counts[str(exc)] += 1; chosen_reason = str(exc)
@@ -1265,13 +1377,13 @@ def replay_segment_exact(segment: PoolSegment, cfg_overrides: dict[str, Any] | N
         elif (g['regime'] == 'STRESS' or 'HOLDER_CONCENTRATION' in g['flags'] or rr['violations']) and ledger.is_open:
             pending_intent = None
             try:
-                ledger.apply_action('REMOVE_AND_HOLD', sbins, aid, sbins[aid].price_q64_raw, snap.t, step_cfg['operationCostSol'], step_cfg['minSolReserve'], step_cfg['maxBinShare'], step_cfg['maxRebalances'], step_cfg['maxTurnoverSol'])
+                ledger.apply_action('REMOVE_AND_HOLD', sbins, aid, active_pq, snap.t, step_cfg['operationCostSol'], step_cfg['minSolReserve'], step_cfg['maxBinShare'], step_cfg['maxRebalances'], step_cfg['maxTurnoverSol'])
                 chosen_action, chosen_reason = ({'type': 'REMOVE_AND_HOLD'}, 'HARD_RISK_OVERRIDE')
             except LedgerError as exc:
                 rejection_counts[str(exc)] += 1
         else:
             csa = pre['cSnapArrays'][idx]
-            c_ctx = {'hasPb': csa[0], 'baseId': csa[1], 'poolLen': csa[2], 'poolExt': csa[3], 'poolBlocked': csa[4], 'rawBins': csa[5], 'aid': aid, 'dx': dx, 'dy': dy, 'allocParams': np.array([avail_wx, avail_wy, res_raw, cost_raw, cap_raw], dtype=np.uint64)}
+            c_ctx = {'hasPb': csa[0], 'baseId': csa[1], 'poolLen': csa[2], 'poolExt': csa[3], 'poolBlocked': csa[4], 'rawBins': csa[5], 'aid': aid, 'dx': dx, 'dy': dy, 'allocParams': np.array([avail_wx & U64_MAX, avail_wx >> 64 & U64_MAX, avail_wy & U64_MAX, avail_wy >> 64 & U64_MAX, res_raw, cost_raw, cap_raw], dtype=np.uint64)}
             dec = decide(model, step_cfg, mode='adaptive', allow_acquire_sol=False, forecast_fn=forecast_fn, allocation_filter=_fast_check_alloc, skip_reposition_on_cooldown=True, precomputed_regime=g, precomputed_risk=rr, _c_alloc_ctx=c_ctx, _compact_candidates=True, _forecast_cache=(pre['forecastCache'], idx))
             chosen_reason = str(dec.get('reason', ''))
             for cand in dec.get('candidates', ()):
@@ -1283,7 +1395,7 @@ def replay_segment_exact(segment: PoolSegment, cfg_overrides: dict[str, Any] | N
                 if delay <= 0 or (pending_intent is not None and pending_intent['type'] == atype and (snap.slot > pending_intent['slot']) and (snap.t >= pending_intent['t'] + delay)):
                     pending_intent = None; sel = dec.get('selected') or {}
                     try:
-                        ledger.apply_action(atype, sbins, aid, sbins[aid].price_q64_raw, snap.t, step_cfg['operationCostSol'], step_cfg['minSolReserve'], step_cfg['maxBinShare'], step_cfg['maxRebalances'], step_cfg['maxTurnoverSol'], planned_bins=sel.get('allocation'), reduce_fraction=float(act.get('fraction', 0.5)))
+                        ledger.apply_action(atype, sbins, aid, active_pq, snap.t, step_cfg['operationCostSol'], step_cfg['minSolReserve'], step_cfg['maxBinShare'], step_cfg['maxRebalances'], step_cfg['maxTurnoverSol'], planned_bins=sel.get('allocation'), reduce_fraction=float(act.get('fraction', 0.5)))
                         chosen_action = act
                         if (pred_f := sel.get('expectedFee')) is not None and atype in ('OPEN', 'REPOSITION'):
                             open_forecast_q.append((snap.t + int(dec.get('effectiveHorizonSeconds') or step_cfg['forecastHorizonSeconds']), float(pred_f), marks['gross_fee_y']))

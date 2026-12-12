@@ -12,7 +12,7 @@ export const DLMM_PROGRAM_ID=PROGRAM.toBase58();
 const ixDisc=name=>createHash('sha256').update(`global:${name}`).digest().subarray(0,8); const DISC=Object.freeze({
   swap:ixDisc('swap'),swap2:ixDisc('swap2'),initialize_position:ixDisc('initialize_position'),
   add_liquidity_by_weight:ixDisc('add_liquidity_by_weight'),add_liquidity_by_weight2:ixDisc('add_liquidity_by_weight2'),add_liquidity_one_side:ixDisc('add_liquidity_one_side'),
-  remove_liquidity_by_range:ixDisc('remove_liquidity_by_range'),remove_liquidity_by_range2:ixDisc('remove_liquidity_by_range2'),claim_fee:ixDisc('claim_fee'),claim_fee2:ixDisc('claim_fee2'),close_position:ixDisc('close_position') });
+  remove_liquidity_by_range:ixDisc('remove_liquidity_by_range'),remove_liquidity_by_range2:ixDisc('remove_liquidity_by_range2'),claim_fee:ixDisc('claim_fee'),claim_fee2:ixDisc('claim_fee2'),close_position:ixDisc('close_position'),close_position2:ixDisc('close_position2') });
 const sha256Hex=b=>createHash('sha256').update(b).digest('hex');
 const curvePubkey=s=>Keypair.fromSeed(createHash('sha256').update(s).digest().subarray(0,32)).publicKey;
 const DEFAULT_DRY_RUN_WALLET=curvePubkey('shadow-cockpit:dry-run-trader:v1');
@@ -99,8 +99,10 @@ export function buildSpotSwapXray({market,walletAddress,side,amountInRaw,minAmou
   return {...env,kind:'SPOT_SWAP',traderPubkey:ctx.user.toBase58(),walletSource:ctx.walletSource,programId:DLMM_PROGRAM_ID,computeProgramId:COMPUTE_PROGRAM_ID};
 }
 function lpCommonKeys(ctx,positionKey,spanArrays,market){
-  const lower=spanArrays[0],upper=spanArrays[spanArrays.length-1],extra=spanArrays.slice(1,-1);
-  const bitmapMeta=bitmapExtensionMeta(ctx.poolKey,spanArrays.map(a=>a.index),market); return [
+  const lower=spanArrays[0];
+  const upper=spanArrays.length===1?{index:lower.index+1,pubkey:deriveBinArray(ctx.poolKey,new BN(lower.index+1),PROGRAM)[0]}:spanArrays[spanArrays.length-1];
+  const extra=spanArrays.slice(1,-1);
+  const bitmapMeta=bitmapExtensionMeta(ctx.poolKey,spanArrays.length===1?[lower.index,upper.index]:spanArrays.map(a=>a.index),market); return [
   {pubkey:positionKey,isSigner:false,isWritable:true,role:'position'}, {pubkey:ctx.poolKey,isSigner:false,isWritable:true,role:'lb_pair'},
   bitmapMeta,
   {pubkey:ctx.userAtaX,isSigner:false,isWritable:true,role:'user_token_x'}, {pubkey:ctx.userAtaY,isSigner:false,isWritable:true,role:'user_token_y'},
@@ -150,6 +152,13 @@ function buildChunkAddInstruction({ctx,market,positionKey,chunkRows,chunkXRaw,ch
     accountsMeta:metaOf(addKeys)
   };
 }
+function tryCompileEnvelope(opts,allowSplit){
+  try{return compileUnsignedEnvelope(opts);}
+  catch(err){
+    if(allowSplit&&err instanceof RangeError&&/overruns/i.test(err.message))return {withinPacketLimit:false};
+    throw err;
+  }
+}
 export function buildLpOpenXray({market,walletAddress,positionId,lowerBinId,upperBinId,amountXRaw,amountYRaw,binRows=[],slippageBps=100}){
   const ctx=poolCtx(market,walletAddress),positionKey=curvePubkey(`shadow-cockpit:position:${positionId??Date.now()}`);
   const sortedRows=binRows.length?[...binRows].sort((a,b)=>a.binId-b.binId).slice(0,70):[{binId:lowerBinId,amountXRaw:String(amountXRaw||'0'),amountYRaw:String(amountYRaw||'0')}];
@@ -175,11 +184,11 @@ export function buildLpOpenXray({market,walletAddress,positionId,lowerBinId,uppe
   });
   const bh=slotBlockhash(market.pool,market.slot),computeUnits=Math.min(1200000,260000+chunks.length*120000);
   let primaryAdds=[...addIxs],overflowAdds=[];
-  let env=compileUnsignedEnvelope({payer:ctx.user,blockhash:bh,slot:market.slot,extraSigners:1,positionRentSol:0.05740608,computeUnits,instructions:[...cuBudgetEntries(computeUnits),initEntry,...primaryAdds]});
+  let env=tryCompileEnvelope({payer:ctx.user,blockhash:bh,slot:market.slot,extraSigners:1,positionRentSol:0.05740608,computeUnits,instructions:[...cuBudgetEntries(computeUnits),initEntry,...primaryAdds]},primaryAdds.length>1);
   while(!env.withinPacketLimit&&primaryAdds.length>1){
     overflowAdds.unshift(primaryAdds.pop());
     const pCu=Math.min(1200000,260000+primaryAdds.length*120000);
-    env=compileUnsignedEnvelope({payer:ctx.user,blockhash:bh,slot:market.slot,extraSigners:1,positionRentSol:0.05740608,computeUnits:pCu,instructions:[...cuBudgetEntries(pCu),initEntry,...primaryAdds]});
+    env=tryCompileEnvelope({payer:ctx.user,blockhash:bh,slot:market.slot,extraSigners:1,positionRentSol:0.05740608,computeUnits:pCu,instructions:[...cuBudgetEntries(pCu),initEntry,...primaryAdds]},primaryAdds.length>1);
   }
   const batchedTransactions=[env],followUpAdds=[];
   let idxOverflow=0;
@@ -187,7 +196,7 @@ export function buildLpOpenXray({market,walletAddress,positionId,lowerBinId,uppe
     const batch=[overflowAdds[idxOverflow++]];
     while(idxOverflow<overflowAdds.length){
       const cand=[...batch,overflowAdds[idxOverflow]],cCu=Math.min(1200000,180000+cand.length*120000);
-      const testEnv=compileUnsignedEnvelope({payer:ctx.user,blockhash:bh,slot:market.slot,extraSigners:0,positionRentSol:0,computeUnits:cCu,instructions:[...cuBudgetEntries(cCu),...cand]});
+      const testEnv=tryCompileEnvelope({payer:ctx.user,blockhash:bh,slot:market.slot,extraSigners:0,positionRentSol:0,computeUnits:cCu,instructions:[...cuBudgetEntries(cCu),...cand]},cand.length>1);
       if(testEnv.withinPacketLimit){batch.push(overflowAdds[idxOverflow++]);}else break;
     }
     const fCu=Math.min(1200000,180000+batch.length*120000);
@@ -234,13 +243,24 @@ export function buildLpCloseXray({market,walletAddress,positionId,lowerBinId,upp
     ixs.push({ix:toIx(claimKeys,DISC.claim_fee),programLabel:'Meteora DLMM',name:'claim_fee',discriminatorHex:DISC.claim_fee.toString('hex'),decodedArgs:{position:positionKey.toBase58()},accountsMeta:metaOf(claimKeys)});
   }
   if(bpsToRemove>=10000){
-    const closeKeys=[
-      {pubkey:positionKey,isSigner:false,isWritable:true,role:'position'}, {pubkey:ctx.poolKey,isSigner:false,isWritable:true,role:'lb_pair'},
-      lowerArr,upperArr,{pubkey:ctx.user,isSigner:true,isWritable:false,role:'sender'},
-      {pubkey:ctx.user,isSigner:false,isWritable:true,role:'rent_receiver'}, {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'},
-      {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'}, ...extraArrays
-    ];
-    ixs.push({ix:toIx(closeKeys,DISC.close_position),programLabel:'Meteora DLMM',name:'close_position',discriminatorHex:DISC.close_position.toString('hex'),decodedArgs:{position:positionKey.toBase58(),rent_refund_sol:0.05740608},accountsMeta:metaOf(closeKeys)});
+    if(ctx.usesToken2022){
+      const close2Keys=[
+        {pubkey:positionKey,isSigner:false,isWritable:true,role:'position'},
+        {pubkey:ctx.user,isSigner:true,isWritable:false,role:'sender'},
+        {pubkey:ctx.user,isSigner:false,isWritable:true,role:'rent_receiver'},
+        {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'},
+        {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'}
+      ];
+      ixs.push({ix:toIx(close2Keys,DISC.close_position2),programLabel:'Meteora DLMM',name:'close_position2',discriminatorHex:DISC.close_position2.toString('hex'),decodedArgs:{position:positionKey.toBase58(),rent_refund_sol:0.05740608,token_2022:true},accountsMeta:metaOf(close2Keys)});
+    }else{
+      const closeKeys=[
+        {pubkey:positionKey,isSigner:false,isWritable:true,role:'position'}, {pubkey:ctx.poolKey,isSigner:false,isWritable:true,role:'lb_pair'},
+        lowerArr,upperArr,{pubkey:ctx.user,isSigner:true,isWritable:false,role:'sender'},
+        {pubkey:ctx.user,isSigner:false,isWritable:true,role:'rent_receiver'}, {pubkey:ctx.eventAuthority,isSigner:false,isWritable:false,role:'event_authority'},
+        {pubkey:PROGRAM,isSigner:false,isWritable:false,role:'program'}, ...extraArrays
+      ];
+      ixs.push({ix:toIx(closeKeys,DISC.close_position),programLabel:'Meteora DLMM',name:'close_position',discriminatorHex:DISC.close_position.toString('hex'),decodedArgs:{position:positionKey.toBase58(),rent_refund_sol:0.05740608},accountsMeta:metaOf(closeKeys)});
+    }
   }
   const env=compileUnsignedEnvelope({payer:ctx.user,blockhash:slotBlockhash(market.pool,market.slot),slot:market.slot,positionRentSol:bpsToRemove>=10000?-0.05740608:0,computeUnits:260000,instructions:ixs});
   return {...env,kind:bpsToRemove===0?'LP_CLAIM':'LP_CLOSE',traderPubkey:ctx.user.toBase58(),positionPubkey:positionKey.toBase58(),walletSource:ctx.walletSource,programId:DLMM_PROGRAM_ID};

@@ -54,6 +54,18 @@ class PipelineE2ETests(unittest.TestCase):
 
             diag = json.loads((run_dir / "ablation_diagnostics.json").read_text())
             self.assertTrue(diag["oracle"]["available"])
+            for req_key in (
+                "oracle",
+                "o01PathModel",
+                "o02RegimeDetection",
+                "o03O05FeeForecast",
+                "o04O06ActionsAndRejections",
+                "o07SwapMarkout",
+                "oosAttribution",
+            ):
+                self.assertIn(req_key, diag)
+            for o01_k in ("empiricalPathCount", "synthetic5PathOosAlphaPct", "empiricalOosAlphaPct", "empiricalGainPct", "realizedHorizonLogVol"):
+                self.assertIn(o01_k, diag["o01PathModel"])
             self.assertIn(res["verdict"]["verdictCode"], ("PARAM_ADAPTATION_FEASIBLE", "ALGORITHM_BOTTLENECK"))
 
     def test_unprofitable_zero_fee_verdict(self) -> None:

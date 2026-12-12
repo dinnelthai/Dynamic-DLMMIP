@@ -12,7 +12,7 @@ if [ -f "$ROOT_DIR/.env.vps" ]; then
   source "$ROOT_DIR/.env.vps"
 fi
 
-VPS_HOST="${VPS_HOST:-root@198.84.126.51}"
+VPS_HOST="${VPS_HOST:-}"
 VPS_PORT="${VPS_PORT:-22}"
 VPS_REMOTE_DIR="${VPS_REMOTE_DIR:-/opt/autoresearch-dlmm}"
 VPS_SERVICE="${VPS_SERVICE:-autoresearch-cockpit.service}"
@@ -30,8 +30,9 @@ Sync autopilot logs (events.jsonl, trades.jsonl, checkpoint.json) and systemd
 journal from the remote VPS into local gitignored storage.
 
 Options:
-  --host USER@HOST        Remote SSH target (default: $VPS_HOST)
+  --host USER@HOST        Remote SSH target (required via --host, VPS_HOST env, or .env.vps)
   --port PORT             SSH port (default: $VPS_PORT)
+  --key PATH              SSH private key path (default: \$HOME/.ssh/id_ed25519)
   --remote-dir PATH       Remote project root (default: $VPS_REMOTE_DIR)
   --service NAME          Remote systemd unit (default: $VPS_SERVICE)
   --dest PATH             Local destination directory (default: $LOCAL_DUMP_DIR)
@@ -42,7 +43,7 @@ Options:
   -h, --help              Show this help message
 
 Environment overrides:
-  VPS_HOST, VPS_PORT, VPS_REMOTE_DIR, VPS_SERVICE, LOCAL_DUMP_DIR, JOURNAL_SINCE
+  VPS_HOST, VPS_PORT, SSH_KEY, VPS_REMOTE_DIR, VPS_SERVICE, LOCAL_DUMP_DIR, JOURNAL_SINCE
   (Can also be placed in .env.vps at repo root.)
 EOF
 }
@@ -51,6 +52,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --host) VPS_HOST="$2"; shift 2 ;;
     --port) VPS_PORT="$2"; shift 2 ;;
+    --key) SSH_KEY="${2:?--key requires a path}"; shift 2 ;;
     --remote-dir) VPS_REMOTE_DIR="$2"; shift 2 ;;
     --service) VPS_SERVICE="$2"; shift 2 ;;
     --dest) LOCAL_DUMP_DIR="$2"; shift 2 ;;
@@ -63,12 +65,26 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ -z "$VPS_HOST" ]; then
+  echo "Error: VPS_HOST is required (--host, environment, or .env.vps)" >&2
+  exit 2
+fi
+
+if [[ -z "$VPS_SERVICE" || "$VPS_SERVICE" == */* || "$VPS_SERVICE" == "." || "$VPS_SERVICE" == ".." ]]; then
+  echo "Error: Invalid service name: $VPS_SERVICE" >&2
+  exit 2
+fi
+
 command -v ssh >/dev/null || { echo "ssh is required" >&2; exit 1; }
 command -v rsync >/dev/null || { echo "rsync is required" >&2; exit 1; }
 
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
 SSH_OPTS=(-i "$SSH_KEY" -p "$VPS_PORT" -o BatchMode=yes -o ConnectTimeout=15)
-SSH_CMD="ssh -i $SSH_KEY -p $VPS_PORT -o BatchMode=yes -o ConnectTimeout=15"
+RSYNC_RSH="ssh"
+for arg in "${SSH_OPTS[@]}"; do
+  [[ "$arg" != *\"* ]] || { echo "Error: SSH option cannot contain double quotes" >&2; exit 2; }
+  RSYNC_RSH+=" \"$arg\""
+done
 
 mkdir -p "$LOCAL_DUMP_DIR/autopilot" "$LOCAL_DUMP_DIR/journal"
 
@@ -77,7 +93,7 @@ RSYNC_ARGS=(-az --partial)
 if [ "$DRY_RUN" -eq 1 ]; then
   RSYNC_ARGS+=(--dry-run -v)
 fi
-rsync "${RSYNC_ARGS[@]}" -e "$SSH_CMD" \
+rsync "${RSYNC_ARGS[@]}" -e "$RSYNC_RSH" \
   "$VPS_HOST:$VPS_REMOTE_DIR/data/autopilot/" \
   "$LOCAL_DUMP_DIR/autopilot/"
 
@@ -90,14 +106,11 @@ if [ "$SKIP_JOURNAL" -eq 0 ]; then
     TMP_JOURNAL="${JOURNAL_OUT}.tmp.$$"
     trap 'rm -f "$TMP_JOURNAL"' EXIT
     if [ -n "$JOURNAL_SINCE" ]; then
-      ssh "${SSH_OPTS[@]}" "$VPS_HOST" \
-        journalctl -u "$VPS_SERVICE" --no-pager -o short-iso --since "$JOURNAL_SINCE" \
-        > "$TMP_JOURNAL"
+      printf -v remote_cmd '%q ' journalctl -u "$VPS_SERVICE" --no-pager -o short-iso --since "$JOURNAL_SINCE"
     else
-      ssh "${SSH_OPTS[@]}" "$VPS_HOST" \
-        journalctl -u "$VPS_SERVICE" --no-pager -o short-iso \
-        > "$TMP_JOURNAL"
+      printf -v remote_cmd '%q ' journalctl -u "$VPS_SERVICE" --no-pager -o short-iso
     fi
+    ssh "${SSH_OPTS[@]}" "$VPS_HOST" "$remote_cmd" > "$TMP_JOURNAL"
     mv "$TMP_JOURNAL" "$JOURNAL_OUT"
     trap - EXIT
   fi
@@ -106,7 +119,8 @@ fi
 if [ "$DRY_RUN" -eq 0 ]; then
   SYNC_TS_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   SYNC_TS_LOCAL="$(date +%Y-%m-%dT%H:%M:%S%z)"
-  SERVICE_STATE="$(ssh "${SSH_OPTS[@]}" "$VPS_HOST" systemctl is-active "$VPS_SERVICE" 2>/dev/null || true)"
+  printf -v status_cmd '%q ' systemctl is-active "$VPS_SERVICE"
+  SERVICE_STATE="$(ssh "${SSH_OPTS[@]}" "$VPS_HOST" "$status_cmd" 2>/dev/null || true)"
   cat > "$LOCAL_DUMP_DIR/LAST_SYNC.txt" <<EOF
 synced_at_utc=$SYNC_TS_UTC
 synced_at_local=$SYNC_TS_LOCAL

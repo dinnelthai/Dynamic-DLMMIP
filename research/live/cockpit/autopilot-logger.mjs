@@ -1,6 +1,43 @@
 import {mkdir,readFile,writeFile,appendFile,rename,stat,open} from 'node:fs/promises';
 import {join} from 'node:path';
 const MAX_LOG_BYTES=20*1024*1024,TAIL_READ_BYTES=512*1024;
+function redactString(str){
+  return String(str)
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"'`]+):([^@\s/"'`]+)@/gi,'$1[REDACTED]:[REDACTED]@')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^@\s/"'`]+)@/gi,'$1[REDACTED]@')
+    .replace(/([?&](?:api[-_]?key|token|key|secret|auth)=)([^&#\s"'`]+)/gi,'$1[REDACTED]')
+    .replace(/(\/v[23]\/)([^/?#\s"'`]+)/gi,'$1[REDACTED]')
+    .replace(/\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{4,})/gi,'$1 [REDACTED]');
+}
+export function redactSecrets(val,seen=new WeakSet()){
+  if(val==null)return val;
+  if(typeof val==='string')return redactString(val);
+  if(typeof val==='number'||typeof val==='boolean')return val;
+  if(typeof val==='bigint')return val.toString();
+  if(val instanceof Date)return val;
+  if(val instanceof Error){
+    if(seen.has(val))return '[Circular]';
+    seen.add(val);
+    try{
+      const out={name:val.name||'Error',message:redactString(val.message||'')};
+      if(val.code!==undefined)out.code=redactSecrets(val.code,seen);
+      if(val.stack)out.stack=redactString(val.stack);
+      if(val.cause!==undefined)out.cause=redactSecrets(val.cause,seen);
+      return out;
+    }finally{seen.delete(val);}
+  }
+  if(typeof val==='object'){
+    if(seen.has(val))return '[Circular]';
+    seen.add(val);
+    try{
+      if(Array.isArray(val))return val.map(v=>redactSecrets(v,seen));
+      const out={};
+      for(const [k,v] of Object.entries(val))out[k]=redactSecrets(v,seen);
+      return out;
+    }finally{seen.delete(val);}
+  }
+  return val;
+}
 export function createAutopilotLogger({dataDir}){
   const baseDir=join(dataDir,'autopilot'); const eventsPath=join(baseDir,'events.jsonl'),eventsPrevPath=join(baseDir,'events.prev.jsonl');
   const tradesPath=join(baseDir,'trades.jsonl'),tradesPrevPath=join(baseDir,'trades.prev.jsonl'); const checkpointPath=join(baseDir,'checkpoint.json');
@@ -10,11 +47,14 @@ export function createAutopilotLogger({dataDir}){
     try{if((await stat(path)).size>MAX_LOG_BYTES)await rename(path,prevPath);}catch{}
   }
   function recordError(code,samplePool=null,detail=null){
-    const key=String(code||'UNKNOWN_ERROR').slice(0,120),cur=errorStats.get(key),now=new Date().toISOString();
+    const rawCode=code instanceof Error?(code.message||String(code)):(code&&typeof code==='object'&&typeof code.message==='string'?code.message:String(code||'UNKNOWN_ERROR'));
+    const key=redactString(rawCode).slice(0,120),cur=errorStats.get(key),now=new Date().toISOString();
+    const safePool=samplePool==null?null:redactSecrets(samplePool);
+    const safeDetail=detail==null?null:redactSecrets(detail);
     if(!cur){
       if(errorStats.size>=128)errorStats.delete(errorStats.keys().next().value);
-      errorStats.set(key,{count:1,firstAt:now,lastAt:now,samplePool,detail});
-    }else{cur.count++;cur.lastAt=now;if(samplePool)cur.samplePool=samplePool;if(detail)cur.detail=detail;}
+      errorStats.set(key,{count:1,firstAt:now,lastAt:now,samplePool:safePool,detail:safeDetail});
+    }else{cur.count++;cur.lastAt=now;if(safePool)cur.samplePool=safePool;if(safeDetail)cur.detail=safeDetail;}
   }
   function enqueueAppend(targetPath,prevPath,obj){
     const line=JSON.stringify({ts:new Date().toISOString(),epochMs:Date.now(),...obj})+'\n'; writeChain=writeChain.then(async()=>{
@@ -22,17 +62,39 @@ export function createAutopilotLogger({dataDir}){
       if(cnt>=150){writeCounts.set(targetPath,0);await rotateIfNeeded(targetPath,prevPath);}
       await appendFile(targetPath,line,{mode:0o600}); }).catch(()=>{}); }
   function logEvent(type,payload={}){
-    if(type.endsWith('_ERR')||type==='ERROR'||payload.error)recordError(payload.error||type,payload.pool||null,payload.detail||null);
-    enqueueAppend(eventsPath,eventsPrevPath,{type,...payload}); }
-  function logTrade(tradeRecord){enqueueAppend(tradesPath,tradesPrevPath,tradeRecord);}
+    const safePayload=payload&&typeof payload==='object'&&!Array.isArray(payload)?redactSecrets(payload):redactSecrets({value:payload});
+    if(type.endsWith('_ERR')||type==='ERROR'||safePayload.error)recordError(safePayload.error||type,safePayload.pool||null,safePayload.detail||null);
+    enqueueAppend(eventsPath,eventsPrevPath,{type,...safePayload}); }
+  function logTrade(tradeRecord){
+    const safeRecord=tradeRecord&&typeof tradeRecord==='object'&&!Array.isArray(tradeRecord)?redactSecrets(tradeRecord):redactSecrets({value:tradeRecord});
+    enqueueAppend(tradesPath,tradesPrevPath,safeRecord);
+  }
   async function saveCheckpoint(stateSnapshot){
     await ensureDir(); const tmp=`${checkpointPath}.tmp-${process.pid}`;
-    await writeFile(tmp,JSON.stringify({schemaVersion:3,savedAt:new Date().toISOString(),savedEpochMs:Date.now(),errorBreakdown:Object.fromEntries(errorStats.entries()),...stateSnapshot},null,2),{mode:0o600});
+    const safeSnapshot=stateSnapshot&&typeof stateSnapshot==='object'&&!Array.isArray(stateSnapshot)?redactSecrets(stateSnapshot):{};
+    const payload={schemaVersion:3,savedAt:new Date().toISOString(),savedEpochMs:Date.now(),errorBreakdown:redactSecrets(Object.fromEntries(errorStats.entries())),...safeSnapshot};
+    await writeFile(tmp,JSON.stringify(payload,null,2),{mode:0o600});
     await rename(tmp,checkpointPath); }
   async function loadCheckpoint(){
     try{
       const parsed=JSON.parse(await readFile(checkpointPath,'utf8')); if(parsed?.schemaVersion===3&&parsed?.accountingStandard==='SOL'){
-        for(const [k,v] of Object.entries(parsed.errorBreakdown??{}))errorStats.set(k,v); return parsed; }
+        const safeBreakdown={};
+        for(const [k,v] of Object.entries(parsed.errorBreakdown??{})){
+          if(!v||typeof v!=='object'||Array.isArray(v))continue;
+          const safeKey=redactString(k).slice(0,120),safeVal=redactSecrets(v);
+          const parsedCount=Number(v.count);
+          safeVal.count=Number.isFinite(parsedCount)&&parsedCount>=0?parsedCount:0;
+          safeBreakdown[safeKey]=safeVal;
+          const prev=errorStats.get(safeKey);
+          if(prev&&typeof prev==='object'){
+            prev.count=(prev.count||0)+safeVal.count;
+            if(safeVal.lastAt&&(!prev.lastAt||safeVal.lastAt>prev.lastAt))prev.lastAt=safeVal.lastAt;
+            if(safeVal.samplePool)prev.samplePool=safeVal.samplePool;
+            if(safeVal.detail)prev.detail=safeVal.detail;
+          }else{errorStats.set(safeKey,safeVal);}
+        }
+        parsed.errorBreakdown=safeBreakdown;
+        return redactSecrets(parsed); }
     }catch{}
     return null; }
   async function tailJsonl(filePath,maxLines=800){
@@ -47,19 +109,21 @@ export function createAutopilotLogger({dataDir}){
   }
   async function buildDiagnosticDump(livePayload){
     await writeChain; const [eventsTail,tradesTail]=await Promise.all([tailJsonl(eventsPath,1000),tailJsonl(tradesPath,500)]);
-    const closed=livePayload.closedBotHistory??[],wins=closed.filter(c=>(c.realizedSol??0)>0).length;
-    const frozenList=(livePayload.strategies??[]).filter(s=>s.controlGroupFrozen);
+    const safeLive=redactSecrets(livePayload&&typeof livePayload==='object'?livePayload:{});
+    const closed=Array.isArray(safeLive.closedBotHistory)?safeLive.closedBotHistory:[],wins=closed.filter(c=>(c?.realizedSol??0)>0).length;
+    const strategies=Array.isArray(safeLive.strategies)?safeLive.strategies:[];
+    const frozenList=strategies.filter(s=>s?.controlGroupFrozen);
     const frozenMeanPct=frozenList.length?frozenList.reduce((acc,s)=>acc+(s.netPnlPct||0),0)/frozenList.length:0;
-    return {
-      dumpSchema:'autoresearch-autopilot-dump-v2',accountingStandard:'SOL',strategyVersion:livePayload.strategyVersion??'v2.5-sol',
-      exportedAt:new Date().toISOString(),startedAt:livePayload.startedAtIso??null,uptimeHours:livePayload.uptimeHours??0,
-      fidelityAudit:livePayload.fidelityMetrics??{},
+    return redactSecrets({
+      dumpSchema:'autoresearch-autopilot-dump-v2',accountingStandard:'SOL',strategyVersion:safeLive.strategyVersion??'v2.5-sol',
+      exportedAt:new Date().toISOString(),startedAt:safeLive.startedAtIso??null,uptimeHours:safeLive.uptimeHours??0,
+      fidelityAudit:safeLive.fidelityMetrics??{},
       executiveSummary:{
-        ...livePayload.summary,closedRoundTrips:closed.length,winCount:wins,lossCount:closed.length-wins,
+        ...safeLive.summary,closedRoundTrips:closed.length,winCount:wins,lossCount:closed.length-wins,
         winRatePct:closed.length>0?Number(((wins/closed.length)*100).toFixed(2)):null,
-        distinctErrorTypes:errorStats.size,totalErrorOccurrences:[...errorStats.values()].reduce((s,e)=>s+e.count,0)
+        distinctErrorTypes:errorStats.size,totalErrorOccurrences:[...errorStats.values()].reduce((s,e)=>s+(Number.isFinite(Number(e?.count))?Number(e.count):0),0)
       },
-      threeStrategyComparison:(livePayload.strategies??[]).map(s=>{
+      threeStrategyComparison:strategies.map(s=>{
         const frictionSol=(s.totalSwapSlippageSol||0)+(s.totalGasSimulatedSol||0);
         return {
           id:s.id,name:s.name,controlGroupFrozen:Boolean(s.controlGroupFrozen),initialVaultSol:s.initialVaultSol,
@@ -74,9 +138,9 @@ export function createAutopilotLogger({dataDir}){
         };
       }),
       errorBreakdown:Object.fromEntries(errorStats.entries()),
-      activeBots:livePayload.activeBots,closedBotHistory:closed,radarPools:livePayload.radarPools,
-      portfolioCurve:livePayload.portfolioCurve,tradeLedger:tradesTail,eventJournal:eventsTail
-    };
+      activeBots:safeLive.activeBots,closedBotHistory:closed,radarPools:safeLive.radarPools,
+      portfolioCurve:safeLive.portfolioCurve,tradeLedger:tradesTail,eventJournal:eventsTail
+    });
   }
   async function readRawEventsJsonl(){
     await writeChain; const tail=await tailJsonl(eventsPath,5000); return tail.records.map(r=>JSON.stringify(r)).join('\n')+(tail.records.length?'\n':''); }

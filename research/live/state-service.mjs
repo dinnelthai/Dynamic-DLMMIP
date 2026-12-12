@@ -1,4 +1,4 @@
-import {mkdir,readFile,writeFile,rename,unlink,stat,realpath} from 'node:fs/promises';
+import {mkdir,readdir,readFile,writeFile,rename,unlink,stat,realpath} from 'node:fs/promises';
 import {resolve,join,relative,isAbsolute,basename} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
@@ -21,6 +21,7 @@ import {getSamePairReferences} from './market-api.mjs';
 import {referenceProbeSizes} from './reference-math.mjs';
 import {sha} from './evidence-digest.mjs';
 import {acquireWriterLock} from './terminal-runtime.mjs';
+import {collectReferencedCaptures,pruneRawCaptures} from './raw-gc.mjs';
 const ROOT=fileURLToPath(new URL('../../',import.meta.url)),RAW=resolve(ROOT,'data/raw');
 const assert=(v,m)=>{if(!v)throw Error(m);},key=v=>new PublicKey(v).toBase58();
 const wrapScriptErr=(scriptName,fn)=>fn().catch(e=>{if(e&&typeof e==='object'&&!e.script)e.script=scriptName;throw e;});
@@ -41,6 +42,10 @@ assert(Number.isSafeInteger(historyRetention)&&historyRetention>=historyPages*hi
 assert(Number.isSafeInteger(historyTimeoutSeconds)&&historyTimeoutSeconds>=30&&historyTimeoutSeconds<=900,'invalid history timeout');
 const positionSeconds=cfg.positionPollSeconds??interval,referenceSeconds=cfg.referencePollSeconds??Math.max(interval,60),historySeconds=cfg.historyPollSeconds??interval;
 assert([positionSeconds,referenceSeconds,historySeconds].every(v=>Number.isInteger(v)&&v>=15&&v<=3600),'invalid stream intervals');
+const rawRetentionSeconds=cfg.rawRetentionSeconds??86400;
+assert(Number.isInteger(rawRetentionSeconds)&&rawRetentionSeconds>=60&&rawRetentionSeconds<=30*86400,'invalid rawRetentionSeconds');
+const rawMaxDirs=cfg.rawMaxDirs??null;
+assert(rawMaxDirs===null||(Number.isInteger(rawMaxDirs)&&rawMaxDirs>=1&&rawMaxDirs<=100000),'invalid rawMaxDirs');
 const idl=resolve(ROOT,cfg.idl??'data/raw/dlmm-idl.json'),dir=join(ROOT,'data',marketOnly?'live-preview':'live',pool);
 const rpcEndpoint=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com';
 const sharedAccountRpc=createReadRpc(rpcEndpoint,{maxBytes:32*1024*1024});
@@ -190,20 +195,46 @@ const positionHints=new Map(),children=new Set(),controller=new AbortController(
     const wanted=new Set(['market',...positions.map(a=>'position:'+a),'history:'+pool,...positions.map(a=>'history:'+a),'references']);
     for(const k of Object.keys(state.streams))if(!wanted.has(k))delete state.streams[k];
     for(const a of Object.keys(state.history))if(![pool,...positions].includes(a))delete state.history[a]; };
+  let lastRawGcAt=0;
+  async function collectAllProtectedCaptures(){
+    const protectedNames=collectReferencedCaptures(state);
+    for(const sub of ['live','live-preview']){
+      const base=join(ROOT,'data',sub);
+      let entries=[];try{entries=await readdir(base,{withFileTypes:true})}catch(e){if(e?.code==='ENOENT')continue;return null}
+      for(const ent of entries){
+        if(!ent.isDirectory())continue;
+        const p=join(base,ent.name,'state.json');
+        let raw;try{raw=await readFile(p,'utf8')}catch(e){if(e?.code==='ENOENT')continue;return null}
+        let parsed;try{parsed=JSON.parse(raw)}catch{return null}
+        for(const name of collectReferencedCaptures(parsed))protectedNames.add(name);
+      }
+    }
+    return protectedNames;
+  }
+  async function maybePruneRaw(){
+    const now=Date.now();
+    if(lastRawGcAt&&now-lastRawGcAt<60000)return;
+    lastRawGcAt=now;
+    try{
+      const protectedNames=await collectAllProtectedCaptures();
+      if(!protectedNames)return;
+      await pruneRawCaptures({rawDir:RAW,protectedNames,retentionMs:rawRetentionSeconds*1000,maxDirs:rawMaxDirs,nowMs:now});
+    }catch{}
+  }
   async function cycle(){
     state.sequence++;state.cycleStartedAt=Date.now();state.cycleCompletedAt=null;
-    if(marketOnly){state.streams={market:pendingStream(state.streams.market,Date.now())};state.history={};await persist();await collect('market',market);state.cycleCompletedAt=Date.now();await persist();return;}
+    if(marketOnly){state.streams={market:pendingStream(state.streams.market,Date.now())};state.history={};await persist();await collect('market',market);state.cycleCompletedAt=Date.now();await persist();await maybePruneRaw();return;}
     pruneStreams(); const batch=historyBatch([pool,...positions],historyCursor,values.once===true);
     historyCursor=batch.nextCursor;state.historyCursor=historyCursor;
     for(const name of ['market',...positions.map(a=>'position:'+a),'references',...batch.addresses.map(a=>'history:'+a)])state.streams[name]=pendingStream(state.streams[name],Date.now());
     await persist();await collect('market',market); for(const a of positions){if(stopping)break;await collect('position:'+a,()=>position(a));}
     if(!stopping)await collect('references',reference); for(const a of batch.addresses){if(stopping)break;await collect('history:'+a,()=>history(a));}
-    state.cycleCompletedAt=Date.now();await persist(); }
+    state.cycleCompletedAt=Date.now();await persist();await maybePruneRaw(); }
   async function refreshLane(name,fn){
     if(stopping)return; const old=state.streams[name];
     state.streams[name]=name==='market'&&streamHealth(old,Date.now(),maxAge*1000)==='RECENT_UNVERIFIED'?{...old,refreshing:true,refreshStartedAt:Date.now()}:pendingStream(old,Date.now());
     await persist();if(!stopping)await collect(name,fn); }
-  async function marketTick(){state.sequence++;state.cycleStartedAt=Date.now();state.cycleCompletedAt=null;await refreshLane('market',market);state.cycleCompletedAt=Date.now();await persist();}
+  async function marketTick(){state.sequence++;state.cycleStartedAt=Date.now();state.cycleCompletedAt=null;await refreshLane('market',market);state.cycleCompletedAt=Date.now();await persist();await maybePruneRaw();}
   async function positionTick(){
     for(const a of positions){
       if(stopping)break; const m=state.streams.market,p=state.streams['position:'+a];
@@ -229,7 +260,7 @@ const positionHints=new Map(),children=new Set(),controller=new AbortController(
   const stop=()=>{stopping=true;controller.abort();for(const ch of children)ch.kill('SIGKILL');server?.close();};
   process.once('SIGINT',stop);process.once('SIGTERM',stop); if(values.once){if(!stopping)await cycle();}
   else{
-    pruneStreams(); const lanes=[{name:'market',intervalMs:interval*1000,run:marketTick},{name:'history',intervalMs:historySeconds*1000,run:historyTick}];
+    pruneStreams(); await maybePruneRaw(); const lanes=[{name:'market',intervalMs:interval*1000,run:marketTick},{name:'history',intervalMs:historySeconds*1000,run:historyTick}];
     if(positions.length)lanes.push({name:'positions',intervalMs:positionSeconds*1000,run:positionTick});
     if(references.length>=1||cfg.autoReferenceDiscovery!==false)lanes.push({name:'references',intervalMs:referenceSeconds*1000,run:()=>refreshLane('references',reference)});
     else state.streams.references={status:'BLOCKED',reason:'REFERENCES_NOT_CONFIGURED'};

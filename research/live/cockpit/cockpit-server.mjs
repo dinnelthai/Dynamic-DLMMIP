@@ -13,6 +13,7 @@ import {createDirectOnChainFetcher} from './onchain-fetcher.mjs';
 import {createAutopilotLogger} from './autopilot-logger.mjs';
 const COCKPIT_DIR=fileURLToPath(new URL('./',import.meta.url));
 const ROOT=fileURLToPath(new URL('../../../',import.meta.url)),DATA=join(ROOT,'data'),IDL_PATH=join(DATA,'raw','dlmm-idl.json');
+const WSOL_MINT='So11111111111111111111111111111111111111112';
 const MIME={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.svg':'image/svg+xml'};
 function isValidBase58Pool(addr){
   if(typeof addr!=='string'||!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr.trim()))return false;
@@ -23,31 +24,74 @@ function extractFocusPoolPart(raw){
   const s=raw.trim(),idx=s.indexOf(':');
   return idx>=0?s.slice(idx+1):s;
 }
+function normalizeHost(hostHeader){
+  const raw=String(hostHeader||'').trim().toLowerCase();
+  if(!raw)return '';
+  if(raw.startsWith('[')){
+    const m=raw.match(/^\[([^\]]+)\](?::\d+)?$/);
+    return m?m[1]:'';
+  }
+  const idx=raw.lastIndexOf(':');
+  if(idx>0&&raw.indexOf(':')===idx&&/^\d+$/.test(raw.slice(idx+1)))return raw.slice(0,idx);
+  return raw;
+}
 function isLoopbackHost(hostHeader){
-  const h=String(hostHeader||'').trim().toLowerCase().replace(/^\[([^\]]+)\](?::\d+)?$/,'$1').replace(/:\d+$/,'');
+  const h=normalizeHost(hostHeader);
   return h==='127.0.0.1'||h==='localhost'||h==='::1';
+}
+function isTrustedLoopbackAddr(addr){
+  const s=String(addr||'').trim().toLowerCase();
+  return s==='127.0.0.1'||s==='::1'||s==='::ffff:127.0.0.1';
+}
+function getClientIp(req){
+  const remote=String(req.socket?.remoteAddress||'').trim();
+  const xff=String(req.headers?.['x-forwarded-for']||'').trim();
+  if(xff&&isTrustedLoopbackAddr(remote)){
+    const parts=xff.split(',').map(s=>s.trim()).filter(Boolean);
+    if(parts.length)return parts[parts.length-1];
+  }
+  return remote||'local';
 }
 function safeTokenEquals(a,b){
   if(typeof a!=='string'||typeof b!=='string'||!a||!b)return false;
   const ba=Buffer.from(a,'utf8'),bb=Buffer.from(b,'utf8');
   return ba.length===bb.length&&timingSafeEqual(ba,bb);
 }
-export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',enableNetworkRpc=true,authToken=process.env.COCKPIT_AUTH_TOKEN||'',fetcher:optionsFetcher=fetch}={}){
+export function applyCockpitServerLimits(server){
+  server.headersTimeout=10000;
+  server.requestTimeout=30000;
+  server.keepAliveTimeout=5000;
+  server.connectionsCheckingInterval=1000;
+  server.maxConnections=64;
+  return server;
+}
+export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',enableNetworkRpc=true,authToken=process.env.COCKPIT_AUTH_TOKEN||'',allowedHosts=process.env.COCKPIT_ALLOWED_HOSTS||'',fetcher:optionsFetcher=fetch}={}){
   const sessions=new Map(),marketCache=new Map(),poolMetaCache=new Map(),candleCache=new Map(),candleInFlight=new Map(),liveSlotTicks=new Map(),externalCache=new Map(),autoSseClients=new Set(),rpcIpLimits=new Map();
-  const MAX_SSE_CLIENTS=32,SEC_HEADERS={'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'};
+  const MAX_SSE_CLIENTS=32,MAX_SSE_PER_IP=4,SEC_HEADERS={'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'};
   const setBounded=(map,key,val,limit)=>{if(map.has(key))map.delete(key);map.set(key,val);while(map.size>limit)map.delete(map.keys().next().value);};
+  function isAllowedHost(hostHeader){
+    const raw=String(hostHeader||'').trim().toLowerCase(),norm=normalizeHost(raw);
+    if(!norm)return false;
+    const rawAllowed=allowedHosts||process.env.COCKPIT_ALLOWED_HOSTS||'';
+    const allowList=String(rawAllowed).split(',').map(s=>s.trim().toLowerCase()).filter(Boolean);
+    if(allowList.length>0){
+      return isLoopbackHost(raw)||allowList.some(entry=>entry===raw||normalizeHost(entry)===norm);
+    }
+    if(!authToken)return isLoopbackHost(raw);
+    return true;
+  }
   function allowRpcByIp(req){
-    const ip=String(req.headers?.['x-forwarded-for']||req.socket?.remoteAddress||'local').split(',')[0].trim();
+    const ip=getClientIp(req);
     const now=Date.now(),cur=rpcIpLimits.get(ip);
     if(!cur||now-cur.winStart>60000){setBounded(rpcIpLimits,ip,{winStart:now,count:1},256);return true;}
     if(cur.count>=20)return false;
     cur.count++;return true;
   }
-  function isAuthorized(req,url){
+  function isAuthorized(req){
     if(!authToken)return true;
     const authHdr=String(req.headers?.authorization||''),bearer=authHdr.startsWith('Bearer ')?authHdr.slice(7).trim():'';
-    const hdrTok=String(req.headers?.['x-cockpit-token']||'').trim(),qTok=String(url.searchParams.get('token')||'').trim();
-    return safeTokenEquals(bearer,authToken)||safeTokenEquals(hdrTok,authToken)||safeTokenEquals(qTok,authToken);
+    const hdrTok=String(req.headers?.['x-cockpit-token']||'').trim();
+    return safeTokenEquals(bearer,authToken)||safeTokenEquals(hdrTok,authToken);
   }
   const logger=createAutopilotLogger({dataDir});
   const directFetcher=createDirectOnChainFetcher({idlPath,rpcUrl,fetcher:optionsFetcher,onDiagnostic:ev=>logger.logEvent(ev.type,ev)});
@@ -148,10 +192,11 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       }
       const refPrice=matchedTick?.price??market.activePrice;
       const ratio=rawLast.close/refPrice,invProd=rawLast.close*refPrice;
-      if((ratio>5||ratio<0.2)&&Math.abs(invProd-1)<0.25){
+      const isUsdSolBand=(ratio>=20&&ratio<=1000)||(ratio>=1/1000&&ratio<=1/20);
+      if((ratio>=20||ratio<=0.05)&&Math.abs(invProd-1)<0.15){
         inverted=true;unitScale=1;
       }else{
-        unitScale=(ratio>5||ratio<0.2)?(refPrice/rawLast.close):1;
+        unitScale=isUsdSolBand?(refPrice/rawLast.close):1;
       }
       if(matchedTick||Math.abs(nowSec-rawLast.timestamp)<=Math.max(stepSec*6,3600)){
         payload.frozenUnitScale=unitScale;
@@ -233,6 +278,7 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
     if(!autoSseClients.size)return;
     const byFocus=new Map();
     for(const c of autoSseClients){
+      if(c.pending)continue;
       if(c.res.destroyed||c.res.writableEnded){dropSseClient(c);continue;}
       const fk=c.focusPool||'';
       let pPromise=byFocus.get(fk);
@@ -269,8 +315,9 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
     res.end(JSON.stringify(payload)); }
   async function handler(req,res){
     try{
+      if(!isAllowedHost(req.headers?.host)){sendJson(res,403,{error:'HOST_FORBIDDEN'});return;}
       const url=new URL(req.url||'/','http://127.0.0.1'),path=url.pathname.replace(/^\/dlmm(?=\/|$)/,'')||'/';
-      const authorized=isAuthorized(req,url);
+      const authorized=isAuthorized(req);
       if(req.method==='POST'){
         if(req.headers?.origin){
           try{if(new URL(req.headers.origin).host!==req.headers.host){sendJson(res,403,{error:'CROSS_ORIGIN_FORBIDDEN'});return;}}
@@ -311,21 +358,34 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       if(req.method==='GET'&&path==='/api/cockpit/autopilot'){
         const rawFocus=url.searchParams.get('focus')||null,focusPoolPart=extractFocusPoolPart(rawFocus);
         if(rawFocus&&!isValidBase58Pool(focusPoolPart)){sendJson(res,400,{error:'INVALID_FOCUS_POOL'});return;}
-        const allowRpc=Boolean(focusPoolPart)&&allowRpcByIp(req);
+        const allowRpc=authorized&&Boolean(focusPoolPart)&&allowRpcByIp(req);
         sendJson(res,200,await hunter.getDashboardPayload(rawFocus,{allowNetworkFetch:allowRpc}));return; }
       if(req.method==='GET'&&path==='/api/cockpit/autopilot-stream'){
-        if(autoSseClients.size>=MAX_SSE_CLIENTS){sendJson(res,503,{error:'TOO_MANY_SSE_CLIENTS'});return;}
+        if(!authorized){sendJson(res,401,{error:'UNAUTHORIZED'});return;}
         const rawFocus=url.searchParams.get('focus')||null,focusPoolPart=extractFocusPoolPart(rawFocus);
         if(rawFocus&&!isValidBase58Pool(focusPoolPart)){sendJson(res,400,{error:'INVALID_FOCUS_POOL'});return;}
-        const payload=await hunter.getDashboardPayload(rawFocus,{allowNetworkFetch:false});
-        if(res.destroyed||res.writableEnded)return;
-        res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store, no-transform',Connection:'keep-alive','X-Accel-Buffering':'no',...SEC_HEADERS});
-        const client={res,focusPool:rawFocus,hb:null};autoSseClients.add(client);
-        res.write(`event: warroom\ndata: ${JSON.stringify(payload)}\n\n`);
-        client.hb=setInterval(()=>{if(res.destroyed||res.writableEnded){dropSseClient(client);return;}try{res.write(': heartbeat\n\n');}catch{dropSseClient(client);}},15000);
-        req.on?.('close',()=>dropSseClient(client));
-        res.on?.('close',()=>dropSseClient(client));
-        res.on?.('error',()=>dropSseClient(client));
+        const clientIp=getClientIp(req);
+        let ipCount=0;for(const c of autoSseClients)if(c.ip===clientIp)ipCount++;
+        if(ipCount>=MAX_SSE_PER_IP){sendJson(res,429,{error:'TOO_MANY_SSE_FOR_IP'});return;}
+        if(autoSseClients.size>=MAX_SSE_CLIENTS){sendJson(res,503,{error:'TOO_MANY_SSE_CLIENTS'});return;}
+        const client={res,ip:clientIp,focusPool:rawFocus,hb:null,pending:true};
+        autoSseClients.add(client);
+        let registered=false;
+        try{
+          const payload=await hunter.getDashboardPayload(rawFocus,{allowNetworkFetch:false});
+          if(res.destroyed||res.writableEnded)return;
+          req.setTimeout?.(0);res.setTimeout?.(0);
+          res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store, no-transform',Connection:'keep-alive','X-Accel-Buffering':'no',...SEC_HEADERS});
+          client.pending=false;
+          res.write(`event: warroom\ndata: ${JSON.stringify(payload)}\n\n`);
+          client.hb=setInterval(()=>{if(res.destroyed||res.writableEnded){dropSseClient(client);return;}try{res.write(': heartbeat\n\n');}catch{dropSseClient(client);}},15000);
+          req.on?.('close',()=>dropSseClient(client));
+          res.on?.('close',()=>dropSseClient(client));
+          res.on?.('error',()=>dropSseClient(client));
+          registered=true;
+        }finally{
+          if(!registered)dropSseClient(client);
+        }
         return; }
       if(req.method==='POST'&&path==='/api/cockpit/autopilot-config'){
         if(!authorized){sendJson(res,401,{error:'UNAUTHORIZED'});return;}
@@ -335,7 +395,7 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
           if(!isValidBase58Pool(part)){sendJson(res,400,{error:'INVALID_FOCUS_POOL'});return;}
           hunter.setFocusPool(fp);
         }
-        if(body.forceRescan){await hunter.scanGlobalPools(true);await hunter.autonomousTick();}
+        if(body.forceRescan){await hunter.triggerForceRescan();}
         const dash=await hunter.getDashboardPayload(body.focusPool||null,{allowNetworkFetch:Boolean(body.focusPool)});broadcastAutoSse();sendJson(res,200,dash);return; }
       if(req.method==='GET'&&path==='/api/cockpit/dump'){
         if(!authorized){sendJson(res,401,{error:'UNAUTHORIZED'});return;}
@@ -348,15 +408,23 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       }
       if(req.method==='GET'&&path==='/api/cockpit/pools'){const pools=await listAvailablePools();sendJson(res,200,{pools,defaultPool:pools[0]?.pool??null});return;}
       if(req.method==='GET'&&path==='/api/cockpit/state'){
+        if(!authorized){sendJson(res,401,{error:'UNAUTHORIZED'});return;}
+        if(!allowRpcByIp(req)){sendJson(res,429,{error:'RATE_LIMITED'});return;}
         const pool=url.searchParams.get('pool');if(!isValidBase58Pool(pool)){sendJson(res,400,{error:'INVALID_POOL_ADDRESS'});return;}
         const market=await loadPoolMarket(pool);if(!market){sendJson(res,404,{error:'POOL_STATE_NOT_FOUND'});return;}
-        const meta=enableNetworkRpc?await fetchPoolMeta(market):null; let ext=externalCache.get(market.mintX);
-        if(enableNetworkRpc&&(!ext||Date.now()-ext.at>45000)){
-          try{ext={at:Date.now(),data:await observeExternalMarket({pool:market.pool,mint:market.mintX},{fetcher:optionsFetcher})};setBounded(externalCache,market.mintX,ext,128);}catch{}
+        const meta=enableNetworkRpc?await fetchPoolMeta(market):null;
+        let ext=null;
+        if(enableNetworkRpc&&market.mintY===WSOL_MINT&&market.mintX!==WSOL_MINT){
+          ext=externalCache.get(market.pool)??null;
+          if(!ext||Date.now()-ext.at>45000){
+            try{ext={at:Date.now(),data:await observeExternalMarket({pool:market.pool,mintX:market.mintX,mintY:market.mintY,decimalsX:market.decimalsX,slot:market.slot,rawHash:market.rawHash??null},{fetcher:optionsFetcher})};setBounded(externalCache,market.pool,ext,128);}catch{}
+          }
         }
         const sess=getSession(pool);sess.onMarketSnapshot(market);
         sendJson(res,200,{market:serializePublicMarket(market,meta),external:ext?.data??null,session:sess.getPublicState(market)});return; }
       if(req.method==='GET'&&path==='/api/cockpit/candles'){
+        if(!authorized){sendJson(res,401,{error:'UNAUTHORIZED'});return;}
+        if(!allowRpcByIp(req)){sendJson(res,429,{error:'RATE_LIMITED'});return;}
         const pool=url.searchParams.get('pool'),tf=url.searchParams.get('tf')||'5m';
         if(!isValidBase58Pool(pool)){sendJson(res,400,{error:'INVALID_POOL_ADDRESS'});return;}
         sendJson(res,200,await fetchCandles(pool,tf,await loadPoolMarket(pool)));return; }
@@ -371,11 +439,11 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       logger.recordError(`HTTP_${errCode}`,null,err?.message?.slice(0,120)||null);
       sendJson(res,500,{error:'INTERNAL_SERVER_ERROR'}); }
   }
-  return {handler,startWatcher,stopWatcher,shutdown,stitchLiveCandle}; }
+  return {handler,startWatcher,stopWatcher,shutdown,stitchLiveCandle,hunter}; }
 const isMain=process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]; if(isMain){
   const {values}=parseArgs({options:{port:{type:'string',default:process.env.COCKPIT_PORT||'8791'},host:{type:'string',default:process.env.COCKPIT_HOST||'127.0.0.1'}}});
   const port=Number(values.port),host=values.host,app=createCockpitApp(); app.startWatcher();
-  const server=createServer((req,res)=>{void app.handler(req,res);});
+  const server=applyCockpitServerLimits(createServer((req,res)=>{void app.handler(req,res);}));
   server.listen(port,host,()=>console.log(`AutoResearch Pure-SOL Autonomous LP Arena: http://${host}:${port}`));
   let closing=false;
   const shutdown=async()=>{

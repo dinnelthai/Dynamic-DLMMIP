@@ -21,22 +21,95 @@ function weights(n,shape,alpha,skew=0){
     const u=(i+1)/n,base=shape==="spot"?1/n:shape==="curve"?Math.exp(-3*u*u):shape==="bid_ask"?edge[i]/edgeSum:alpha/n+(1-alpha)*edge[i]/edgeSum;
     raw[i]=base*Math.exp(skew*u);total+=raw[i]; }
   const out=Object.freeze(raw.map(x=>x/total)); if(weightCache.size<2048)weightCache.set(ck,out); return out; }
-const _f64=new Float64Array(1),_u64=new BigUint64Array(_f64.buffer);
-function exactHuman(rawInt,scale){
-  if(rawInt<=0n)return 0;
-  let v=Number(rawInt)/scale;
-  if(BigInt(Math.floor(v*scale))<rawInt){_f64[0]=v;_u64[0]+=1n;v=_f64[0];}
+const U64_MAX=18446744073709551615n;
+const POW10_BIG=Array.from({length:19},(_,i)=>10n**BigInt(i));
+const _sfBuf=new ArrayBuffer(8),_sfView=new DataView(_sfBuf);
+function _scaledFloatUnchecked(v,decimals,ceil=false){
+  assert(typeof v==='number'&&Number.isFinite(v)&&v>=0&&typeof decimals==='number'&&Number.isInteger(decimals)&&decimals>=0&&decimals<=18,'INVALID_RESEARCH_AMOUNT');
+  if(v===0)return 0n;
+  _sfView.setFloat64(0,v,false);
+  const bits=_sfView.getBigUint64(0,false),exp=Number((bits>>52n)&2047n),mantissa=(bits&((1n<<52n)-1n))+(exp?1n<<52n:0n),power=exp?exp-1023-52:-1074;
+  const n=mantissa*POW10_BIG[decimals],den=power<0?1n<<BigInt(-power):1n,num=power>=0?n<<BigInt(power):n;
+  return num/den+(ceil&&num%den!==0n?1n:0n);
+}
+function scaledFloatBigInt(v,decimals,ceil=false){
+  const q=_scaledFloatUnchecked(v,decimals,ceil);
+  assert(q<=U64_MAX,'RAW_AMOUNT_OVERFLOW');
+  return q;
+}
+function _resolveDecimals(decimalsOrScale){
+  assert(typeof decimalsOrScale==='number'&&Number.isInteger(decimalsOrScale)&&decimalsOrScale>=0&&decimalsOrScale<=18,'INVALID_DECIMALS');
+  return decimalsOrScale;
+}
+function _bitLengthBig(n){
+  let bits=0,x=n;
+  while(x>=65536n){x>>=16n;bits+=16;}
+  while(x>0n){x>>=1n;bits+=1;}
+  return bits;
+}
+function _divBigIntPow10ToFloat64(r,dec){
+  const D=POW10_BIG[dec];
+  let e=_bitLengthBig(r)-_bitLengthBig(D);
+  if(e>=0){if(r<(D<<BigInt(e)))e-=1;}
+  else{if((r<<BigInt(-e))<D)e-=1;}
+  const k=52-e,num=k>=0?r<<BigInt(k):r,den=k>=0?D:D<<BigInt(-k);
+  let q=num/den;
+  const rem=num%den,twice=rem<<1n;
+  if(twice>den||(twice===den&&(q&1n)===1n))q+=1n;
+  if(q===(1n<<53n)){q>>=1n;e+=1;}
+  if(e>=1024)return Infinity;
+  const bits=(BigInt(e+1023)<<52n)|(q&((1n<<52n)-1n));
+  _sfView.setBigUint64(0,bits,false);
+  return _sfView.getFloat64(0,false);
+}
+function exactHuman(rawInt,decimals){
+  const dec=_resolveDecimals(decimals),r=typeof rawInt==='bigint'?rawInt:BigInt(rawInt);
+  if(r<=0n)return 0;
+  let v=_divBigIntPow10ToFloat64(r,dec);
+  while(Number.isFinite(v)&&_scaledFloatUnchecked(v,dec,false)<r){
+    _sfView.setFloat64(0,v,false);
+    _sfView.setBigUint64(0,_sfView.getBigUint64(0,false)+1n,false);
+    v=_sfView.getFloat64(0,false);
+  }
   return v;
 }
 function snapActiveBinInteger(actX,actY,raw){
-  const xRaw=BigInt(raw.xRaw),yRaw=BigInt(raw.yRaw),sx=10**Number(raw.decimalsX),sy=10**Number(raw.decimalsY); if(xRaw<=0n&&yRaw<=0n)return [0,0];
-  if(xRaw===0n){const dy=BigInt(Math.floor(Math.max(0,actY)*sy));return [0,dy>0n?exactHuman(dy,sy):0];}
-  if(yRaw===0n){const dx=BigInt(Math.floor(Math.max(0,actX)*sx));return [dx>0n?exactHuman(dx,sx):0,0];}
-  const dxLim=BigInt(Math.floor(Math.max(0,actX)*sx)),dyLim=BigInt(Math.floor(Math.max(0,actY)*sy)); if(dxLim<=0n||dyLim<=0n)return [0,0]; let dx,dy;
+  assert(raw&&typeof raw==='object','INVALID_DECIMALS');
+  const dxDec=_resolveDecimals(raw.decimalsX),dyDec=_resolveDecimals(raw.decimalsY);
+  const xRaw=BigInt(raw.xRaw),yRaw=BigInt(raw.yRaw);
+  if((xRaw<=0n&&yRaw<=0n)||xRaw<0n||yRaw<0n)return [0,0];
+  if(xRaw===0n){
+    if(typeof actY!=='number'||!Number.isFinite(actY)||actY<=0)return [0,0];
+    let dy;try{dy=scaledFloatBigInt(actY,dyDec);}catch{return [0,0];}
+    if(dy<=0n)return [0,0];
+    const hy=exactHuman(dy,dyDec);
+    try{if(scaledFloatBigInt(hy,dyDec)<=0n)return [0,0];}catch{return [0,0];}
+    return [0,hy];
+  }
+  if(yRaw===0n){
+    if(typeof actX!=='number'||!Number.isFinite(actX)||actX<=0)return [0,0];
+    let dx;try{dx=scaledFloatBigInt(actX,dxDec);}catch{return [0,0];}
+    if(dx<=0n)return [0,0];
+    const hx=exactHuman(dx,dxDec);
+    try{if(scaledFloatBigInt(hx,dxDec)<=0n)return [0,0];}catch{return [0,0];}
+    return [hx,0];
+  }
+  if(typeof actX!=='number'||typeof actY!=='number'||!Number.isFinite(actX)||!Number.isFinite(actY)||actX<=0||actY<=0)return [0,0];
+  let dxLim,dyLim;
+  try{dxLim=scaledFloatBigInt(actX,dxDec);dyLim=scaledFloatBigInt(actY,dyDec);}catch{return [0,0];}
+  if(dxLim<=0n||dyLim<=0n)return [0,0];
+  let dx,dy;
   if(dxLim*yRaw<=dyLim*xRaw){dx=dxLim;dy=(dx*yRaw+xRaw/2n)/xRaw;if(dy>dyLim)dy=dyLim;}
   else{dy=dyLim;dx=(dy*xRaw+yRaw/2n)/yRaw;if(dx>dxLim)dx=dxLim;}
-  const diff=dx*yRaw>=dy*xRaw?dx*yRaw-dy*xRaw:dy*xRaw-dx*yRaw,tol=xRaw>=yRaw?xRaw:yRaw; if(dx<=0n||dy<=0n||diff>tol)return [0,0];
-  return [exactHuman(dx,sx),exactHuman(dy,sy)]; }
+  const diff=dx*yRaw>=dy*xRaw?dx*yRaw-dy*xRaw:dy*xRaw-dx*yRaw,tol=xRaw>=yRaw?xRaw:yRaw;
+  if(dx<=0n||dy<=0n||diff>tol)return [0,0];
+  const hx=exactHuman(dx,dxDec),hy=exactHuman(dy,dyDec);
+  let rx,ry;
+  try{rx=scaledFloatBigInt(hx,dxDec);ry=scaledFloatBigInt(hy,dyDec);}catch{return [0,0];}
+  const rdiff=rx*yRaw>=ry*xRaw?rx*yRaw-ry*xRaw:ry*xRaw-rx*yRaw;
+  if(rx<=0n||ry<=0n||rdiff>tol)return [0,0];
+  return [hx,hy];
+}
 function capBinsToPoolLiquidity(bins,poolBins,c,mid,activeBinRaw=null,blockedBins=null){
   if(!bins.length||!poolBins)return bins; let hasPool=false;for(const _ in poolBins){hasPool=true;break;}
   if(!hasPool)return bins; const blocked=blockedBins?new Set(blockedBins):null,maxRatio=Math.min(c.maxBinShare,.10);
@@ -115,4 +188,4 @@ function applyAction(s,c,action,t,opts={}){
   for(const key of ["active","alphaBid","alphaAsk"])if(spec[key]!=null)finite(spec[key],key,0,1);
   if(opts.partial){spec.bidFraction*=.5;spec.askFraction*=.5;}
   const d=deploy(s,c,p,spec);if(k==="REPOSITION")s.rebalanceTurnover+=d.bid+d.ask*p; return {status:opts.partial?"PARTIAL":"CONFIRMED",...d}; }
-export {pay,release,claim,spot,weights,planBins,deploy,applyAction};
+export {pay,release,claim,spot,weights,scaledFloatBigInt,exactHuman,snapActiveBinInteger,capBinsToPoolLiquidity,planBins,deploy,applyAction};
