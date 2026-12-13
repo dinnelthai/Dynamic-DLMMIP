@@ -31,6 +31,10 @@ function encodeBase58(input) {
 const liveState = {
   isLiveView: true,
   authorized: false,
+  authMethod: null,
+  clientIp: '',
+  ipTrusted: false,
+  trustedIpCount: 0,
   authModalOpen: false,
   onboardingCollapsed: false,
   statusResp: null,
@@ -112,8 +116,30 @@ function updateAuthButton() {
   const btn = $('btnAuthUnlock');
   if (!btn) return;
   btn.classList.toggle('unlocked', liveState.authorized);
-  if (icon) icon.textContent = liveState.authorized ? '🔑' : '🔒';
-  if (txt) txt.textContent = liveState.authorized ? '已解锁' : '解锁控制台';
+  if (!liveState.authorized) {
+    if (icon) icon.textContent = '🔒';
+    if (txt) txt.textContent = '解锁控制台';
+  } else if (liveState.authMethod === 'trusted_ip') {
+    if (icon) icon.textContent = '🌐';
+    if (txt) txt.textContent = '同IP已免登';
+  } else {
+    if (icon) icon.textContent = '🔑';
+    if (txt) txt.textContent = '已解锁';
+  }
+}
+
+function getTrustIpPref() {
+  try {
+    return localStorage.getItem('cockpitTrustIpPref') !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function setTrustIpPref(enabled) {
+  try {
+    localStorage.setItem('cockpitTrustIpPref', enabled ? '1' : '0');
+  } catch {}
 }
 
 function openAuthModal(reason = '') {
@@ -126,6 +152,18 @@ function openAuthModal(reason = '') {
     errEl.hidden = !reason;
     errEl.textContent = reason || '';
   }
+  const ipHint = $('authIpStatusHint');
+  if (ipHint) {
+    if (liveState.authorized && (liveState.clientIp || liveState.authMethod)) {
+      ipHint.hidden = false;
+      const modeTxt = liveState.authMethod === 'trusted_ip' ? '同公网 IP 自动免登' : '令牌已验证';
+      const ipTxt = liveState.clientIp ? `当前出口 IP: ${liveState.clientIp}` : '当前网络';
+      const trustTxt = liveState.ipTrusted ? `已开启同IP免登 (共 ${liveState.trustedIpCount || 1} 个 IP)` : '尚未开启同IP免登';
+      ipHint.textContent = `状态: ${modeTxt} · ${ipTxt} · ${trustTxt}`;
+    } else {
+      ipHint.hidden = true;
+    }
+  }
   const curTok = getToken();
   const inp = $('authTokenInput');
   if (inp) {
@@ -136,9 +174,17 @@ function openAuthModal(reason = '') {
   if (remEl) {
     remEl.checked = curTok ? hasRememberedToken() : true;
   }
+  const trustEl = $('authTrustIp');
+  if (trustEl) {
+    trustEl.checked = liveState.authorized ? (liveState.ipTrusted || getTrustIpPref()) : getTrustIpPref();
+  }
   const clrBtn = $('btnClearAuthToken');
   if (clrBtn) {
     clrBtn.hidden = !curTok;
+  }
+  const revBtn = $('btnRevokeTrustedIps');
+  if (revBtn) {
+    revBtn.hidden = !(liveState.authorized && (liveState.ipTrusted || liveState.trustedIpCount > 0 || liveState.authMethod === 'trusted_ip'));
   }
 }
 
@@ -178,14 +224,36 @@ async function liveReq(url, opts = {}, { silentAuth = false } = {}) {
 
 async function checkAuth({ promptOnFail = false } = {}) {
   try {
-    const res = await liveReq('./api/live/auth-check', { method: 'GET' }, { silentAuth: !promptOnFail });
+    const res = await liveReq('./api/live/auth-check?detail=1', { method: 'GET' }, { silentAuth: !promptOnFail });
     liveState.authorized = Boolean(res?.authorized || res?.ok);
+    liveState.authMethod = res?.authMethod || (liveState.authorized ? 'token' : null);
+    liveState.clientIp = String(res?.clientIp || '');
+    liveState.ipTrusted = Boolean(res?.ipTrusted);
+    liveState.trustedIpCount = Number(res?.trustedIpCount || 0);
     updateAuthButton();
     return liveState.authorized;
   } catch {
     liveState.authorized = false;
+    liveState.authMethod = null;
+    liveState.ipTrusted = false;
     updateAuthButton();
     return false;
+  }
+}
+
+async function trustCurrentIp({ silent = false } = {}) {
+  try {
+    const res = await liveReq('./api/live/auth/trust-ip', {
+      method: 'POST',
+      body: JSON.stringify({ ttlDays: 7 })
+    }, { silentAuth: true });
+    liveState.ipTrusted = true;
+    liveState.clientIp = String(res?.trustedIp || liveState.clientIp || '');
+    liveState.trustedIpCount = Number(res?.trustedIpCount || liveState.trustedIpCount || 1);
+    return res;
+  } catch (err) {
+    if (!silent) showToast(`开启同IP免登失败: ${err.message}`, 'warn');
+    return null;
   }
 }
 
@@ -1139,12 +1207,13 @@ async function openWithdrawModal() {
 
   openConfirmModal({
     title: '💸 提现纯 SOL 回锁定 Phantom 主钱包',
-    submitText: '确认链上提现',
+    submitText: '👻 Phantom 签字并执行提现',
     submitTone: 'cyan',
     bodyHtml: `
       <div class="modal-preview-box mono">
         <div>锁定目标地址 (只读): <b class="neon-cyan">${esc(dest)}</b></div>
         <div>热钱包可提余额 (Native+WSOL 扣除 0.0015 SOL 租金缓冲): <b>${fmtSol(availSol, 4)} SOL</b></div>
+        <div style="color:var(--gold)">🛡️ 安全校验：点击确认后必须通过绑定 Phantom 主钱包弹窗签字 (Ed25519) 方可执行链上转出</div>
       </div>
       <div class="cfg-action-row">
         <label class="cfg-field" style="flex:1">
@@ -1168,12 +1237,39 @@ async function openWithdrawModal() {
         throw new Error('请输入大于 0 的提现金额或 MAX');
       }
       if (phrase !== suffix6) throw new Error(`请输入锁定 Phantom 地址后 6 位: ${suffix6}`);
+      const provider = window.phantom?.solana || (window.solana?.isPhantom ? window.solana : null);
+      if (!provider) {
+        throw new Error('当前浏览器未检测到 Phantom 钱包插件，请在装有已锁定主钱包的浏览器中授权提现');
+      }
+      const conn = await provider.connect();
+      const connectedPk = conn?.publicKey?.toString?.() || provider.publicKey?.toString?.() || '';
+      if (connectedPk !== dest) {
+        throw new Error(`当前 Phantom 账户 (${shortAddr(connectedPk)}) 与锁定收款钱包 (${shortAddr(dest)}) 不一致，请先在 Phantom 中切换账户`);
+      }
+      const chRes = await liveReq('./api/live/wallet/withdraw-challenge', {
+        method: 'POST',
+        body: JSON.stringify({ destinationPubkey: dest, amountSol })
+      });
+      const ch = chRes?.challenge;
+      if (!ch?.nonce || !ch?.message) {
+        throw new Error('服务端未返回有效提现签名挑战');
+      }
+      const encoded = new TextEncoder().encode(ch.message);
+      const signed = await provider.signMessage(encoded, 'utf8');
+      const sigBytes = signed?.signature || signed;
+      const signature = encodeBase58(sigBytes);
       const res = await liveReq('./api/live/wallet/withdraw', {
         method: 'POST',
-        body: JSON.stringify({ destinationPubkey: dest, amountSol, execute: true, confirmPhrase: phrase })
+        body: JSON.stringify({
+          destinationPubkey: dest,
+          amountSol,
+          execute: true,
+          confirmPhrase: phrase,
+          withdrawAuth: { nonce: ch.nonce, message: ch.message, signature }
+        })
       });
       const r = res.result || res;
-      showToast(`已成功提现 ${fmtSol(r.transferSol ?? (amountSol === 'MAX' ? availSol : amountSol), 4)} SOL 至 ${shortAddr(dest)}`, 'success');
+      showToast(`Phantom 签字通过，已提现 ${fmtSol(r.transferSol ?? (amountSol === 'MAX' ? availSol : amountSol), 4)} SOL 至 ${shortAddr(dest)}`, 'success');
       await Promise.all([fetchStatus({ silentAuth: true }), fetchLedger()]);
     }
   });
@@ -1327,9 +1423,28 @@ function bindEvents() {
   // Auth Modal
   $('btnCloseAuthModal')?.addEventListener('click', closeAuthModal);
   $('btnCancelAuthModal')?.addEventListener('click', closeAuthModal);
+  $('btnRevokeTrustedIps')?.addEventListener('click', async () => {
+    try {
+      await liveReq('./api/live/auth/revoke-trusted-ips', { method: 'POST', body: JSON.stringify({}) });
+      setTrustIpPref(false);
+      liveState.ipTrusted = false;
+      liveState.trustedIpCount = 0;
+      if ($('authTrustIp')) $('authTrustIp').checked = false;
+      if ($('btnRevokeTrustedIps')) $('btnRevokeTrustedIps').hidden = true;
+      if (liveState.authMethod === 'trusted_ip' && !getToken()) {
+        liveState.authorized = false;
+        liveState.authMethod = null;
+        updateAuthButton();
+      }
+      showToast('已吊销所有同 IP 免登录白名单', 'info');
+    } catch (err) {
+      showToast(`吊销失败: ${err.message}`, 'error');
+    }
+  });
   $('btnClearAuthToken')?.addEventListener('click', () => {
     setToken('');
     liveState.authorized = false;
+    liveState.authMethod = null;
     updateAuthButton();
     if ($('authTokenInput')) $('authTokenInput').value = '';
     if ($('btnClearAuthToken')) $('btnClearAuthToken').hidden = true;
@@ -1338,6 +1453,7 @@ function bindEvents() {
   $('btnSubmitAuthToken')?.addEventListener('click', async () => {
     const val = String($('authTokenInput')?.value || '').trim();
     const remember = Boolean($('authRememberDevice')?.checked);
+    const trustIp = Boolean($('authTrustIp')?.checked);
     const errEl = $('authModalError');
     if (!val) {
       if (errEl) { errEl.hidden = false; errEl.textContent = '请输入 Token'; }
@@ -1348,10 +1464,16 @@ function bindEvents() {
     const wasAuthorized = liveState.authorized;
     try { sessionStorage.setItem('cockpitAuthToken', val); } catch {}
     const ok = await checkAuth({ promptOnFail: false });
-    if (ok) {
+    if (ok && liveState.authMethod === 'token') {
       setToken(val, { remember });
+      setTrustIpPref(trustIp);
+      let ipMsg = '';
+      if (trustIp) {
+        const tRes = await trustCurrentIp({ silent: true });
+        if (tRes?.trustedIp) ipMsg = ` · 已信任当前 IP (${tRes.trustedIp}) 7 天免登`;
+      }
       closeAuthModal();
-      showToast(remember ? '控制台已解锁（已在本机记住登录）' : '控制台已解锁（仅当前标签页有效）', 'success');
+      showToast(`${remember ? '控制台已解锁（本机已记住）' : '控制台已解锁（仅当前标签页）'}${ipMsg}`, 'success');
       window.dispatchEvent(new CustomEvent('cockpit:auth-updated'));
       await Promise.all([fetchStatus({ silentAuth: true }), fetchConfig({ silentAuth: true }).catch(() => {}), fetchLedger()]);
     } else {
@@ -1407,6 +1529,9 @@ async function bootLiveConsole() {
   drawDepositCard($('depositQrCanvas'), '');
   const authed = await checkAuth({ promptOnFail: true });
   if (authed) {
+    if (liveState.authMethod === 'token' && !liveState.ipTrusted && getTrustIpPref()) {
+      void trustCurrentIp({ silent: true });
+    }
     await Promise.all([
       fetchStatus({ silentAuth: true }),
       fetchConfig({ silentAuth: true }).catch(() => {}),

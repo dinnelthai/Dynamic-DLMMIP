@@ -45,8 +45,11 @@ export const WALLET_KEYPAIR_FILENAME = 'wallet-keypair.json';
 export const WITHDRAW_LOCK_FILENAME = 'withdraw-lock.json';
 export const RPC_QUOTA_FILENAME = 'rpc-quota.json';
 export const COCKPIT_AUTH_FILENAME = 'cockpit-auth.json';
+export const TRUSTED_IPS_FILENAME = 'trusted-ips.json';
 export const CONTROL_SOCKET_FILENAME = 'control.sock';
 export const LIVE_STATUS_FILENAME = 'live-status.json';
+
+export const DEFAULT_TRUSTED_IP_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 export const DEFAULT_ZAN_MONTHLY_CREDIT_LIMIT = 50_000_000;
 export const DEFAULT_ZAN_DAILY_CREDIT_BUDGET = Math.floor(DEFAULT_ZAN_MONTHLY_CREDIT_LIMIT / 30);
@@ -522,6 +525,140 @@ export function createPhantomBindChallenge({
     issuedAtMs,
     expiresAtMs
   };
+}
+
+export function normalizeWithdrawAmountKey(amountSol) {
+  if (amountSol == null || amountSol === '' || String(amountSol).trim().toUpperCase() === 'MAX') {
+    return 'MAX';
+  }
+  const n = Number(amountSol);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error('INVALID_WITHDRAW_AMOUNT');
+  }
+  return n.toFixed(6);
+}
+
+/**
+ * Create a single-use human-readable Phantom signMessage challenge authorizing a specific pure-SOL withdrawal.
+ */
+export function createPhantomWithdrawChallenge({
+  walletPubkey = '',
+  ownerPhantomPubkey,
+  amountSol = 'MAX',
+  ttlMs = 5 * 60_000,
+  nowMs = Date.now()
+} = {}) {
+  let ownerPk;
+  try {
+    ownerPk = new PublicKey(String(ownerPhantomPubkey || '').trim()).toBase58();
+  } catch {
+    throw new Error('INVALID_OWNER_PHANTOM_PUBKEY');
+  }
+  const amountKey = normalizeWithdrawAmountKey(amountSol);
+  const nonce = randomBytes(16).toString('hex');
+  const issuedAtMs = Number(nowMs) || Date.now();
+  const expiresAtMs = issuedAtMs + Math.max(30_000, Number(ttlMs) || 5 * 60_000);
+  const issuedIso = new Date(issuedAtMs).toISOString();
+  const expiresIso = new Date(expiresAtMs).toISOString();
+  const message = [
+    'Dynamic-DLMMIP Authorize Pure-SOL Withdrawal',
+    'Action: AUTHORIZE_PURE_SOL_WITHDRAWAL',
+    `Owner Phantom Wallet: ${ownerPk}`,
+    `Destination: ${ownerPk}`,
+    `Hosted Executor Wallet: ${walletPubkey || 'UNINITIALIZED'}`,
+    `Amount SOL: ${amountKey}`,
+    `Nonce: ${nonce}`,
+    `Issued At: ${issuedIso}`,
+    `Expires At: ${expiresIso}`,
+    'Note: Signing authorizes one withdrawal ONLY to your locked Phantom wallet above.'
+  ].join('\n');
+
+  return {
+    message,
+    nonce,
+    action: 'AUTHORIZE_PURE_SOL_WITHDRAWAL',
+    ownerPhantomPubkey: ownerPk,
+    walletPubkey: String(walletPubkey || ''),
+    amountKey,
+    issuedAtMs,
+    expiresAtMs
+  };
+}
+
+export function normalizeIpKey(rawIp) {
+  let s = String(rawIp || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s.startsWith('::ffff:')) s = s.slice(7);
+  // Strip optional brackets/port for IPv4:port or [IPv6]:port
+  if (s.startsWith('[')) {
+    const m = s.match(/^\[([^\]]+)\]/);
+    if (m) s = m[1];
+  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(s)) {
+    s = s.slice(0, s.lastIndexOf(':'));
+  }
+  if (!/^[0-9a-f:.]{3,64}$/.test(s)) return '';
+  return s;
+}
+
+export async function readTrustedIps(dataDir = DEFAULT_RISK_DATA_DIR, nowMs = Date.now()) {
+  const filePath = join(resolve(dataDir), TRUSTED_IPS_FILENAME);
+  let parsed = null;
+  try {
+    parsed = JSON.parse(await readFile(filePath, 'utf8'));
+  } catch (err) {
+    if (err?.code === 'ENOENT') return {};
+    return {};
+  }
+  const src = parsed?.entries && typeof parsed.entries === 'object' ? parsed.entries : {};
+  const active = {};
+  for (const [ip, rec] of Object.entries(src)) {
+    const key = normalizeIpKey(ip);
+    const exp = Number(rec?.expiresAtMs || 0);
+    if (key && Number.isFinite(exp) && exp > nowMs) {
+      active[key] = {
+        trustedAtMs: Number(rec?.trustedAtMs || nowMs),
+        expiresAtMs: exp
+      };
+    }
+  }
+  return active;
+}
+
+export async function addTrustedIp(dataDir = DEFAULT_RISK_DATA_DIR, rawIp, {
+  ttlMs = DEFAULT_TRUSTED_IP_TTL_MS,
+  nowMs = Date.now(),
+  maxEntries = 16
+} = {}) {
+  const ip = normalizeIpKey(rawIp);
+  if (!ip) {
+    const err = new Error('INVALID_CLIENT_IP');
+    err.statusCode = 400;
+    throw err;
+  }
+  const active = await readTrustedIps(dataDir, nowMs);
+  const clampedTtl = Math.max(60_000, Math.min(30 * 24 * 60 * 60 * 1000, Number(ttlMs) || DEFAULT_TRUSTED_IP_TTL_MS));
+  const expiresAtMs = nowMs + clampedTtl;
+  active[ip] = {trustedAtMs: nowMs, expiresAtMs};
+
+  // Bound to newest maxEntries IPs
+  const sorted = Object.entries(active).sort((a, b) => (b[1].trustedAtMs || 0) - (a[1].trustedAtMs || 0));
+  const bounded = Object.fromEntries(sorted.slice(0, Math.max(1, maxEntries)));
+  const filePath = join(resolve(dataDir), TRUSTED_IPS_FILENAME);
+  await writeFileAtomic0600(filePath, JSON.stringify({schemaVersion: 1, entries: bounded}, null, 2) + '\n');
+  return {trustedIp: ip, expiresAtMs, trustedIpCount: Object.keys(bounded).length};
+}
+
+export async function isIpTrusted(dataDir = DEFAULT_RISK_DATA_DIR, rawIp, nowMs = Date.now()) {
+  const ip = normalizeIpKey(rawIp);
+  if (!ip) return false;
+  const active = await readTrustedIps(dataDir, nowMs);
+  return Boolean(active[ip] && active[ip].expiresAtMs > nowMs);
+}
+
+export async function clearTrustedIps(dataDir = DEFAULT_RISK_DATA_DIR) {
+  const filePath = join(resolve(dataDir), TRUSTED_IPS_FILENAME);
+  await writeFileAtomic0600(filePath, JSON.stringify({schemaVersion: 1, entries: {}}, null, 2) + '\n');
+  return {cleared: true};
 }
 
 /**

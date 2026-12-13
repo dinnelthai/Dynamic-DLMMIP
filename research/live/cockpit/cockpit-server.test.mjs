@@ -1293,3 +1293,261 @@ test('Audit Regression & UI<->Backend Contract: status/config/ledger/flatten/wit
   }
 });
 
+test('Same-IP Trust Auto-Login (CF-Connecting-IP & anti-spoof) + Mandatory Phantom Ed25519 Signature on Withdrawal', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'cp-ip-'));
+  const liveDir = join(tmpDir, 'live-executor');
+  const tok = 'ip-trust-secret-token';
+  const owner = createEd25519Signer();
+  const attacker = createEd25519Signer();
+
+  const app = createCockpitApp({
+    rootDir: ROOT,
+    dataDir: tmpDir,
+    liveDataDir: liveDir,
+    idlPath: IDL_PATH,
+    enableNetworkRpc: false,
+    authToken: tok,
+    fetcher: async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === 'getMultipleAccounts') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            context: {slot: 400_000_000},
+            value: [
+              {lamports: 2_000_000_000, data: ['', 'base64'], owner: '11111111111111111111111111111111'},
+              null
+            ]
+          }
+        }), {status: 200});
+      }
+      if (body.method === 'getRecentPrioritizationFees') {
+        return new Response(JSON.stringify({jsonrpc: '2.0', id: body.id, result: [{prioritizationFee: 5000}]}), {status: 200});
+      }
+      if (body.method === 'getLatestBlockhash') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {context: {slot: 400_000_000}, value: {blockhash: PublicKey.default.toBase58(), lastValidBlockHeight: 400_000_100}}
+        }), {status: 200});
+      }
+      if (body.method === 'simulateTransaction') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {context: {slot: 400_000_000}, value: {err: null, unitsConsumed: 35000, logs: []}}
+        }), {status: 200});
+      }
+      return new Response(JSON.stringify({jsonrpc: '2.0', id: body.id, result: null}), {status: 200});
+    }
+  });
+
+  try {
+    const homeIp = '203.0.113.42';
+    const otherIp = '198.51.100.77';
+
+    // 1. Before trusting homeIp, second Mac without token gets 401
+    const rUnauthHome = makeMockReqRes('GET', '/api/live/status', {
+      headers: {host: 'dlmm.flowgateai.com', 'cf-connecting-ip': homeIp},
+      remoteAddress: '127.0.0.1'
+    });
+    await app.handler(rUnauthHome.req, rUnauthHome.res);
+    assert.equal(rUnauthHome.result().statusCode, 401);
+
+    // 2. First Mac authenticates with token & trusts homeIp (via Cloudflare CF-Connecting-IP behind loopback Caddy)
+    const rTrust = makeMockReqRes('POST', '/api/live/auth/trust-ip', {
+      headers: {
+        host: 'dlmm.flowgateai.com',
+        origin: 'https://dlmm.flowgateai.com',
+        'x-cockpit-token': tok,
+        'cf-connecting-ip': homeIp,
+        'x-forwarded-for': `${homeIp}, 172.70.1.9`
+      },
+      remoteAddress: '127.0.0.1',
+      body: {ttlDays: 7}
+    });
+    await app.handler(rTrust.req, rTrust.res);
+    assert.equal(rTrust.result().statusCode, 200);
+    assert.equal(rTrust.result().json().trustedIp, homeIp);
+
+    // 3. Second Mac on same homeIp accesses /api/live/auth-check?detail=1 & /api/live/status WITHOUT token -> 200
+    const rSecondMacCheck = makeMockReqRes('GET', '/api/live/auth-check?detail=1', {
+      headers: {host: 'dlmm.flowgateai.com', 'cf-connecting-ip': homeIp, 'x-forwarded-for': `${homeIp}, 172.70.2.8`},
+      remoteAddress: '127.0.0.1'
+    });
+    await app.handler(rSecondMacCheck.req, rSecondMacCheck.res);
+    assert.equal(rSecondMacCheck.result().statusCode, 200);
+    assert.equal(rSecondMacCheck.result().json().authMethod, 'trusted_ip');
+    assert.equal(rSecondMacCheck.result().json().ipTrusted, true);
+
+    const rSecondMacStatus = makeMockReqRes('GET', '/api/live/status', {
+      headers: {host: 'dlmm.flowgateai.com', 'cf-connecting-ip': homeIp},
+      remoteAddress: '127.0.0.1'
+    });
+    await app.handler(rSecondMacStatus.req, rSecondMacStatus.res);
+    assert.equal(rSecondMacStatus.result().statusCode, 200);
+
+    // 4. Different IP (or direct non-loopback client spoofing CF-Connecting-IP) is rejected with 401
+    const rOtherIp = makeMockReqRes('GET', '/api/live/status', {
+      headers: {host: 'dlmm.flowgateai.com', 'cf-connecting-ip': otherIp},
+      remoteAddress: '127.0.0.1'
+    });
+    await app.handler(rOtherIp.req, rOtherIp.res);
+    assert.equal(rOtherIp.result().statusCode, 401);
+
+    const rSpoofDirect = makeMockReqRes('GET', '/api/live/status', {
+      headers: {host: 'dlmm.flowgateai.com', 'cf-connecting-ip': homeIp},
+      remoteAddress: otherIp
+    });
+    await app.handler(rSpoofDirect.req, rSpoofDirect.res);
+    assert.equal(rSpoofDirect.result().statusCode, 401, 'must never trust CF-Connecting-IP from non-loopback socket');
+
+    // 5. trusted_ip session cannot re-extend IP trust (403 TOKEN_REQUIRED_TO_TRUST_IP)
+    const rExtend = makeMockReqRes('POST', '/api/live/auth/trust-ip', {
+      headers: {host: 'dlmm.flowgateai.com', origin: 'https://dlmm.flowgateai.com', 'cf-connecting-ip': homeIp},
+      remoteAddress: '127.0.0.1',
+      body: {ttlDays: 30}
+    });
+    await app.handler(rExtend.req, rExtend.res);
+    assert.equal(rExtend.result().statusCode, 403);
+    assert.equal(rExtend.result().json().error, 'TOKEN_REQUIRED_TO_TRUST_IP');
+
+    // 6. Mandatory Phantom Ed25519 signature on real withdrawal (execute: true)
+    await app.handler(...Object.values(makeMockReqRes('POST', '/api/live/wallet/init', {
+      headers: {'x-cockpit-token': tok}, body: {}
+    })).slice(0, 2));
+    const rCh = makeMockReqRes('POST', '/api/live/wallet/phantom-challenge', {
+      headers: {'x-cockpit-token': tok}, body: {ownerPhantomPubkey: owner.pubkeyBase58}
+    });
+    await app.handler(rCh.req, rCh.res);
+    const bindCh = rCh.result().json().challenge;
+    const rBind = makeMockReqRes('POST', '/api/live/wallet/phantom-bind', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        ownerPhantomPubkey: owner.pubkeyBase58,
+        nonce: bindCh.nonce,
+        message: bindCh.message,
+        signature: owner.signMessage(bindCh.message),
+        lock: true
+      }
+    });
+    await app.handler(rBind.req, rBind.res);
+    assert.equal(rBind.result().statusCode, 200);
+
+    // 6a. Execute withdraw WITHOUT Phantom signature -> 401 PHANTOM_WITHDRAW_AUTH_REQUIRED
+    const rNoSig = makeMockReqRes('POST', '/api/live/wallet/withdraw', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        destinationPubkey: owner.pubkeyBase58,
+        amountSol: 0.5,
+        execute: true,
+        confirmPhrase: owner.pubkeyBase58.slice(-6)
+      }
+    });
+    await app.handler(rNoSig.req, rNoSig.res);
+    assert.equal(rNoSig.result().statusCode, 401);
+    assert.equal(rNoSig.result().json().error, 'PHANTOM_WITHDRAW_AUTH_REQUIRED');
+
+    // 6b. Request withdraw challenge & test attacker wrong signature -> 401 PHANTOM_WITHDRAW_SIGNATURE_INVALID
+    const rWCh1 = makeMockReqRes('POST', '/api/live/wallet/withdraw-challenge', {
+      headers: {'x-cockpit-token': tok},
+      body: {destinationPubkey: owner.pubkeyBase58, amountSol: 0.5}
+    });
+    await app.handler(rWCh1.req, rWCh1.res);
+    assert.equal(rWCh1.result().statusCode, 200);
+    const wCh1 = rWCh1.result().json().challenge;
+
+    const rBadSig = makeMockReqRes('POST', '/api/live/wallet/withdraw', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        destinationPubkey: owner.pubkeyBase58,
+        amountSol: 0.5,
+        execute: true,
+        confirmPhrase: owner.pubkeyBase58.slice(-6),
+        withdrawAuth: {nonce: wCh1.nonce, message: wCh1.message, signature: attacker.signMessage(wCh1.message)}
+      }
+    });
+    await app.handler(rBadSig.req, rBadSig.res);
+    assert.equal(rBadSig.result().statusCode, 401);
+    assert.equal(rBadSig.result().json().error, 'PHANTOM_WITHDRAW_SIGNATURE_INVALID');
+
+    // 6c. Tampering amount after signing -> 400 WITHDRAW_CHALLENGE_MISMATCH
+    const rWCh2 = makeMockReqRes('POST', '/api/live/wallet/withdraw-challenge', {
+      headers: {'x-cockpit-token': tok},
+      body: {destinationPubkey: owner.pubkeyBase58, amountSol: 0.5}
+    });
+    await app.handler(rWCh2.req, rWCh2.res);
+    const wCh2 = rWCh2.result().json().challenge;
+    const rTamperAmt = makeMockReqRes('POST', '/api/live/wallet/withdraw', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        destinationPubkey: owner.pubkeyBase58,
+        amountSol: 'MAX',
+        execute: true,
+        confirmPhrase: owner.pubkeyBase58.slice(-6),
+        withdrawAuth: {nonce: wCh2.nonce, message: wCh2.message, signature: owner.signMessage(wCh2.message)}
+      }
+    });
+    await app.handler(rTamperAmt.req, rTamperAmt.res);
+    assert.equal(rTamperAmt.result().statusCode, 400);
+    assert.equal(rTamperAmt.result().json().error, 'WITHDRAW_CHALLENGE_MISMATCH');
+
+    // 6d. Valid owner signature passes auth guard (reaches RPC_URL_REQUIRED since no RPC configured) & nonce cannot be replayed
+    const rWCh3 = makeMockReqRes('POST', '/api/live/wallet/withdraw-challenge', {
+      headers: {'x-cockpit-token': tok},
+      body: {destinationPubkey: owner.pubkeyBase58, amountSol: 0.5}
+    });
+    await app.handler(rWCh3.req, rWCh3.res);
+    const wCh3 = rWCh3.result().json().challenge;
+    const validAuth = {nonce: wCh3.nonce, message: wCh3.message, signature: owner.signMessage(wCh3.message)};
+
+    const rGoodSig = makeMockReqRes('POST', '/api/live/wallet/withdraw', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        destinationPubkey: owner.pubkeyBase58,
+        amountSol: 0.5,
+        execute: true,
+        confirmPhrase: owner.pubkeyBase58.slice(-6),
+        withdrawAuth: validAuth
+      }
+    });
+    await app.handler(rGoodSig.req, rGoodSig.res);
+    assert.equal(rGoodSig.result().statusCode, 400);
+    assert.equal(rGoodSig.result().json().error, 'RPC_URL_REQUIRED', 'valid Phantom signature must pass auth & reach withdrawal execution');
+
+    const rReplay = makeMockReqRes('POST', '/api/live/wallet/withdraw', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        destinationPubkey: owner.pubkeyBase58,
+        amountSol: 0.5,
+        execute: true,
+        confirmPhrase: owner.pubkeyBase58.slice(-6),
+        withdrawAuth: validAuth
+      }
+    });
+    await app.handler(rReplay.req, rReplay.res);
+    assert.equal(rReplay.result().statusCode, 400);
+    assert.equal(rReplay.result().json().error, 'WITHDRAW_CHALLENGE_EXPIRED', 'used withdraw nonce must not replay');
+
+    // 7. Revoke trusted IPs immediately drops second Mac back to 401
+    const rRevoke = makeMockReqRes('POST', '/api/live/auth/revoke-trusted-ips', {
+      headers: {host: 'dlmm.flowgateai.com', origin: 'https://dlmm.flowgateai.com', 'cf-connecting-ip': homeIp},
+      remoteAddress: '127.0.0.1',
+      body: {}
+    });
+    await app.handler(rRevoke.req, rRevoke.res);
+    assert.equal(rRevoke.result().statusCode, 200);
+
+    const rAfterRevoke = makeMockReqRes('GET', '/api/live/status', {
+      headers: {host: 'dlmm.flowgateai.com', 'cf-connecting-ip': homeIp},
+      remoteAddress: '127.0.0.1'
+    });
+    await app.handler(rAfterRevoke.req, rAfterRevoke.res);
+    assert.equal(rAfterRevoke.result().statusCode, 401);
+  } finally {
+    await app.shutdown();
+    await rm(tmpDir, {recursive: true, force: true});
+  }
+});
+

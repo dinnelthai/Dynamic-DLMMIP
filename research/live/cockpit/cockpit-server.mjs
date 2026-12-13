@@ -14,20 +14,28 @@ import {createAutopilotLogger} from './autopilot-logger.mjs';
 import {
   CONTROL_SOCKET_FILENAME,
   LIVE_STATUS_FILENAME,
+  addTrustedIp,
   bindAndLockPhantomOwner,
+  clearTrustedIps,
   createPhantomBindChallenge,
+  createPhantomWithdrawChallenge,
   createRpcQuotaTracker,
   deriveWsUrlFromRpc,
   ensureCockpitAuthToken,
   executePureSolWithdrawal,
   extractUrlPathSecrets,
   initIsolatedHotWallet,
+  isIpTrusted,
   loadRuntimeConfig,
   maskRpcUrlForDisplay,
   maskRuntimeConfig,
+  normalizeIpKey,
+  normalizeWithdrawAmountKey,
+  readTrustedIps,
   readWithdrawLock,
   saveRuntimeConfig,
-  sendControlCommand
+  sendControlCommand,
+  verifyPhantomSignature
 } from '../executor/live-config.mjs';
 import {createRiskGuard,redactSecrets} from '../executor/risk-guard.mjs';
 import {runEmergencyFlatten} from '../executor/jupiter-liquidator.mjs';
@@ -69,11 +77,15 @@ function isTrustedLoopbackAddr(addr){
 function getClientIp(req){
   const remote=String(req.socket?.remoteAddress||'').trim();
   const xff=String(req.headers?.['x-forwarded-for']||'').trim();
-  if(xff&&isTrustedLoopbackAddr(remote)){
-    const parts=xff.split(',').map(s=>s.trim()).filter(Boolean);
-    if(parts.length)return parts[parts.length-1];
+  if(isTrustedLoopbackAddr(remote)){
+    const cfIp=normalizeIpKey(req.headers?.['cf-connecting-ip']||'');
+    if(cfIp)return cfIp;
+    if(xff){
+      const parts=xff.split(',').map(s=>s.trim()).filter(Boolean);
+      if(parts.length)return normalizeIpKey(parts[parts.length-1])||parts[parts.length-1];
+    }
   }
-  return remote||'local';
+  return normalizeIpKey(remote)||remote||'local';
 }
 function safeTokenEquals(a,b){
   if(typeof a!=='string'||typeof b!=='string'||!a||!b)return false;
@@ -93,7 +105,7 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idl
   const controlSocketPath=join(resolvedLiveDataDir,CONTROL_SOCKET_FILENAME);
   const liveStatusPath=join(resolvedLiveDataDir,LIVE_STATUS_FILENAME);
   const liveLedgerPath=join(resolvedLiveDataDir,'realized-ledger.jsonl');
-  const sessions=new Map(),marketCache=new Map(),poolMetaCache=new Map(),candleCache=new Map(),candleInFlight=new Map(),liveSlotTicks=new Map(),externalCache=new Map(),autoSseClients=new Set(),rpcIpLimits=new Map(),pendingPhantomChallenges=new Map();
+  const sessions=new Map(),marketCache=new Map(),poolMetaCache=new Map(),candleCache=new Map(),candleInFlight=new Map(),liveSlotTicks=new Map(),externalCache=new Map(),autoSseClients=new Set(),rpcIpLimits=new Map(),pendingPhantomChallenges=new Map(),pendingWithdrawChallenges=new Map();
   const MAX_SSE_CLIENTS=32,MAX_SSE_PER_IP=4,MAX_PHANTOM_CHALLENGES=100,SEC_HEADERS={'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'};
   const setBounded=(map,key,val,limit)=>{if(map.has(key))map.delete(key);map.set(key,val);while(map.size>limit)map.delete(map.keys().next().value);};
   let liveAuthPromise=null;
@@ -108,12 +120,24 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idl
     const info=await resolveLiveAuthInfo();
     return info?.token||'';
   }
-  async function isLiveAuthorized(req){
+  async function resolveLiveAuth(req){
+    const clientIp=normalizeIpKey(getClientIp(req));
     const expected=await getLiveAuthToken();
-    if(!expected)return false;
+    if(!expected)return {authorized:false,authMethod:null,clientIp};
     const authHdr=String(req.headers?.authorization||''),bearer=authHdr.startsWith('Bearer ')?authHdr.slice(7).trim():'';
     const hdrTok=String(req.headers?.['x-cockpit-token']||'').trim();
-    return safeTokenEquals(bearer,expected)||safeTokenEquals(hdrTok,expected);
+    if(safeTokenEquals(bearer,expected)||safeTokenEquals(hdrTok,expected)){
+      return {authorized:true,authMethod:'token',clientIp};
+    }
+    if(clientIp&&await isIpTrusted(resolvedLiveDataDir,clientIp)){
+      return {authorized:true,authMethod:'trusted_ip',clientIp};
+    }
+    return {authorized:false,authMethod:null,clientIp};
+  }
+  function pruneExpiredWithdrawChallenges(nowMs=Date.now()){
+    for(const [k,v] of pendingWithdrawChallenges.entries()){
+      if(!v||nowMs>v.expiresAtMs)pendingWithdrawChallenges.delete(k);
+    }
   }
   function collectConfigSecrets(cfg,extra={}){
     const out=[];
@@ -457,10 +481,39 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idl
             sendJson(res,403,{error:'ORIGIN_REQUIRED'});return;
           }
         }
-        const liveAuthorized=await isLiveAuthorized(req);
-        if(!liveAuthorized){sendJson(res,401,{error:'UNAUTHORIZED'});return;}
+        const liveAuth=await resolveLiveAuth(req);
+        if(!liveAuth.authorized){sendJson(res,401,{error:'UNAUTHORIZED'});return;}
         if(req.method==='GET'&&path==='/api/live/auth-check'){
+          if(url.searchParams.get('detail')==='1'){
+            const activeIps=await readTrustedIps(resolvedLiveDataDir).catch(()=>({}));
+            sendJson(res,200,{
+              ok:true,
+              authorized:true,
+              authMethod:liveAuth.authMethod,
+              clientIp:liveAuth.clientIp||'',
+              ipTrusted:Boolean(liveAuth.clientIp&&activeIps[liveAuth.clientIp]),
+              trustedIpCount:Object.keys(activeIps).length
+            });return;
+          }
           sendJson(res,200,{ok:true,authorized:true});return;
+        }
+        if(req.method==='POST'&&path==='/api/live/auth/trust-ip'){
+          if(liveAuth.authMethod!=='token'){
+            sendJson(res,403,{ok:false,error:'TOKEN_REQUIRED_TO_TRUST_IP'});return;
+          }
+          const body=await readJsonBody(req).catch(()=>({}));
+          const ttlDays=Number(body?.ttlDays);
+          const ttlMs=Number.isFinite(ttlDays)&&ttlDays>0?Math.min(30,ttlDays)*24*60*60*1000:undefined;
+          try{
+            const rec=await addTrustedIp(resolvedLiveDataDir,liveAuth.clientIp,{ttlMs});
+            sendJson(res,200,{ok:true,...rec});return;
+          }catch(err){
+            sendJson(res,err?.statusCode||400,{ok:false,error:err?.message||'TRUST_IP_FAILED'});return;
+          }
+        }
+        if(req.method==='POST'&&path==='/api/live/auth/revoke-trusted-ips'){
+          await clearTrustedIps(resolvedLiveDataDir);
+          sendJson(res,200,{ok:true,revoked:true});return;
         }
         if(req.method==='GET'&&path==='/api/live/status'){
           const [ctrl,cfg,withdrawLock]=await Promise.all([
@@ -848,6 +901,31 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idl
             lockedAt:lockRecord.lockedAt
           });return;
         }
+        if(req.method==='POST'&&path==='/api/live/wallet/withdraw-challenge'){
+          const body=await readJsonBody(req);
+          const lock=await readWithdrawLock(resolvedLiveDataDir);
+          if(!lock?.locked||!lock?.ownerPhantomPubkey){
+            sendJson(res,409,{ok:false,error:'WITHDRAW_ADDRESS_NOT_LOCKED'});return;
+          }
+          const dest=String(body.destinationPubkey||lock.ownerPhantomPubkey).trim();
+          if(dest!==lock.ownerPhantomPubkey){
+            sendJson(res,403,{ok:false,error:'WITHDRAW_DESTINATION_MISMATCH'});return;
+          }
+          let challenge;
+          try{
+            const cfg=await loadRuntimeConfig(resolvedLiveDataDir);
+            pruneExpiredWithdrawChallenges();
+            challenge=createPhantomWithdrawChallenge({
+              walletPubkey:cfg.walletPubkey||'',
+              ownerPhantomPubkey:lock.ownerPhantomPubkey,
+              amountSol:body.amountSol??'MAX'
+            });
+          }catch(err){
+            sendJson(res,400,{ok:false,error:err?.message||'INVALID_WITHDRAW_CHALLENGE_REQUEST'});return;
+          }
+          setBounded(pendingWithdrawChallenges,challenge.nonce,challenge,MAX_PHANTOM_CHALLENGES);
+          sendJson(res,200,{ok:true,challenge});return;
+        }
         if(req.method==='POST'&&path==='/api/live/wallet/withdraw'){
           const body=await readJsonBody(req);
           const dest=String(body.destinationPubkey||'').trim();
@@ -855,6 +933,41 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idl
           if(execute){
             if(dest.length<6||body.confirmPhrase!==dest.slice(-6)){
               sendJson(res,400,{ok:false,error:'CONFIRM_PHRASE_MISMATCH'});return;
+            }
+            const lock=await readWithdrawLock(resolvedLiveDataDir);
+            if(!lock?.locked||!lock?.ownerPhantomPubkey){
+              sendJson(res,409,{ok:false,error:'WITHDRAW_ADDRESS_NOT_LOCKED'});return;
+            }
+            if(dest!==lock.ownerPhantomPubkey){
+              sendJson(res,403,{ok:false,error:'WITHDRAW_DESTINATION_MISMATCH'});return;
+            }
+            const wa=body.withdrawAuth;
+            if(!wa||typeof wa!=='object'||!String(wa.nonce||'').trim()||!String(wa.message||'').trim()||!wa.signature){
+              sendJson(res,401,{ok:false,error:'PHANTOM_WITHDRAW_AUTH_REQUIRED'});return;
+            }
+            let amountKey;
+            try{amountKey=normalizeWithdrawAmountKey(body.amountSol??'MAX');}
+            catch{sendJson(res,400,{ok:false,error:'INVALID_WITHDRAW_AMOUNT'});return;}
+            pruneExpiredWithdrawChallenges();
+            const nonce=String(wa.nonce).trim();
+            const entry=pendingWithdrawChallenges.get(nonce);
+            if(!entry){
+              sendJson(res,400,{ok:false,error:'WITHDRAW_CHALLENGE_EXPIRED'});return;
+            }
+            pendingWithdrawChallenges.delete(nonce);
+            if(Date.now()>entry.expiresAtMs){
+              sendJson(res,400,{ok:false,error:'WITHDRAW_CHALLENGE_EXPIRED'});return;
+            }
+            if(entry.ownerPhantomPubkey!==lock.ownerPhantomPubkey||entry.amountKey!==amountKey||entry.message!==wa.message){
+              sendJson(res,400,{ok:false,error:'WITHDRAW_CHALLENGE_MISMATCH'});return;
+            }
+            const sigOk=verifyPhantomSignature({
+              publicKeyBase58:lock.ownerPhantomPubkey,
+              message:wa.message,
+              signatureBase58OrBytes:wa.signature
+            });
+            if(!sigOk){
+              sendJson(res,401,{ok:false,error:'PHANTOM_WITHDRAW_SIGNATURE_INVALID'});return;
             }
           }
           const ctrl=await tryControlCommand('WALLET_WITHDRAW',{

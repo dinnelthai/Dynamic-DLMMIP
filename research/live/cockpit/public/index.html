@@ -661,17 +661,23 @@
         <h3 id="authModalTitle">🔒 解锁实盘控制台权限</h3>
         <button type="button" id="btnCloseAuthModal" class="btn-xs">✕</button>
       </div>
-      <p class="modal-desc">请输入启动服务时配置的 <code>COCKPIT_AUTH_TOKEN</code>。托管热钱包私钥始终隔离保存在 VPS <code>0600</code> 文件中，浏览器<strong>绝不存储私钥</strong>，且提款目标已锁死为您签名绑定的唯一 Phantom 地址。</p>
+      <p class="modal-desc">请输入启动服务时配置的 <code>COCKPIT_AUTH_TOKEN</code>。托管热钱包私钥始终隔离保存在 VPS <code>0600</code> 文件中，浏览器<strong>绝不存储私钥</strong>，且<strong>每次真实提现均强制要求绑定 Phantom 钱包弹窗签字授权</strong>。</p>
+      <div id="authIpStatusHint" class="modal-preview-box mono" hidden></div>
       <label class="cfg-field">
         <span>X-Cockpit-Token</span>
         <input type="password" id="authTokenInput" autocomplete="off" placeholder="输入访问令牌…">
       </label>
       <label class="cfg-checkbox">
         <input type="checkbox" id="authRememberDevice" checked>
-        <span>在本机浏览器记住登录状态（多台个人 Mac 看盘免重复输入，可随时一键清除）</span>
+        <span>在本机浏览器记住登录状态</span>
+      </label>
+      <label class="cfg-checkbox">
+        <input type="checkbox" id="authTrustIp" checked>
+        <span>信任当前公网 IP（7 天内同网络其他 Mac / 手机免登录看盘与操控；提现仍必须 Phantom 钱包签字）</span>
       </label>
       <div id="authModalError" class="modal-error mono" hidden></div>
       <div class="modal-actions">
+        <button type="button" id="btnRevokeTrustedIps" class="btn-tool" hidden>吊销同IP免登</button>
         <button type="button" id="btnClearAuthToken" class="btn-tool" hidden>清除本机令牌</button>
         <button type="button" id="btnCancelAuthModal" class="btn-tool">取消</button>
         <button type="button" id="btnSubmitAuthToken" class="btn-live-action cyan">验证并解锁</button>
