@@ -1202,3 +1202,102 @@ test('P1-3 & P2-2: post-SIMD-0194 exact ATA rent (754_475 lamports) in getAtaBal
   const serializedReport = JSON.stringify(flatReport);
   assert.equal(serializedReport.includes(secretKey), false, 'P2-2: runEmergencyFlatten report must redact jupiterApiKey from all error/reason strings');
 });
+
+test('urgent slippageLadderBps [150, 300, 500] escalates on slippage/sim failure with on-chain ATA check and urgent priority fee', async () => {
+  const walletKp = Keypair.generate();
+  const mintX = Keypair.generate().publicKey.toBase58();
+  const ataX = getAssociatedTokenAddressSync(new PublicKey(mintX), walletKp.publicKey, false, TOKEN_PROGRAM_ID).toBase58();
+  const rawSwapTx = makeMockSwapTxBase64(walletKp.publicKey);
+  const quotedSlippages = [];
+  const swapPriorities = [];
+  let ataBalance = 5_000_000n;
+  let sendCount = 0;
+
+  const liquidator = createJupiterLiquidator({
+    walletKeypair: walletKp,
+    dryRun: false,
+    liveTradingArmed: true,
+    rpcCall: async (method) => {
+      if (method === 'getRecentPrioritizationFees') return [{prioritizationFee: 200_000}];
+      if (method === 'getAccountInfo') {
+        return {
+          context: {slot: 9000},
+          value: {
+            lamports: 2_039_280,
+            owner: TOKEN_PROGRAM_ID.toBase58(),
+            data: [encodeTokenAccountBuffer({mint: mintX, owner: walletKp.publicKey.toBase58(), amount: ataBalance}).toString('base64'), 'base64']
+          }
+        };
+      }
+      if (method === 'getLatestBlockhash') return {context: {slot: 9000}, value: {blockhash: MOCK_BLOCKHASH, lastValidBlockHeight: 9500}};
+      if (method === 'simulateTransaction') {
+        // Tier 2 (300bps) fails simulation; Tier 1 (150bps) and Tier 3 (500bps) pass simulation
+        const lastSlip = quotedSlippages[quotedSlippages.length - 1];
+        if (lastSlip === 300) {
+          return {context: {slot: 9001}, value: {err: {InstructionError: [0, {Custom: 6001}]}, unitsConsumed: 50000, logs: []}};
+        }
+        return {context: {slot: 9001}, value: {err: null, unitsConsumed: 120000, logs: []}};
+      }
+      if (method === 'sendTransaction') {
+        sendCount++;
+        return `ladder-sig-${sendCount}`;
+      }
+      if (method === 'getSignatureStatuses') {
+        const lastSlip = quotedSlippages[quotedSlippages.length - 1];
+        if (lastSlip === 150) {
+          // Tier 1 (150bps) fails on-chain with Jupiter SlippageToleranceExceeded (6001)
+          return {context: {slot: 9002}, value: [{slot: 9002, err: {InstructionError: [1, {Custom: 6001}]}, confirmationStatus: 'confirmed'}]};
+        }
+        // Tier 3 (500bps) confirms and zeroes ATA
+        ataBalance = 0n;
+        return {context: {slot: 9005}, value: [{slot: 9005, err: null, confirmationStatus: 'confirmed'}]};
+      }
+      throw new Error(`Unexpected RPC: ${method}`);
+    },
+    fetcher: async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/quote')) {
+        const parsed = new URL(u);
+        const slip = Number(parsed.searchParams.get('slippageBps'));
+        quotedSlippages.push(slip);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            inputMint: mintX,
+            outputMint: WSOL_MINT,
+            inAmount: String(ataBalance),
+            outAmount: '920000000',
+            priceImpactPct: '0.008',
+            routePlan: []
+          })
+        };
+      }
+      if (u.includes('/swap')) {
+        const body = JSON.parse(opts.body);
+        swapPriorities.push(Number(body?.prioritizationFeeLamports ?? 0));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({swapTransaction: rawSwapTx, lastValidBlockHeight: 9500})
+        };
+      }
+      throw new Error(`Unexpected fetch: ${u}`);
+    }
+  });
+
+  const res = await liquidator.liquidateTokenToSol({
+    inputMint: mintX,
+    amountRaw: 5_000_000n,
+    ataAddress: ataX,
+    slippageLadderBps: [150, 300, 500],
+    urgent: true,
+    closeEmptyAta: false
+  });
+
+  assert.equal(res.status, 'CONFIRMED');
+  assert.deepEqual(quotedSlippages, [150, 300, 500]);
+  assert.equal(res.chunks[0].usedSlippageBps, 500);
+  assert.equal(res.chunks[0].slippageEscalations, 2);
+  assert.ok(swapPriorities[0] >= 120_000, `urgent priority fee should scale up (got ${swapPriorities[0]})`);
+});

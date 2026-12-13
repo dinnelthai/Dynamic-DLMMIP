@@ -61,6 +61,9 @@ export const DEFAULT_EXECUTOR_CONFIG = Object.freeze({
   defaultPriorityMicroLamports: 25000,
   minPriorityMicroLamports: 5000,
   maxPriorityMicroLamports: 250000,
+  urgentMinPriorityMicroLamports: 100000,
+  urgentMaxPriorityMicroLamports: 1500000,
+  urgentPriorityMultiplier: 2.0,
   maxRetries: 2,
   confirmTimeoutMs: 95000,
   confirmPollMs: 1200,
@@ -802,7 +805,14 @@ export function createTxExecutor({
     ? walletKeypair.publicKey
     : (walletPubkey instanceof PublicKey ? walletPubkey : (walletPubkey ? new PublicKey(walletPubkey) : null));
 
-  async function estimatePriorityFeeMicroLamports(writableKeys = []) {
+  async function estimatePriorityFeeMicroLamports(writableKeys = [], {urgent = false} = {}) {
+    const minFee = urgent
+      ? Math.max(cfg.minPriorityMicroLamports, cfg.urgentMinPriorityMicroLamports)
+      : cfg.minPriorityMicroLamports;
+    const maxFee = urgent
+      ? Math.max(cfg.maxPriorityMicroLamports, cfg.urgentMaxPriorityMicroLamports)
+      : cfg.maxPriorityMicroLamports;
+    const mult = urgent ? Math.max(1, Number(cfg.urgentPriorityMultiplier) || 2.0) : 1;
     try {
       const addresses = [...new Set(writableKeys.map(k => (k instanceof PublicKey ? k.toBase58() : String(k))))].slice(0, 32);
       const fees = await callRpc('getRecentPrioritizationFees', [addresses]);
@@ -813,13 +823,13 @@ export function createTxExecutor({
           .sort((a, b) => a - b);
         if (vals.length > 0) {
           const p75 = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.75))];
-          return Math.max(cfg.minPriorityMicroLamports, Math.min(cfg.maxPriorityMicroLamports, Math.round(p75)));
+          return Math.max(minFee, Math.min(maxFee, Math.round(p75 * mult)));
         }
       }
     } catch {
       // Fallback to configured default
     }
-    return cfg.defaultPriorityMicroLamports;
+    return urgent ? Math.max(cfg.defaultPriorityMicroLamports, minFee) : cfg.defaultPriorityMicroLamports;
   }
 
   async function getLatestBlockhash() {
@@ -970,16 +980,22 @@ export function createTxExecutor({
     skipBlockhashFetch = false,
     confirmTimeoutMs = null,
     minContextSlot = 0,
-    retryDelayMs = 300
+    retryDelayMs = 300,
+    urgent = false
   }) {
-    const priorityMicroLamports = await estimatePriorityFeeMicroLamports(priorityFeeKeys);
+    const basePriorityMicroLamports = await estimatePriorityFeeMicroLamports(priorityFeeKeys, {urgent});
+    const urgentCap = Math.max(cfg.maxPriorityMicroLamports, cfg.urgentMaxPriorityMicroLamports);
     const maxAttempts = Math.max(1, cfg.maxRetries + 1);
     const callerMinSlot = Math.max(0, Math.trunc(Number(minContextSlot) || 0));
     const effRetryDelayMs = Math.max(10, Number(retryDelayMs) || 300);
     let lastError = null;
     let lastCandidateSig = null;
+    let priorityMicroLamports = basePriorityMicroLamports;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      priorityMicroLamports = urgent && attempt > 1
+        ? Math.min(urgentCap, Math.round(basePriorityMicroLamports * Math.pow(1.5, attempt - 1)))
+        : basePriorityMicroLamports;
       // Idempotency guard BEFORE any retry: verify position/action didn't already land on-chain!
       if (canBroadcast && attempt > 1 && typeof idempotencyCheck === 'function') {
         const alreadyDone = await idempotencyCheck(attempt);
@@ -1239,7 +1255,8 @@ export function createTxExecutor({
     bpsToRemove = 10000,
     isEmpty = false,
     includeClaimFee = true,
-    ensureUserAtas = true
+    ensureUserAtas = true,
+    urgent = false
   }) {
     if (!resolvedWalletPubkey) {
       throw new Error('WALLET_PUBKEY_REQUIRED');
@@ -1305,6 +1322,7 @@ export function createTxExecutor({
           }),
           extraSigners: [],
           priorityFeeKeys: [market.pool, posStr],
+          urgent,
           idempotencyCheck: isFinal ? (async () => !(await checkAccountExistsOnChain(posStr))) : null
         });
 
@@ -1373,6 +1391,7 @@ export function createTxExecutor({
       }),
       extraSigners: [],
       priorityFeeKeys: [market.pool, posStr],
+      urgent,
       // On close retry, if position account is already gone (null), close already succeeded!
       idempotencyCheck: async () => !(await checkAccountExistsOnChain(posStr))
     });

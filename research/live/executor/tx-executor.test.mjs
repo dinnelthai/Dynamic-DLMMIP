@@ -893,3 +893,60 @@ test('P0-1 & P1-1: confirmSignature survives transient getSignatureStatuses erro
   assert.equal(buildCount, 1, 'must NOT re-sign/rebuild tx when idempotencyCheck confirms attempt 1 landed');
   assert.equal(idempChecks, 1);
 });
+
+test('urgent stop-loss priority fee boosts 2x with 100k floor / 1.5M cap and escalates 1.5x on retry', async () => {
+  const walletKp = Keypair.generate();
+  const makeSimpleTx = bh => {
+    const msg = new TransactionMessage({
+      payerKey: walletKp.publicKey,
+      recentBlockhash: bh,
+      instructions: [SystemProgram.transfer({fromPubkey: walletKp.publicKey, toPubkey: walletKp.publicKey, lamports: 0})]
+    }).compileToV0Message();
+    const tx = new VersionedTransaction(msg);
+    return {tx, packetBytes: tx.serialize().length, withinPacketLimit: true, messageHash: 'h', instructionNames: ['noop']};
+  };
+
+  let mockFee = 200_000;
+  const seenPriorities = [];
+  let simCalls = 0;
+  const exec = createTxExecutor({
+    walletKeypair: walletKp,
+    dryRun: false,
+    liveTradingArmed: true,
+    sleep: async () => {},
+    rpcCall: async (method) => {
+      if (method === 'getRecentPrioritizationFees') return [{prioritizationFee: mockFee}];
+      if (method === 'getLatestBlockhash') return {context: {slot: 7000}, value: {blockhash: BLOCKHASH_1, lastValidBlockHeight: 7500}};
+      if (method === 'simulateTransaction') {
+        simCalls++;
+        if (simCalls === 1) return {context: {slot: 7000}, value: {err: 'BlockhashNotFound', unitsConsumed: 0, logs: []}};
+        return {context: {slot: 7001}, value: {err: null, unitsConsumed: 50000, logs: []}};
+      }
+      if (method === 'sendTransaction') return 'urgent-sig-1';
+      if (method === 'getSignatureStatuses') return {context: {slot: 7002}, value: [{slot: 7002, err: null, confirmationStatus: 'confirmed'}]};
+      throw new Error(`Unexpected RPC: ${method}`);
+    }
+  });
+
+  // Normal vs urgent fee estimation
+  assert.equal(await exec.estimatePriorityFeeMicroLamports([], {urgent: false}), 200_000);
+  assert.equal(await exec.estimatePriorityFeeMicroLamports([], {urgent: true}), 400_000);
+
+  // Urgent floor (100k) and cap (1.5M)
+  mockFee = 10_000;
+  assert.equal(await exec.estimatePriorityFeeMicroLamports([], {urgent: true}), 100_000);
+  mockFee = 1_200_000;
+  assert.equal(await exec.estimatePriorityFeeMicroLamports([], {urgent: true}), 1_500_000);
+
+  // Retry bump: 400k -> 600k on attempt 2
+  mockFee = 200_000;
+  const res = await exec.simulateAndSubmit({
+    urgent: true,
+    buildTxForBlockhash: ({recentBlockhash, priorityMicroLamports}) => {
+      seenPriorities.push(priorityMicroLamports);
+      return makeSimpleTx(recentBlockhash);
+    }
+  });
+  assert.equal(res.status, 'CONFIRMED');
+  assert.deepEqual(seenPriorities, [400_000, 600_000]);
+});

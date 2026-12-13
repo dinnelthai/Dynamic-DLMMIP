@@ -26,6 +26,7 @@ import {redactSecrets} from './risk-guard.mjs';
 export const DEFAULT_JUPITER_API_BASE = 'https://lite-api.jup.ag/swap/v1';
 export const ATA_RENT_SOL = 0.00203928;
 export const UNROUTABLE_DUST_SOL_THRESHOLD = 0.0005;
+export const DEFAULT_URGENT_SLIPPAGE_LADDER_BPS = Object.freeze([150, 300, 500]);
 
 export const DEFAULT_LIQUIDATOR_CONFIG = Object.freeze({
   dryRun: true,
@@ -227,10 +228,11 @@ export function createJupiterLiquidator({
     return quote;
   }
 
-  async function fetchSwapTransaction({quoteResponse, userPublicKey, wrapAndUnwrapSol = cfg.wrapAndUnwrapSol, priorityMicroLamports = cfg.defaultPriorityMicroLamports}) {
+  async function fetchSwapTransaction({quoteResponse, userPublicKey, wrapAndUnwrapSol = cfg.wrapAndUnwrapSol, priorityMicroLamports = cfg.defaultPriorityMicroLamports, urgent = false}) {
+    const maxLamportsCap = urgent ? 600_000 : 250_000;
     const priorityLamports = Math.max(
       5_000,
-      Math.min(250_000, Math.round((Math.max(0, Number(priorityMicroLamports) || 0) * 350_000) / 1_000_000))
+      Math.min(maxLamportsCap, Math.round((Math.max(0, Number(priorityMicroLamports) || 0) * 350_000) / 1_000_000))
     );
     const res = await fetcher(`${apiBase}/swap`, {
       method: 'POST',
@@ -506,10 +508,12 @@ export function createJupiterLiquidator({
     ataAddress = null,
     tokenProgramId = TOKEN_PROGRAM_ID.toBase58(),
     slippageBps = cfg.maxSlippageBps,
+    slippageLadderBps = null,
     maxAllowedPriceImpactPct = cfg.maxAllowedPriceImpactPct,
     closeEmptyAta = true,
     onChainAtaBalanceRaw = null,
-    minContextSlot = 0
+    minContextSlot = 0,
+    urgent = false
   }) {
     if (!resolvedWallet) throw new Error('WALLET_PUBKEY_REQUIRED');
     const mintStr = inputMint instanceof PublicKey ? inputMint.toBase58() : String(inputMint);
@@ -528,6 +532,19 @@ export function createJupiterLiquidator({
       };
     }
 
+    let slippageTiers = [reqSlip];
+    if (Array.isArray(slippageLadderBps) && slippageLadderBps.length > 0) {
+      const normalized = [...new Set(
+        slippageLadderBps
+          .map(v => Math.round(Number(v)))
+          .filter(v => Number.isFinite(v) && v > 0 && v <= cfg.hardMaxSlippageBps)
+      )].sort((a, b) => a - b);
+      if (normalized.length > 0) {
+        slippageTiers = normalized;
+      }
+    }
+    const initialSlippageBps = slippageTiers[0];
+
     const effMaxImpactPct = Number.isFinite(Number(maxAllowedPriceImpactPct)) && Number(maxAllowedPriceImpactPct) > 0
       ? Number(maxAllowedPriceImpactPct)
       : cfg.maxAllowedPriceImpactPct;
@@ -543,7 +560,7 @@ export function createJupiterLiquidator({
     const plan = await planChunkedLiquidation({
       inputMint: mintStr,
       amountRaw,
-      slippageBps: reqSlip,
+      slippageBps: initialSlippageBps,
       maxAllowedPriceImpactPct: effMaxImpactPct
     });
     if (!plan.feasible) {
@@ -627,12 +644,13 @@ export function createJupiterLiquidator({
           });
           break;
         }
-        const priorityFee = await executor.estimatePriorityFeeMicroLamports([resolvedWallet, mintStr]);
+        const priorityFee = await executor.estimatePriorityFeeMicroLamports([resolvedWallet, mintStr], {urgent});
         const swapResp = await fetchSwapTransaction({
           quoteResponse: quote,
           userPublicKey: resolvedWallet,
           wrapAndUnwrapSol: cfg.wrapAndUnwrapSol,
-          priorityMicroLamports: priorityFee
+          priorityMicroLamports: priorityFee,
+          urgent
         });
         const txBytes = Buffer.from(swapResp.swapTransaction, 'base64');
         if (txBytes.length > SOLANA_PACKET_LIMIT_BYTES) {
@@ -667,69 +685,127 @@ export function createJupiterLiquidator({
 
       // LIVE (or DRY_RUN where wallet ATA holds >= chunkAmountRaw):
       // Fetch FRESH /quote + /swap INSIDE each retry attempt, use Jupiter's swapResp.lastValidBlockHeight
-      // with confirmTimeoutMs >= 95s, and check actual on-chain Token X ATA balance on attempt > 1 to prevent double-sell.
+      // with confirmTimeoutMs >= 95s, and check actual on-chain Token X ATA balance on attempt > 1 or slippage escalation
+      // to prevent double-sell while escalating slippage tiers (e.g. 150 -> 300 -> 500 bps) during crashes.
       let activeQuote = null;
       let activeImpactPct = 0;
       let activeTxBytes = null;
       let activeNumSigs = 0;
       let activeLastValidBlockHeight = 0;
+      let usedSlippageBps = slippageTiers[0];
+      let slippageEscalations = 0;
+      let submitRes = null;
 
-      const submitRes = await executor.simulateAndSubmit({
-        skipBlockhashFetch: true,
-        minContextSlot: maxConfirmedSlot,
-        confirmTimeoutMs: Math.max(95_000, Number(executor.config?.confirmTimeoutMs) || 0),
-        priorityFeeKeys: [resolvedWallet, mintStr],
-        idempotencyCheck: async () => {
-          if (!preChunkBal.known) return false;
+      for (let tierIdx = 0; tierIdx < slippageTiers.length; tierIdx++) {
+        const tierSlippageBps = slippageTiers[tierIdx];
+        usedSlippageBps = tierSlippageBps;
+        slippageEscalations = tierIdx;
+
+        if (tierIdx > 0 && executor.canBroadcast) {
           const curBal = await getAtaBalanceRaw(targetAta, prog, {minContextSlot: maxConfirmedSlot});
-          if (!curBal.known) return false;
-          const dropped = preChunkBal.amountRaw > curBal.amountRaw
-            ? preChunkBal.amountRaw - curBal.amountRaw
-            : 0n;
-          if (curBal.amountRaw === 0n || dropped >= chunkAmountRaw) {
-            return {
-              done: true,
-              preChunkBalanceRaw: preChunkBal.amountRaw.toString(),
-              postChunkBalanceRaw: curBal.amountRaw.toString(),
-              balanceDroppedRaw: dropped.toString()
-            };
+          if (Number(curBal.slot) > maxConfirmedSlot) {
+            maxConfirmedSlot = Number(curBal.slot);
           }
-          return false;
-        },
-        buildTxForBlockhash: async ({priorityMicroLamports, attempt}) => {
-          const quote = (attempt === 1 && i === 0 && plan.firstChunkQuote && chunkAmountRaw === BigInt(ch.amountRaw))
-            ? plan.firstChunkQuote
-            : await fetchQuote({inputMint: mintStr, outputMint: WSOL_MINT, amountRaw: chunkAmountRaw, slippageBps: plan.slippageBps});
-          const impactPct = parseImpactPct(quote);
-          activeQuote = quote;
-          activeImpactPct = impactPct;
-          if (impactPct > effMaxImpactPct) {
-            return {abortStatus: 'ABORTED_IMPACT_CAP', priceImpactPct: impactPct};
+          if (curBal.known) {
+            if (curBal.amountRaw === 0n) {
+              submitRes = {
+                status: 'CONFIRMED_IDEMPOTENT_EXISTS',
+                broadcasted: true,
+                signature: null,
+                slot: curBal.slot || maxConfirmedSlot,
+                attempts: 0,
+                simulation: null
+              };
+              break;
+            }
+            if (curBal.amountRaw < chunkAmountRaw) {
+              chunkAmountRaw = curBal.amountRaw;
+            }
           }
-          const swapResp = await fetchSwapTransaction({
-            quoteResponse: quote,
-            userPublicKey: resolvedWallet,
-            wrapAndUnwrapSol: cfg.wrapAndUnwrapSol,
-            priorityMicroLamports
-          });
-          const txBytes = Buffer.from(swapResp.swapTransaction, 'base64');
-          activeTxBytes = txBytes;
-          if (txBytes.length > SOLANA_PACKET_LIMIT_BYTES) {
-            return {abortStatus: 'ABORTED_PACKET_LIMIT', packetBytes: txBytes.length};
-          }
-          const parsedTx = VersionedTransaction.deserialize(txBytes);
-          activeNumSigs = parsedTx.signatures.length;
-          activeLastValidBlockHeight = Number(swapResp.lastValidBlockHeight) || 0;
-          return {
-            tx: parsedTx,
-            packetBytes: txBytes.length,
-            withinPacketLimit: txBytes.length <= SOLANA_PACKET_LIMIT_BYTES,
-            messageHash: null,
-            instructionNames: ['jupiter_swap_v0'],
-            lastValidBlockHeight: activeLastValidBlockHeight
-          };
         }
-      });
+
+        const isLastTier = tierIdx === slippageTiers.length - 1;
+        try {
+          submitRes = await executor.simulateAndSubmit({
+            skipBlockhashFetch: true,
+            minContextSlot: maxConfirmedSlot,
+            confirmTimeoutMs: Math.max(95_000, Number(executor.config?.confirmTimeoutMs) || 0),
+            priorityFeeKeys: [resolvedWallet, mintStr],
+            urgent,
+            idempotencyCheck: async () => {
+              if (!preChunkBal.known) return false;
+              const curBal = await getAtaBalanceRaw(targetAta, prog, {minContextSlot: maxConfirmedSlot});
+              if (!curBal.known) return false;
+              const dropped = preChunkBal.amountRaw > curBal.amountRaw
+                ? preChunkBal.amountRaw - curBal.amountRaw
+                : 0n;
+              if (curBal.amountRaw === 0n || dropped >= chunkAmountRaw) {
+                return {
+                  done: true,
+                  preChunkBalanceRaw: preChunkBal.amountRaw.toString(),
+                  postChunkBalanceRaw: curBal.amountRaw.toString(),
+                  balanceDroppedRaw: dropped.toString()
+                };
+              }
+              return false;
+            },
+            buildTxForBlockhash: async ({priorityMicroLamports, attempt}) => {
+              const canReuseInitialQuote = tierIdx === 0 &&
+                attempt === 1 &&
+                i === 0 &&
+                plan.firstChunkQuote &&
+                chunkAmountRaw === BigInt(ch.amountRaw);
+              const quote = canReuseInitialQuote
+                ? plan.firstChunkQuote
+                : await fetchQuote({inputMint: mintStr, outputMint: WSOL_MINT, amountRaw: chunkAmountRaw, slippageBps: tierSlippageBps});
+              const impactPct = parseImpactPct(quote);
+              activeQuote = quote;
+              activeImpactPct = impactPct;
+              if (impactPct > effMaxImpactPct) {
+                return {abortStatus: 'ABORTED_IMPACT_CAP', priceImpactPct: impactPct};
+              }
+              const swapResp = await fetchSwapTransaction({
+                quoteResponse: quote,
+                userPublicKey: resolvedWallet,
+                wrapAndUnwrapSol: cfg.wrapAndUnwrapSol,
+                priorityMicroLamports,
+                urgent
+              });
+              const txBytes = Buffer.from(swapResp.swapTransaction, 'base64');
+              activeTxBytes = txBytes;
+              if (txBytes.length > SOLANA_PACKET_LIMIT_BYTES) {
+                return {abortStatus: 'ABORTED_PACKET_LIMIT', packetBytes: txBytes.length};
+              }
+              const parsedTx = VersionedTransaction.deserialize(txBytes);
+              activeNumSigs = parsedTx.signatures.length;
+              activeLastValidBlockHeight = Number(swapResp.lastValidBlockHeight) || 0;
+              return {
+                tx: parsedTx,
+                packetBytes: txBytes.length,
+                withinPacketLimit: txBytes.length <= SOLANA_PACKET_LIMIT_BYTES,
+                messageHash: null,
+                instructionNames: ['jupiter_swap_v0'],
+                lastValidBlockHeight: activeLastValidBlockHeight
+              };
+            }
+          });
+        } catch (err) {
+          if (isLastTier) throw err;
+          // On-chain failure (e.g. Jupiter 6001 SlippageToleranceExceeded) or transient swap error:
+          // escalate to next slippage tier on next loop iteration (with on-chain ATA idempotency check).
+          continue;
+        }
+
+        const tierOk = submitRes.status === 'DRY_RUN_SIMULATED' ||
+          submitRes.status === 'DRY_RUN_QUOTE_VERIFIED' ||
+          submitRes.status === 'CONFIRMED' ||
+          submitRes.status === 'CONFIRMED_IDEMPOTENT_EXISTS';
+        const nonEscalatableAbort = submitRes.status === 'ABORTED_IMPACT_CAP' ||
+          submitRes.status === 'ABORTED_PACKET_LIMIT';
+        if (tierOk || nonEscalatableAbort || isLastTier) {
+          break;
+        }
+      }
 
       const outLamports = BigInt(activeQuote?.outAmount || '0');
       if (Number(submitRes.slot) > maxConfirmedSlot) maxConfirmedSlot = Number(submitRes.slot);
@@ -739,6 +815,8 @@ export function createJupiterLiquidator({
         outLamports: outLamports.toString(),
         outSol: Number(outLamports) / 1e9,
         priceImpactPct: activeImpactPct,
+        usedSlippageBps,
+        slippageEscalations,
         packetBytes: activeTxBytes?.length ?? 0,
         numSignatures: activeNumSigs,
         lastValidBlockHeight: activeLastValidBlockHeight,
@@ -965,7 +1043,8 @@ export async function runEmergencyFlatten({
         bpsToRemove: pos.isEmpty ? 0 : 10000,
         isEmpty: pos.isEmpty,
         includeClaimFee: !pos.isEmpty,
-        ensureUserAtas: !pos.isEmpty
+        ensureUserAtas: !pos.isEmpty,
+        urgent: true
       });
       positionCloseReceipts.push({
         position: pos.address,
@@ -1072,16 +1151,23 @@ export async function runEmergencyFlatten({
   let maxLiqSlot = maxCloseSlot;
   for (const item of [...toLiquidateMap.values()].sort((a, b) => a.mint.localeCompare(b.mint))) {
     try {
+      const flattenSlippageLadder = [...new Set([
+        Math.min(maxSlippageBps, 150),
+        Math.min(maxSlippageBps, 300),
+        maxSlippageBps
+      ].filter(v => Number.isFinite(v) && v > 0))].sort((a, b) => a - b);
       let liqRes = await liquidator.liquidateTokenToSol({
         inputMint: item.mint,
         amountRaw: item.amountRaw,
         ataAddress: item.ataAddress,
         tokenProgramId: item.tokenProgramId,
         slippageBps: maxSlippageBps,
+        slippageLadderBps: flattenSlippageLadder,
         maxAllowedPriceImpactPct: effectiveMaxImpactPct,
         closeEmptyAta: true,
         onChainAtaBalanceRaw: effectiveDryRun ? item.onChainAtaBalanceRaw : null,
-        minContextSlot: maxCloseSlot
+        minContextSlot: maxCloseSlot,
+        urgent: true
       });
       const isUnroutableAbort = liqRes.status === 'ABORTED' && (
         liqRes.rejectCode === 'JUPITER_ROUTE_UNAVAILABLE' ||

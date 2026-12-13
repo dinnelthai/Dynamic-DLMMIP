@@ -37,6 +37,7 @@ import {
 } from './tx-executor.mjs';
 import {
   ATA_RENT_SOL,
+  DEFAULT_URGENT_SLIPPAGE_LADDER_BPS,
   createJupiterLiquidator,
   runEmergencyFlatten
 } from './jupiter-liquidator.mjs';
@@ -1321,7 +1322,8 @@ export function createLiveDaemon({
         bpsToRemove: position.isEmpty ? 0 : 10000,
         isEmpty: Boolean(position.isEmpty),
         includeClaimFee: !position.isEmpty,
-        ensureUserAtas: !position.isEmpty
+        ensureUserAtas: !position.isEmpty,
+        urgent: isBreakdown
       });
     } catch (err) {
       await guard.recordTxFailure(err, {action: decision.signal, pool: position.pool, position: position.address, source});
@@ -1478,9 +1480,11 @@ export function createLiveDaemon({
                 amountRaw: postLockAmountRaw,
                 ataAddress: liqAta,
                 tokenProgramId: position.tokenProgramX,
+                slippageLadderBps: isBreakdown ? DEFAULT_URGENT_SLIPPAGE_LADDER_BPS : null,
                 closeEmptyAta: !otherActivePosSharesMint,
                 onChainAtaBalanceRaw: dryRunOnChainMintBal,
-                minContextSlot: closeSlot
+                minContextSlot: closeSlot,
+                urgent: isBreakdown
               });
               const liqOk = liquidationReceipt.status === 'DRY_RUN_SIMULATED' ||
                 liquidationReceipt.status === 'DRY_RUN_QUOTE_VERIFIED' ||
@@ -2198,8 +2202,10 @@ export function createLiveDaemon({
             amountRaw: tok.amountRaw,
             ataAddress: tok.address,
             tokenProgramId: tok.tokenProgramId,
+            slippageLadderBps: DEFAULT_URGENT_SLIPPAGE_LADDER_BPS,
             closeEmptyAta: true,
-            onChainAtaBalanceRaw: effectiveDryRun ? BigInt(tok.amountRaw || '0') : null
+            onChainAtaBalanceRaw: effectiveDryRun ? BigInt(tok.amountRaw || '0') : null,
+            urgent: true
           });
           const isUnknownMint = !knownPools.has(tok.mint);
           const isLowValDust = Number(tok.priceSol) > 0 && Number(tok.valueSol) < UNROUTABLE_DUST_QUARANTINE_SOL;
