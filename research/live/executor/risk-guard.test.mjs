@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import {mkdtemp, readFile, rm, stat, unlink, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {createRiskGuard, redactSecrets, resolveRiskConfigFromEnv} from './risk-guard.mjs';
+import {
+  createRiskGuard,
+  extractUrlPathSecrets,
+  maskRpcUrlForDisplay,
+  redactSecrets,
+  resolveRiskConfigFromEnv
+} from './risk-guard.mjs';
+import {redactSecrets as redactAutopilotSecrets} from '../cockpit/autopilot-logger.mjs';
 
 test('risk-guard enforces MAX_TOTAL_DEPLOY_SOL, MAX_SOL_PER_POSITION, MAX_CONCURRENT_POSITIONS & gas reserve', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dlmm-risk-caps-'));
@@ -124,6 +131,22 @@ test('risk-guard persists daily NAV baseline (0600) across kill -9 restart and t
     assert.equal(r3.ok, true);
     assert.equal(r3.killSwitchActive, false);
     assert.equal(flattenCalls.length, 0);
+    const st3 = guard2.getStatus();
+    assert.ok(Math.abs(st3.dailyDrawdownPct - 2.0) < 0.01, `P0-3: getStatus().dailyDrawdownPct must report ~2.0%, got ${st3.dailyDrawdownPct}`);
+    assert.equal(st3.maxDailyDrawdownPct, 3.0);
+    assert.equal(st3.maxConsecutiveTxFailures, 3);
+
+    // P1-4: updateConfig updates caps in-place WITHOUT wiping active circuit breakers
+    await guard2.recordTxFailure(new Error('F1'));
+    await guard2.recordTxFailure(new Error('F2'));
+    await guard2.recordTxFailure(new Error('F3'));
+    assert.equal(guard2.getStatus().txFailurePaused, true);
+    guard2.updateConfig({maxTotalDeploySol: 5.0, maxSolPerPosition: 1.5, maxDailyDrawdownPct: 3.0});
+    assert.equal(guard2.config.maxTotalDeploySol, 5.0);
+    assert.equal(guard2.config.maxSolPerPosition, 1.5);
+    assert.equal(guard2.getStatus().txFailurePaused, true, 'P1-4: updateConfig must preserve txFailurePaused');
+    assert.equal(guard2.getStatus().consecutiveTxFailures, 3, 'P1-4: updateConfig must preserve consecutiveTxFailures');
+    guard2.recordTxSuccess();
 
     // 3.05% drop from 10.5 -> 10.18 SOL: MUST trigger emergency-flatten + .killswitch
     const r4 = await guard2.evaluateDailyDrawdown(10.18);
@@ -356,6 +379,117 @@ test('P1-5: reads risk cap env vars with explicit > env > default precedence and
     assert.throws(() => resolveRiskConfigFromEnv({MAX_CONCURRENT_POSITIONS: '1.5'}), /INVALID_RISK_CONFIG_ENV:MAX_CONCURRENT_POSITIONS/);
     assert.throws(() => resolveRiskConfigFromEnv({MAX_DAILY_DRAWDOWN_PCT: 'abc'}), /INVALID_RISK_CONFIG_ENV:MAX_DAILY_DRAWDOWN_PCT/);
     assert.throws(() => resolveRiskConfigFromEnv({MAX_DAILY_DRAWDOWN_PCT: '150'}), /INVALID_RISK_CONFIG_ENV:MAX_DAILY_DRAWDOWN_PCT/);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('ZAN RPC/WS URL redaction (including quotes/JSON/parens), extractUrlPathSecrets, maskRpcUrlForDisplay & autopilot-logger', () => {
+  const zanKey = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  const zanHttp = `https://api.zan.top/node/v1/solana/mainnet/${zanKey}`;
+  const zanWs = `wss://api.zan.top/node/ws/v1/solana/mainnet/${zanKey}`;
+
+  assert.deepEqual(extractUrlPathSecrets(zanHttp), [zanKey]);
+  assert.deepEqual(extractUrlPathSecrets(zanWs), [zanKey]);
+  assert.equal(maskRpcUrlForDisplay(zanHttp), 'https://api.zan.top/node/v1/solana/mainnet/••••8f90');
+  assert.equal(maskRpcUrlForDisplay(zanWs), 'wss://api.zan.top/node/ws/v1/solana/mainnet/••••8f90');
+
+  const wrappedSamples = [
+    `{"rpc":"${zanHttp}","ws":"${zanWs}"}`,
+    `fetch('${zanHttp}') failed (${zanWs})`,
+    `[${zanHttp}, ${zanWs}]`,
+    `error at ${zanHttp}, retrying`
+  ];
+  for (const s of wrappedSamples) {
+    const clean = redactSecrets(s);
+    assert.ok(!clean.includes(zanKey), `risk-guard redactSecrets leaked key in: ${s} -> ${clean}`);
+    assert.ok(clean.includes('[REDACTED]'));
+    const autoClean = redactAutopilotSecrets(s);
+    assert.ok(!autoClean.includes(zanKey), `autopilot-logger redactSecrets leaked key in: ${s} -> ${autoClean}`);
+  }
+});
+
+test('risk-guard resetCircuitBreakers clears .killswitch, re-anchors same-day daily NAV, and resets tx/rpc breakers', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dlmm-risk-reset-'));
+  try {
+    let now = Date.UTC(2026, 4, 10, 14, 0, 0);
+    const alerts = [];
+    const guard = createRiskGuard({
+      dataDir: dir,
+      nowFn: () => now,
+      onEmergencyFlatten: async () => ({mode: 'DRY_RUN', allFlattenedOk: true}),
+      onAlert: a => alerts.push(a)
+    });
+    await guard.init();
+
+    // Establish 10.0 SOL high, then drop to 9.6 SOL (-4% >= 3%) -> trips .killswitch
+    await guard.evaluateDailyDrawdown(10.0, {nowMs: now});
+    const trig = await guard.evaluateDailyDrawdown(9.6, {nowMs: now + 5000});
+    assert.equal(trig.killSwitchActive, true);
+    assert.equal(guard.isKillSwitchActive(), true);
+
+    // Also trip tx failure and rpc disconnect breakers
+    await guard.recordTxFailure(new Error('E1'));
+    await guard.recordTxFailure(new Error('E2'));
+    await guard.recordTxFailure(new Error('E3'));
+    await guard.recordRpcFailure(new Error('RPC_DOWN'), now);
+    await guard.checkRpcHealth(now + 70_000);
+    assert.equal(guard.getStatus().txFailurePaused, true);
+    assert.equal(guard.getStatus().rpcDisconnectPaused, true);
+
+    // Operator resets all breakers and re-anchors daily NAV to 9.6 SOL
+    const res = await guard.resetCircuitBreakers({
+      clearKillSwitch: true,
+      reanchorDailyNavSol: 9.6,
+      clearTxFailures: true,
+      clearRpcDisconnect: true,
+      operatorReason: 'OPERATOR_VERIFIED_RECOVERY'
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.clearedKillSwitch, true);
+    assert.equal(res.reanchoredDailyNavSol, 9.6);
+    assert.equal(res.clearedTxFailures, true);
+    assert.equal(res.clearedRpcDisconnect, true);
+    assert.equal(guard.isKillSwitchActive(), false);
+    assert.equal(guard.getStatus().openPaused, false);
+
+    // Next heartbeat on the SAME UTC day at 9.58 SOL (-0.2% vs 9.6) must NOT re-trip .killswitch!
+    const nextEval = await guard.evaluateDailyDrawdown(9.58, {nowMs: now + 80_000});
+    assert.equal(nextEval.ok, true);
+    assert.equal(nextEval.killSwitchActive, false);
+    assert.equal(nextEval.referenceNavSol, 9.6);
+    assert.ok(alerts.some(a => a.event === 'CIRCUIT_BREAKERS_RESET'));
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('P1-1: reanchorDailyNav after operator SOL withdrawal prevents false 3% kill-switch on next heartbeat', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'risk-guard-withdraw-reanchor-'));
+  try {
+    let now = Date.UTC(2026, 11, 13, 12, 0, 0);
+    const guard = createRiskGuard({
+      dataDir: dir,
+      nowFn: () => now,
+      onEmergencyFlatten: async () => ({mode: 'DRY_RUN', allFlattenedOk: true})
+    });
+    await guard.init();
+    await guard.evaluateDailyDrawdown(2.0, {nowMs: now});
+    // Legitimate withdrawal of 1.9985 SOL -> re-anchor to 0.0015 SOL
+    const re = await guard.reanchorDailyNav(0.0015);
+    assert.equal(re.ok, true);
+    assert.equal(re.reanchoredNavSol, 0.0015);
+    // Next heartbeat at 0.0015 SOL must NOT trip 3% daily drawdown kill-switch
+    const ev = await guard.evaluateDailyDrawdown(0.0015, {nowMs: now + 10_000});
+    assert.equal(ev.ok, true);
+    assert.equal(ev.killSwitchActive, false);
+    assert.equal(ev.drawdownPct, 0);
+    // Persists across restart
+    const guard2 = createRiskGuard({dataDir: dir, nowFn: () => now + 20_000});
+    await guard2.init();
+    const ev2 = await guard2.evaluateDailyDrawdown(0.0015, {nowMs: now + 20_000});
+    assert.equal(ev2.ok, true);
+    assert.equal(ev2.killSwitchActive, false);
   } finally {
     await rm(dir, {recursive: true, force: true});
   }

@@ -168,6 +168,7 @@ export function createJupiterLiquidator({
   liveTradingArmed = process.env.LIVE_TRADING_ARMED === 'true',
   txExecutor = null,
   sleep = ms => new Promise(r => setTimeout(r, ms)),
+  onRpcCall = null,
   config = {}
 } = {}) {
   const cfg = {
@@ -177,7 +178,7 @@ export function createJupiterLiquidator({
     liveTradingArmed: Boolean(liveTradingArmed)
   };
   const apiBase = String(jupiterApiBase).replace(/\/+$/, '');
-  const callRpc = rpcCall ?? createJsonRpcCaller({rpcUrl, fetcher, timeoutMs: cfg.jupiterTimeoutMs});
+  const callRpc = rpcCall ?? createJsonRpcCaller({rpcUrl, fetcher, timeoutMs: cfg.jupiterTimeoutMs, onRpcCall});
   const executor = txExecutor ?? createTxExecutor({
     rpcUrl,
     rpcCall: callRpc,
@@ -876,7 +877,8 @@ export async function runEmergencyFlatten({
   maxSlippageBps = 200,
   maxAllowedPriceImpactPct = 35.0,
   knownPoolByMint = null,
-  positionsDir = undefined
+  positionsDir = undefined,
+  onRpcCall = null
 } = {}) {
   const effectiveDryRun = dryRun !== false;
   const effectiveArmed = !effectiveDryRun && liveTradingArmed === true;
@@ -897,7 +899,7 @@ export async function runEmergencyFlatten({
     ? Number(maxAllowedPriceImpactPct)
     : Math.max(35.0, DEFAULT_LIQUIDATOR_CONFIG.maxAllowedPriceImpactPct);
 
-  const reconciler = createChainReconciler({idlPath, rpcUrl, rpcCall, fetcher});
+  const reconciler = createChainReconciler({idlPath, rpcUrl, rpcCall, fetcher, onRpcCall});
   const txExecutor = createTxExecutor({
     rpcUrl,
     rpcCall,
@@ -906,7 +908,8 @@ export async function runEmergencyFlatten({
     walletPubkey: targetWallet,
     positionsDir,
     dryRun: effectiveDryRun,
-    liveTradingArmed: effectiveArmed
+    liveTradingArmed: effectiveArmed,
+    onRpcCall
   });
   const liquidator = createJupiterLiquidator({
     rpcUrl,
@@ -919,6 +922,7 @@ export async function runEmergencyFlatten({
     dryRun: effectiveDryRun,
     liveTradingArmed: effectiveArmed,
     txExecutor,
+    onRpcCall,
     config: {maxSlippageBps, maxAllowedPriceImpactPct: effectiveMaxImpactPct}
   });
 

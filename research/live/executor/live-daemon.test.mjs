@@ -14,8 +14,12 @@ import {
   createLiveDaemon,
   createTelegramNotifier,
   createDefaultMeteoraCandidateFetcher,
-  decodeLbPairWsBytes
+  decodeLbPairWsBytes,
+  sendControlCommand
 } from './live-daemon.mjs';
+import {createJsonRpcCaller as createReconcilerRpcCaller, createChainReconciler} from './chain-reconciler.mjs';
+import {createJsonRpcCaller as createExecutorRpcCaller} from './tx-executor.mjs';
+import {saveRuntimeConfig} from './live-config.mjs';
 
 const BN = anchor.BN;
 const CODER = new anchor.BorshAccountsCoder(sdk.IDL);
@@ -2410,6 +2414,281 @@ test('Audit #34 fixes (P0-1, P1-2, P1-3, P2-1, P2-3): Step 6 live error break, s
       await dSafe.stop();
     } finally {
       await rm(dirSafe, {recursive: true, force: true});
+    }
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('Wave 1: ZAN 429/-32005 RPC retry, onRpcCall telemetry, and V1 gPA throttling in reconciler + daemon', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dlmm-wave1-rpc-'));
+  try {
+    // 1. Both createJsonRpcCaller implementations retry HTTP 429 and RPC -32005 and fire onRpcCall
+    for (const makeCaller of [createReconcilerRpcCaller, createExecutorRpcCaller]) {
+      let attempt = 0;
+      const metrics = [];
+      const caller = makeCaller({
+        rpcUrl: 'https://api.zan.top/node/v1/solana/mainnet/1234567890abcdef1234567890abcdef',
+        rateLimitRetryMs: 10,
+        sleep: async () => {},
+        onRpcCall: evt => metrics.push(evt),
+        fetcher: async (_url, init) => {
+          attempt++;
+          const body = JSON.parse(init.body);
+          if (attempt === 1) return new Response('Too Many Requests', {status: 429});
+          if (attempt === 2) {
+            return new Response(JSON.stringify({jsonrpc: '2.0', id: body.id, error: {code: -32005, message: 'rate limited'}}), {status: 200});
+          }
+          return new Response(JSON.stringify({jsonrpc: '2.0', id: body.id, result: 42}), {status: 200});
+        }
+      });
+      const res = await caller('getSlot', []);
+      assert.equal(res, 42);
+      assert.equal(attempt, 3);
+      assert.equal(metrics.length, 3);
+      assert.equal(metrics[0].is429, true);
+      assert.equal(metrics[1].is429, true);
+      assert.equal(metrics[2].ok, true);
+    }
+
+    // 2. chain-reconciler includeV1Positions=false skips V1 getProgramAccounts (only 1 gPA instead of 2)
+    const wallet = Keypair.generate().publicKey.toBase58();
+    const methodsCalled = [];
+    const reconciler = createChainReconciler({
+      rpcCall: async (method) => {
+        methodsCalled.push(method);
+        if (method === 'getMultipleAccounts') return {context: {slot: 100}, value: [{lamports: 1_000_000_000, data: ['', 'base64'], owner: '11111111111111111111111111111111'}, null]};
+        return {context: {slot: 100}, value: []};
+      }
+    });
+    await reconciler.reconcileWallet(wallet, {includeV1Positions: true});
+    const gpaWithV1 = methodsCalled.filter(m => m === 'getProgramAccounts').length;
+    methodsCalled.length = 0;
+    await reconciler.reconcileWallet(wallet, {includeV1Positions: false});
+    const gpaWithoutV1 = methodsCalled.filter(m => m === 'getProgramAccounts').length;
+    assert.equal(gpaWithV1, 2);
+    assert.equal(gpaWithoutV1, 1);
+
+    // 3. Daemon passes includeV1Positions=true on cycle 1 & 6, false on cycles 2..5
+    const v1Flags = [];
+    const daemon = createLiveDaemon({
+      walletPubkey: wallet,
+      dataDir: dir,
+      dryRun: true,
+      reconciler: {
+        reconcileWallet: async (_w, opts) => {
+          v1Flags.push(opts?.includeV1Positions);
+          return makeSnapshot({wallet, totalNavSol: 2.0, spendableLiquidSol: 2.0});
+        }
+      },
+      telegram: {enabled: false, send: async () => ({sent: false}), getStats: () => ({enabled: false, sentCount: 0, errorCount: 0})}
+    });
+    for (let i = 0; i < 6; i++) {
+      await daemon.runHeartbeatCycle();
+    }
+    assert.deepEqual(v1Flags, [true, false, false, false, false, true]);
+    await daemon.stop();
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('Wave 1: STANDBY_UNCONFIGURED boot, live-status.json candidate funnel, and control.sock IPC commands', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dlmm-w1-ipc-'));
+  try {
+    // 1. Boot cleanly in STANDBY_UNCONFIGURED when wallet & rpcUrl are unconfigured
+    let mockNativeSol = 0.05;
+    const flattenCalls = [];
+    const standbyDaemon = createLiveDaemon({
+      walletPubkey: null,
+      rpcUrl: '',
+      dataDir: dir,
+      dryRun: true,
+      enableControlSocket: true,
+      heartbeatMs: 60_000,
+      emergencyFlatten: async ctx => {
+        flattenCalls.push(ctx);
+        return {mode: ctx.forceExecute ? 'LIVE' : 'DRY_RUN', allFlattenedOk: true, finalNavSol: 2.0, summary: {positionsProcessed: 0}};
+      },
+      telegram: {enabled: false, send: async () => ({sent: false}), getStats: () => ({enabled: false, sentCount: 0, errorCount: 0})}
+    });
+
+    assert.equal(standbyDaemon.mode, 'STANDBY_UNCONFIGURED');
+    await standbyDaemon.start();
+
+    // Verify 0600 permissions on control.sock & live-status.json
+    if (process.platform !== 'win32') {
+      const sockSt = await stat(standbyDaemon.controlSocketPath);
+      assert.equal(sockSt.mode & 0o777, 0o600, 'control.sock must be 0600');
+      const statusSt = await stat(standbyDaemon.statusPath);
+      assert.equal(statusSt.mode & 0o777, 0o600, 'live-status.json must be 0600');
+    }
+
+    const statusDisk = JSON.parse(await readFile(standbyDaemon.statusPath, 'utf8'));
+    assert.equal(statusDisk.mode, 'STANDBY_UNCONFIGURED');
+    assert.equal(statusDisk.daemonPid, process.pid);
+    assert.ok(statusDisk.rpcQuota);
+    assert.ok(statusDisk.dryRunHealth);
+
+    // 2. Test real UDS IPC via sendControlCommand: PING, GET_STATUS, WALLET_INIT, RELOAD_CONFIG, SET_MODE, EMERGENCY_FLATTEN
+    const pingRes = await sendControlCommand(standbyDaemon.controlSocketPath, 'PING');
+    assert.equal(pingRes.ok, true);
+    assert.equal(pingRes.pong, true);
+    assert.equal(pingRes.mode, 'STANDBY_UNCONFIGURED');
+
+    const initRes = await sendControlCommand(standbyDaemon.controlSocketPath, 'WALLET_INIT');
+    assert.equal(initRes.ok, true);
+    assert.ok(initRes.walletPubkey);
+    assert.equal(standbyDaemon.wallet, initRes.walletPubkey);
+
+    await saveRuntimeConfig(dir, {
+      rpcUrl: 'https://api.zan.top/node/v1/solana/mainnet/abcdef0123456789abcdef0123456789',
+      riskCaps: {maxTotalDeploySol: 2.5, maxSolPerPosition: 0.8, maxConcurrentPositions: 2, maxDailyDrawdownPct: 3.0}
+    });
+    const reloadRes = await sendControlCommand(standbyDaemon.controlSocketPath, 'RELOAD_CONFIG');
+    assert.equal(reloadRes.ok, true);
+    assert.equal(reloadRes.mode, 'DRY_RUN');
+    assert.ok(!JSON.stringify(reloadRes).includes('abcdef0123456789abcdef0123456789'));
+
+    const pauseRes = await sendControlCommand(standbyDaemon.controlSocketPath, 'SET_MODE', {mode: 'PAUSED'});
+    assert.equal(pauseRes.ok, true);
+    assert.equal(pauseRes.mode, 'PAUSED');
+
+    // LIVE mode blocked without exact confirmPhrase
+    const badPhraseRes = await sendControlCommand(standbyDaemon.controlSocketPath, 'SET_MODE', {mode: 'LIVE', confirmPhrase: 'WRONG'});
+    assert.equal(badPhraseRes.ok, false);
+    assert.equal(badPhraseRes.error, 'CONFIRM_PHRASE_REQUIRED');
+
+    // EMERGENCY_FLATTEN preview & execute
+    const flatPreview = await sendControlCommand(standbyDaemon.controlSocketPath, 'EMERGENCY_FLATTEN', {execute: false});
+    assert.equal(flatPreview.ok, true);
+    assert.equal(flatPreview.result.mode, 'DRY_RUN');
+
+    const flatExec = await sendControlCommand(standbyDaemon.controlSocketPath, 'EMERGENCY_FLATTEN', {execute: true, reason: 'TEST_FLATTEN'});
+    assert.equal(flatExec.ok, true);
+    assert.equal(flatExec.result.mode, 'LIVE');
+
+    await standbyDaemon.stop();
+
+    // 3. Test candidate funnel telemetry & RESET_BREAKERS guard (active positions > 0 refused, 0 succeeds)
+    const dir2 = await mkdtemp(join(tmpdir(), 'dlmm-w1-funnel-'));
+    try {
+      const wallet = Keypair.generate().publicKey.toBase58();
+      const candPool = makePubkey(0x71).toBase58();
+      const candMint = makePubkey(0x72).toBase58();
+      const pos = makeActivePosition({pool: makePubkey(0x73).toBase58()});
+      let positionsList = [];
+
+      const d2FlattenCalls = [];
+      const d2 = createLiveDaemon({
+        walletPubkey: wallet,
+        dataDir: dir2,
+        dryRun: true,
+        emergencyFlatten: async ctx => {
+          d2FlattenCalls.push(ctx);
+          return {mode: ctx.forceDryRun ? 'DRY_RUN' : 'LIVE', allFlattenedOk: true, finalNavSol: 5.0, summary: {positionsDiscovered: 0, tokensDiscoveredToLiquidate: 0}};
+        },
+        reconciler: {
+          reconcileWallet: async () => makeSnapshot({wallet, totalNavSol: 5.0, spendableLiquidSol: mockNativeSol, positions: positionsList})
+        },
+        fetchCandidates: async () => [{
+          pool: candPool,
+          mintX: candMint,
+          mintY: WSOL_MINT,
+          symbolX: 'BONK',
+          assetTier: 'MEME_VETERAN',
+          decimalsX: 6,
+          decimalsY: 9,
+          tvl: 250_000,
+          vol24h: 1_000_000,
+          fees24h: 4000,
+          binStep: 25,
+          baseFeePct: 0.25,
+          dynFeePct: 0.25,
+          holders: 25_000,
+          marketCap: 50_000_000,
+          solUsd: 150
+        }],
+        fetchMarket: async () => ({
+          pool: candPool,
+          slot: 310_000_010,
+          receivedAt: Date.now(),
+          activeId: -500,
+          binStep: 25,
+          activePrice: 0.001,
+          mintX: candMint,
+          mintY: WSOL_MINT,
+          vaultX: makePubkey(0x74).toBase58(),
+          vaultY: makePubkey(0x75).toBase58(),
+          exitDepthQuote: 10,
+          totalPoolY: 20,
+          binMap: new Map()
+        }),
+        telegram: {enabled: false, send: async () => ({sent: false}), getStats: () => ({enabled: false, sentCount: 0, errorCount: 0})}
+      });
+
+      mockNativeSol = 2.0;
+      const hb = await d2.runHeartbeatCycle();
+      assert.equal(hb.ok, true);
+      assert.equal(hb.candidateFunnel.stages.onchainProbed, 1);
+      assert.equal(hb.candidateFunnel.candidates.length, 1);
+      assert.equal(hb.candidateFunnel.candidates[0].pair, 'BONK/SOL');
+      assert.equal(hb.candidateFunnel.candidates[0].status, 'WARMING_UP');
+      assert.equal(hb.candidateFunnel.candidates[0].rejectCode, 'PRICE_SERIES_WARMING_UP');
+      assert.ok(hb.candidateFunnel.candidates[0].rejectReasonZh.length > 0);
+
+      // RESET_BREAKERS runs live reconcileWallet and refuses clearKillSwitch if on-chain positions > 0
+      positionsList = [pos];
+      const refusedReset = await d2.handleControlCommand({id: 'r1', cmd: 'RESET_BREAKERS', payload: {clearKillSwitch: true}});
+      assert.equal(refusedReset.ok, false);
+      assert.equal(refusedReset.error, 'RESET_KILLSWITCH_REQUIRES_ZERO_POSITIONS');
+      assert.equal(refusedReset.statusCode, 409);
+
+      // With 0 on-chain positions, RESET_BREAKERS succeeds and re-anchors NAV from live snapshot
+      positionsList = [];
+      const okReset = await d2.handleControlCommand({id: 'r2', cmd: 'RESET_BREAKERS', payload: {clearKillSwitch: true, clearTxFailures: true}});
+      assert.equal(okReset.ok, true);
+      assert.equal(okReset.result.clearedKillSwitch, true);
+      assert.equal(okReset.result.reanchoredDailyNavSol, 5.0);
+
+      // P1-4: RELOAD_CONFIG updates riskCaps in-place WITHOUT wiping txFailurePaused breaker
+      await d2.riskGuard.recordTxFailure(new Error('T1'));
+      await d2.riskGuard.recordTxFailure(new Error('T2'));
+      await d2.riskGuard.recordTxFailure(new Error('T3'));
+      assert.equal(d2.riskGuard.getStatus().txFailurePaused, true);
+      await saveRuntimeConfig(dir2, {riskCaps: {maxTotalDeploySol: 4.0, maxSolPerPosition: 1.2, maxConcurrentPositions: 3, maxDailyDrawdownPct: 4.5}});
+      const reloadKeep = await d2.handleControlCommand({id: 'r3', cmd: 'RELOAD_CONFIG'});
+      assert.equal(reloadKeep.ok, true);
+      assert.equal(d2.riskGuard.config.maxTotalDeploySol, 4.0);
+      assert.equal(d2.riskGuard.getStatus().txFailurePaused, true, 'P1-4: RELOAD_CONFIG must preserve active txFailurePaused breaker');
+      assert.equal(d2.riskGuard.getStatus().consecutiveTxFailures, 3);
+
+      // P1-4: SET_MODE PAUSED persists paused: true to runtime-config.json
+      const pausePersist = await d2.handleControlCommand({id: 'r4', cmd: 'SET_MODE', payload: {mode: 'PAUSED'}});
+      assert.equal(pausePersist.ok, true);
+      assert.equal(pausePersist.mode, 'PAUSED');
+      const diskAfterPause = JSON.parse(await readFile(join(dir2, 'runtime-config.json'), 'utf8'));
+      assert.equal(diskAfterPause.paused, true);
+
+      // P1-1 #3: dryRunHealth.qualifiedForLiveArm requires 2h continuous uptime (not 10m)
+      assert.equal(d2.buildLiveStatusSnapshot().dryRunHealth.qualifiedForLiveArm, false);
+
+      // P0-1 regression: EMERGENCY_FLATTEN preview (execute: false) in LIVE mode MUST set forceDryRun: true and stay LIVE
+      const wInit = await d2.handleControlCommand({id: 'r4b', cmd: 'WALLET_INIT'});
+      assert.equal(wInit.ok, true);
+      const armedRes = await d2.handleControlCommand({id: 'r5', cmd: 'SET_MODE', payload: {mode: 'LIVE', confirmPhrase: 'ARM LIVE SOL'}});
+      assert.equal(armedRes.ok, true);
+      assert.equal(armedRes.mode, 'LIVE');
+      const previewRes = await d2.handleControlCommand({id: 'r6', cmd: 'EMERGENCY_FLATTEN', payload: {execute: false}});
+      assert.equal(previewRes.ok, true);
+      assert.equal(d2.mode, 'LIVE', 'preview must NOT disarm LIVE mode');
+      assert.equal(d2FlattenCalls.length, 1);
+      assert.equal(d2FlattenCalls[0].forceDryRun, true);
+      assert.equal(d2FlattenCalls[0].forceExecute, false);
+
+      await d2.stop();
+    } finally {
+      await rm(dir2, {recursive: true, force: true});
     }
   } finally {
     await rm(dir, {recursive: true, force: true});

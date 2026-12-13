@@ -1,7 +1,7 @@
 import {createServer} from 'node:http';
 import {timingSafeEqual} from 'node:crypto';
 import {readdir,readFile,stat} from 'node:fs/promises';
-import {join,extname} from 'node:path';
+import {join,extname,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {parseArgs} from 'node:util';
 import {PublicKey} from '@solana/web3.js';
@@ -11,6 +11,29 @@ import {decodeLiveMarketState,quoteSpotSwap,quoteLpDeposit,createCockpitSession}
 import {createAutoHunterEngine} from './auto-hunter.mjs';
 import {createDirectOnChainFetcher} from './onchain-fetcher.mjs';
 import {createAutopilotLogger} from './autopilot-logger.mjs';
+import {
+  CONTROL_SOCKET_FILENAME,
+  LIVE_STATUS_FILENAME,
+  bindAndLockPhantomOwner,
+  createPhantomBindChallenge,
+  createRpcQuotaTracker,
+  deriveWsUrlFromRpc,
+  ensureCockpitAuthToken,
+  executePureSolWithdrawal,
+  extractUrlPathSecrets,
+  initIsolatedHotWallet,
+  loadRuntimeConfig,
+  maskRpcUrlForDisplay,
+  maskRuntimeConfig,
+  readWithdrawLock,
+  saveRuntimeConfig,
+  sendControlCommand
+} from '../executor/live-config.mjs';
+import {createRiskGuard,redactSecrets} from '../executor/risk-guard.mjs';
+import {runEmergencyFlatten} from '../executor/jupiter-liquidator.mjs';
+import {loadWalletKeypair} from '../executor/tx-executor.mjs';
+import {createChainReconciler} from '../executor/chain-reconciler.mjs';
+const DLMM_PROGRAM_ID='LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo';
 const COCKPIT_DIR=fileURLToPath(new URL('./',import.meta.url));
 const ROOT=fileURLToPath(new URL('../../../',import.meta.url)),DATA=join(ROOT,'data'),IDL_PATH=join(DATA,'raw','dlmm-idl.json');
 const WSOL_MINT='So11111111111111111111111111111111111111112';
@@ -65,10 +88,82 @@ export function applyCockpitServerLimits(server){
   server.maxConnections=64;
   return server;
 }
-export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',enableNetworkRpc=true,authToken=process.env.COCKPIT_AUTH_TOKEN||'',allowedHosts=process.env.COCKPIT_ALLOWED_HOSTS||'',fetcher:optionsFetcher=fetch}={}){
-  const sessions=new Map(),marketCache=new Map(),poolMetaCache=new Map(),candleCache=new Map(),candleInFlight=new Map(),liveSlotTicks=new Map(),externalCache=new Map(),autoSseClients=new Set(),rpcIpLimits=new Map();
-  const MAX_SSE_CLIENTS=32,MAX_SSE_PER_IP=4,SEC_HEADERS={'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'};
+export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idlPath=IDL_PATH,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',enableNetworkRpc=true,authToken=process.env.COCKPIT_AUTH_TOKEN||'',allowedHosts=process.env.COCKPIT_ALLOWED_HOSTS||'',fetcher:optionsFetcher=fetch,wsFactory=null}={}){
+  const resolvedLiveDataDir=resolve(liveDataDir||process.env.EXECUTOR_DATA_DIR||join(resolve(dataDir),'live-executor'));
+  const controlSocketPath=join(resolvedLiveDataDir,CONTROL_SOCKET_FILENAME);
+  const liveStatusPath=join(resolvedLiveDataDir,LIVE_STATUS_FILENAME);
+  const liveLedgerPath=join(resolvedLiveDataDir,'realized-ledger.jsonl');
+  const sessions=new Map(),marketCache=new Map(),poolMetaCache=new Map(),candleCache=new Map(),candleInFlight=new Map(),liveSlotTicks=new Map(),externalCache=new Map(),autoSseClients=new Set(),rpcIpLimits=new Map(),pendingPhantomChallenges=new Map();
+  const MAX_SSE_CLIENTS=32,MAX_SSE_PER_IP=4,MAX_PHANTOM_CHALLENGES=100,SEC_HEADERS={'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'};
   const setBounded=(map,key,val,limit)=>{if(map.has(key))map.delete(key);map.set(key,val);while(map.size>limit)map.delete(map.keys().next().value);};
+  let liveAuthPromise=null;
+  function resolveLiveAuthInfo(){
+    if(!liveAuthPromise){
+      const explicitTok=String(authToken||'').trim();
+      liveAuthPromise=ensureCockpitAuthToken(resolvedLiveDataDir,explicitTok||process.env.COCKPIT_AUTH_TOKEN);
+    }
+    return liveAuthPromise;
+  }
+  async function getLiveAuthToken(){
+    const info=await resolveLiveAuthInfo();
+    return info?.token||'';
+  }
+  async function isLiveAuthorized(req){
+    const expected=await getLiveAuthToken();
+    if(!expected)return false;
+    const authHdr=String(req.headers?.authorization||''),bearer=authHdr.startsWith('Bearer ')?authHdr.slice(7).trim():'';
+    const hdrTok=String(req.headers?.['x-cockpit-token']||'').trim();
+    return safeTokenEquals(bearer,expected)||safeTokenEquals(hdrTok,expected);
+  }
+  function collectConfigSecrets(cfg,extra={}){
+    const out=[];
+    for(const u of [cfg?.rpcUrl,cfg?.wsUrl,extra?.rpcUrl,extra?.wsUrl]){
+      if(u)out.push(...extractUrlPathSecrets(u));
+    }
+    for(const s of [cfg?.telegramBotToken,cfg?.jupiterApiKey,extra?.telegramBotToken,extra?.jupiterApiKey]){
+      if(typeof s==='string'&&s.trim().length>=6)out.push(s.trim());
+    }
+    return out;
+  }
+  function redactObjectDeep(val,extraSecrets){
+    if(typeof val==='string')return redactSecrets(val,extraSecrets);
+    if(Array.isArray(val))return val.map(v=>redactObjectDeep(v,extraSecrets));
+    if(val&&typeof val==='object'){
+      const out={};
+      for(const [k,v] of Object.entries(val))out[k]=redactObjectDeep(v,extraSecrets);
+      return out;
+    }
+    return val;
+  }
+  function isControlSocketOfflineError(err){
+    const msg=String(err?.message||'');
+    return err?.code==='ENOENT'||err?.code==='ECONNREFUSED'||err?.code==='ENOTSOCK'||/CONTROL_SOCKET_ERROR:.*(?:ENOENT|ECONNREFUSED|ENOTSOCK)/i.test(msg);
+  }
+  async function tryControlCommand(cmd,payload={},timeoutMs=10_000){
+    try{
+      const response=await sendControlCommand(controlSocketPath,cmd,payload,{timeoutMs});
+      return {online:true,timedOut:false,response};
+    }catch(err){
+      if(isControlSocketOfflineError(err))return {online:false,timedOut:false,error:err};
+      const msg=String(err?.message||'');
+      if(msg.includes('CONTROL_SOCKET_TIMEOUT:')||msg.includes('CONTROL_SOCKET_CLOSED_WITHOUT_RESPONSE')){
+        return {online:true,timedOut:true,response:{ok:false,statusCode:504,error:'DAEMON_COMMAND_IN_FLIGHT_OR_TIMEOUT',detail:msg}};
+      }
+      throw err;
+    }
+  }
+  async function readLiveStatusFallback(){
+    try{
+      const raw=await readFile(liveStatusPath,'utf8');
+      const parsed=JSON.parse(raw);
+      return parsed&&typeof parsed==='object'?parsed:null;
+    }catch{return null;}
+  }
+  function pruneExpiredPhantomChallenges(nowMs=Date.now()){
+    for(const [k,v] of pendingPhantomChallenges.entries()){
+      if(!v||nowMs>v.expiresAtMs)pendingPhantomChallenges.delete(k);
+    }
+  }
   function isAllowedHost(hostHeader){
     const raw=String(hostHeader||'').trim().toLowerCase(),norm=normalizeHost(raw);
     if(!norm)return false;
@@ -269,7 +364,27 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       tvlUsd:meta?.tvl??null,volume24hUsd:meta?.volume24h??null,fees24hUsd:meta?.fees24h??null, nearbyBins:market.nearbyBins,recentChainTxs:market.recentChainTxs
     }; }
   const hunter=createAutoHunterEngine({loadPoolMarket,loadPoolMarketsBatch,primePoolHint:directFetcher.primePoolHint,listLocalPools:listAvailablePools,fetchCandles,enableNetworkRpc,enableEconomicRebalanceGate:process.env.ENABLE_ECONOMIC_REBALANCE_GATE!=='0',enableAskRecovery:process.env.ENABLE_ASK_RECOVERY==='1',logger,fetcher:optionsFetcher});
-  let watcherTimer=null;
+  let watcherTimer=null,shadowArenaPaused=false;
+  function setShadowArenaPaused(paused){
+    shadowArenaPaused=Boolean(paused);
+    if(shadowArenaPaused){
+      hunter.stopLoop?.();
+    }else if(watcherTimer){
+      void hunter.startLoop?.();
+    }
+    return shadowArenaPaused;
+  }
+  function syncShadowArenaForLive(cfg,mode){
+    if(!cfg)return shadowArenaPaused;
+    const isLiveActive=(mode==='DRY_RUN'||mode==='LIVE')&&Boolean(cfg.rpcUrl||cfg.hasRpcUrl);
+    if(cfg.pauseShadowArenaWhenLiveRunning===true&&isLiveActive){
+      return setShadowArenaPaused(true);
+    }
+    if(cfg.pauseShadowArenaWhenLiveRunning===false&&shadowArenaPaused){
+      return setShadowArenaPaused(false);
+    }
+    return shadowArenaPaused;
+  }
   function dropSseClient(c){
     if(c.hb){clearInterval(c.hb);c.hb=null;}
     autoSseClients.delete(c);
@@ -293,7 +408,21 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       }).catch(()=>{dropSseClient(c);});
     }
   }
-  function startWatcher(){if(!watcherTimer){void hunter.startLoop();watcherTimer=setInterval(broadcastAutoSse,2500);}}
+  function startWatcher(){
+    if(!watcherTimer){
+      watcherTimer=setInterval(broadcastAutoSse,2500);
+      loadRuntimeConfig(resolvedLiveDataDir).then(cfg=>{
+        const liveActive=Boolean(cfg?.rpcUrl)&&cfg.pauseShadowArenaWhenLiveRunning===true;
+        if(liveActive){
+          setShadowArenaPaused(true);
+        }else if(!shadowArenaPaused){
+          void hunter.startLoop();
+        }
+      }).catch(()=>{
+        if(!shadowArenaPaused)void hunter.startLoop();
+      });
+    }
+  }
   function stopWatcher(){
     hunter.stopLoop(); if(watcherTimer){clearInterval(watcherTimer);watcherTimer=null;}
     for(const c of [...autoSseClients]){if(c.hb){clearInterval(c.hb);c.hb=null;}try{c.res.end();}catch{}}
@@ -318,6 +447,590 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       if(!isAllowedHost(req.headers?.host)){sendJson(res,403,{error:'HOST_FORBIDDEN'});return;}
       const url=new URL(req.url||'/','http://127.0.0.1'),path=url.pathname.replace(/^\/dlmm(?=\/|$)/,'')||'/';
       const authorized=isAuthorized(req);
+      const isLiveRoute=path.startsWith('/api/live/');
+      if(isLiveRoute){
+        if(req.method==='POST'||req.method==='PUT'){
+          if(req.headers?.origin){
+            try{if(new URL(req.headers.origin).host!==req.headers.host){sendJson(res,403,{error:'CROSS_ORIGIN_FORBIDDEN'});return;}}
+            catch{sendJson(res,403,{error:'CROSS_ORIGIN_FORBIDDEN'});return;}
+          }else if(!isLoopbackHost(req.headers?.host)){
+            sendJson(res,403,{error:'ORIGIN_REQUIRED'});return;
+          }
+        }
+        const liveAuthorized=await isLiveAuthorized(req);
+        if(!liveAuthorized){sendJson(res,401,{error:'UNAUTHORIZED'});return;}
+        if(req.method==='GET'&&path==='/api/live/auth-check'){
+          sendJson(res,200,{ok:true,authorized:true});return;
+        }
+        if(req.method==='GET'&&path==='/api/live/status'){
+          const [ctrl,cfg,withdrawLock]=await Promise.all([
+            tryControlCommand('GET_STATUS',{},3000),
+            loadRuntimeConfig(resolvedLiveDataDir).catch(()=>null),
+            readWithdrawLock(resolvedLiveDataDir).catch(()=>null)
+          ]);
+          const extraSecrets=collectConfigSecrets(cfg);
+          const maskedCfg=maskRuntimeConfig(cfg||{},{withdrawLock});
+          if(ctrl.online&&ctrl.response?.ok&&ctrl.response?.status){
+            const s=ctrl.response.status;
+            const status={
+              ...s,
+              configSummary:cfg?maskedCfg:(s.configSummary||maskedCfg),
+              walletPubkey:s.walletPubkey||maskedCfg.walletPubkey||'',
+              ownerPhantomPubkey:s.ownerPhantomPubkey??withdrawLock?.ownerPhantomPubkey??null,
+              withdrawAddressLocked:Boolean(s.withdrawAddressLocked||(withdrawLock?.locked&&withdrawLock?.ownerPhantomPubkey)),
+              lastError:s.lastError?redactSecrets(s.lastError,extraSecrets):null
+            };
+            syncShadowArenaForLive(status.configSummary,status.mode);
+            sendJson(res,200,{ok:true,daemonOnline:true,shadowArenaPaused,status});return;
+          }
+          const fallback=await readLiveStatusFallback();
+          const quotaTracker=createRpcQuotaTracker({
+            dataDir:resolvedLiveDataDir,
+            monthlyCreditLimit:cfg?.zanMonthlyCreditLimit,
+            dailyCreditBudget:cfg?.zanDailyCreditBudget
+          });
+          await quotaTracker.load().catch(()=>{});
+          const tempGuard=createRiskGuard({dataDir:resolvedLiveDataDir,config:cfg?.riskCaps||{},extraSecrets});
+          await tempGuard.init().catch(()=>{});
+          const effMode=cfg?.updatedAt
+            ?((!cfg.rpcUrl||!cfg.walletPubkey)?'STANDBY_UNCONFIGURED':(cfg.paused?'PAUSED':(cfg.dryRun===false&&cfg.liveTradingArmed?'LIVE':'DRY_RUN')))
+            :(cfg?.paused?'PAUSED':(fallback?.mode||(cfg?.rpcUrl?(cfg.dryRun===false&&cfg.liveTradingArmed?'LIVE':'DRY_RUN'):'STANDBY')));
+          const effWs=cfg?.wsUrl||(cfg?.rpcUrl?(()=>{try{return deriveWsUrlFromRpc(cfg.rpcUrl);}catch{return '';}})():'');
+          const liveQuotaSnap=quotaTracker.getSnapshot();
+          const mergedQuota={
+            ...liveQuotaSnap,
+            p50LatencyMs:liveQuotaSnap.p50LatencyMs>0?liveQuotaSnap.p50LatencyMs:(fallback?.rpcQuota?.p50LatencyMs??0),
+            p95LatencyMs:liveQuotaSnap.p95LatencyMs>0?liveQuotaSnap.p95LatencyMs:(fallback?.rpcQuota?.p95LatencyMs??0)
+          };
+          const status={
+            schemaVersion:1,
+            mode:effMode,
+            daemonPid:null,
+            updatedAtMs:fallback?.updatedAtMs??Date.now(),
+            cycleCount:fallback?.cycleCount??0,
+            slot:fallback?.slot??0,
+            navBreakdown:fallback?.navBreakdown??{
+              totalNavSol:null,nativeSol:null,wsolSol:null,spendableLiquidSol:null,
+              positionsPrincipalSol:0,positionsUnclaimedFeeSol:0,positionsRentSol:0,residualTokensSol:0
+            },
+            activePositions:Array.isArray(fallback?.activePositions)?fallback.activePositions:[],
+            candidateFunnel:fallback?.candidateFunnel??{
+              updatedAtMs:0,
+              stages:{apiScanned:0,tierAdmitted:0,probed:0,onchainProbed:0,seriesReady:0,positiveEv:0},
+              candidates:[],
+              topCandidates:[]
+            },
+            riskStatus:tempGuard.getStatus(),
+            dryRunHealth:fallback?.dryRunHealth??{startedAtMs:null,continuousUptimeMs:0,simTxPassCount:0,simTxFailCount:0,wsReconnects:0,qualifiedForLiveArm:false},
+            rpcQuota:mergedQuota,
+            wsStatus:{
+              connected:false,
+              connecting:false,
+              subscribedPools:[],
+              wsUrlMasked:maskRpcUrlForDisplay(effWs)
+            },
+            walletPubkey:cfg?.walletPubkey||fallback?.walletPubkey||'',
+            ownerPhantomPubkey:withdrawLock?.ownerPhantomPubkey||null,
+            withdrawAddressLocked:Boolean(withdrawLock?.locked&&withdrawLock?.ownerPhantomPubkey),
+            configSummary:maskedCfg,
+            lastError:fallback?.lastError?redactSecrets(fallback.lastError,extraSecrets):null
+          };
+          sendJson(res,200,{ok:true,daemonOnline:false,shadowArenaPaused,status});return;
+        }
+        if(req.method==='GET'&&path==='/api/live/ledger'){
+          const rawLimit=Number(url.searchParams.get('limit'));
+          const limit=Number.isFinite(rawLimit)?Math.max(1,Math.min(500,Math.trunc(rawLimit))):100;
+          const cfg=await loadRuntimeConfig(resolvedLiveDataDir).catch(()=>null);
+          const extraSecrets=collectConfigSecrets(cfg);
+          let raw='';
+          try{raw=await readFile(liveLedgerPath,'utf8');}catch(err){if(err?.code!=='ENOENT')throw err;}
+          const parsed=[];
+          for(const line of raw.split(/\r?\n/)){
+            const trimmed=line.trim();
+            if(!trimmed)continue;
+            try{
+              const obj=JSON.parse(trimmed);
+              if(obj&&typeof obj==='object')parsed.push(redactObjectDeep(obj,extraSecrets));
+            }catch{}
+          }
+          const NON_TRADE_LEDGER_EVENTS=new Set([
+            'KILLSWITCH_FLATTEN','KILLSWITCH_FLATTEN_RETRY','OPERATOR_EMERGENCY_FLATTEN',
+            'WALLET_WITHDRAWAL','CIRCUIT_BREAKERS_RESET'
+          ]);
+          let totalTrades=0,realizedPnlSol=0,totalRentRecoveredSol=0,totalGasSol=0;
+          for(const rec of parsed){
+            if(rec.dryRun===true)continue;
+            const isLifecycleEvent=NON_TRADE_LEDGER_EVENTS.has(String(rec.event||''));
+            if(!isLifecycleEvent&&rec.realizedPnlSol!=null&&Number.isFinite(Number(rec.realizedPnlSol))){
+              totalTrades++;
+              realizedPnlSol+=Number(rec.realizedPnlSol);
+            }
+            if(rec.rentRecoveredSol!=null&&Number.isFinite(Number(rec.rentRecoveredSol))){
+              totalRentRecoveredSol+=Number(rec.rentRecoveredSol);
+            }
+            if(rec.gasSol!=null&&Number.isFinite(Number(rec.gasSol))){
+              totalGasSol+=Number(rec.gasSol);
+            }
+          }
+          const records=parsed.slice(-limit).reverse();
+          sendJson(res,200,{
+            ok:true,
+            records,
+            summary:{
+              totalTrades,
+              realizedPnlSol:Number(realizedPnlSol.toFixed(8)),
+              totalRentRecoveredSol:Number(totalRentRecoveredSol.toFixed(8)),
+              totalGasSol:Number(totalGasSol.toFixed(8))
+            }
+          });return;
+        }
+        if(req.method==='GET'&&path==='/api/live/config'){
+          const [cfg,withdrawLock]=await Promise.all([
+            loadRuntimeConfig(resolvedLiveDataDir),
+            readWithdrawLock(resolvedLiveDataDir)
+          ]);
+          sendJson(res,200,{ok:true,config:maskRuntimeConfig(cfg,{withdrawLock})});return;
+        }
+        if(req.method==='PUT'&&path==='/api/live/config'){
+          const body=await readJsonBody(req);
+          const existingConfig=await loadRuntimeConfig(resolvedLiveDataDir);
+          const extraSecrets=collectConfigSecrets(existingConfig,body);
+          let saved;
+          try{
+            saved=await saveRuntimeConfig(resolvedLiveDataDir,body,{existingConfig});
+          }catch(err){
+            sendJson(res,400,{ok:false,error:redactSecrets(err?.message||'INVALID_CONFIG',extraSecrets)});return;
+          }
+          const ctrl=await tryControlCommand('RELOAD_CONFIG',{},5000);
+          const daemonReloaded=Boolean(ctrl.online&&ctrl.response?.ok);
+          const effMode=daemonReloaded&&ctrl.response?.mode
+            ?ctrl.response.mode
+            :(saved.rpcUrl?(saved.dryRun===false&&saved.liveTradingArmed?'LIVE':'DRY_RUN'):'STANDBY');
+          syncShadowArenaForLive(saved,effMode);
+          const withdrawLock=await readWithdrawLock(resolvedLiveDataDir);
+          sendJson(res,200,{
+            ok:true,
+            config:maskRuntimeConfig(saved,{withdrawLock}),
+            daemonReloaded,
+            shadowArenaPaused
+          });return;
+        }
+        if(req.method==='POST'&&path==='/api/live/test-rpc'){
+          const body=await readJsonBody(req);
+          const cfg=await loadRuntimeConfig(resolvedLiveDataDir);
+          const isMasked=s=>typeof s==='string'&&(s.includes('••••')||s.includes('[REDACTED]'));
+          const rpcInput=typeof body.rpcUrl==='string'&&body.rpcUrl.trim()&&!isMasked(body.rpcUrl)?body.rpcUrl.trim():'';
+          const wsInput=typeof body.wsUrl==='string'&&body.wsUrl.trim()&&!isMasked(body.wsUrl)?body.wsUrl.trim():'';
+          const testRpcUrl=rpcInput||cfg.rpcUrl||'';
+          if(!testRpcUrl){sendJson(res,400,{ok:false,error:'RPC_URL_REQUIRED'});return;}
+          let testWsUrl='';
+          try{
+            const parsedRpc=new URL(testRpcUrl);
+            if(!(parsedRpc.protocol==='https:'||(parsedRpc.protocol==='http:'&&isLoopbackHost(parsedRpc.hostname)))){
+              sendJson(res,400,{ok:false,error:'INVALID_RPC_URL:SCHEME_MUST_BE_HTTPS_OR_LOCALHOST'});return;
+            }
+            testWsUrl=wsInput||(rpcInput?deriveWsUrlFromRpc(testRpcUrl):(cfg.wsUrl||deriveWsUrlFromRpc(testRpcUrl)));
+            const parsedWs=new URL(testWsUrl);
+            if(!(parsedWs.protocol==='wss:'||(parsedWs.protocol==='ws:'&&isLoopbackHost(parsedWs.hostname)))){
+              sendJson(res,400,{ok:false,error:'INVALID_WS_URL:SCHEME_MUST_BE_WSS_OR_LOCALHOST'});return;
+            }
+          }catch{
+            sendJson(res,400,{ok:false,error:'INVALID_RPC_OR_WS_URL'});return;
+          }
+          const secrets=[...extractUrlPathSecrets(testRpcUrl),...extractUrlPathSecrets(testWsUrl)];
+          const safeErr=e=>redactSecrets(e?.message||String(e||'UNKNOWN_ERROR'),secrets);
+          const errors=[];
+          let httpOk=false,httpLatencyMs=null,slot=null;
+          const tHttp=Date.now();
+          try{
+            const r=await optionsFetcher(testRpcUrl,{
+              method:'POST',
+              headers:{'content-type':'application/json'},
+              body:JSON.stringify({jsonrpc:'2.0',id:1,method:'getSlot',params:[{commitment:'confirmed'}]}),
+              signal:AbortSignal.timeout(5000)
+            });
+            httpLatencyMs=Date.now()-tHttp;
+            const j=await r.json();
+            if(r.ok&&!j?.error&&typeof j?.result==='number'){httpOk=true;slot=j.result;}
+            else errors.push(`HTTP_GET_SLOT:${safeErr(j?.error?.message||`HTTP_${r.status}`)}`);
+          }catch(e){
+            httpLatencyMs=Date.now()-tHttp;
+            errors.push(`HTTP_GET_SLOT:${safeErr(e)}`);
+          }
+          let gpaOk=false,gpaLatencyMs=null;
+          const tGpa=Date.now();
+          try{
+            const probeOwner=cfg.walletPubkey||'11111111111111111111111111111111';
+            const r=await optionsFetcher(testRpcUrl,{
+              method:'POST',
+              headers:{'content-type':'application/json'},
+              body:JSON.stringify({
+                jsonrpc:'2.0',id:2,method:'getProgramAccounts',
+                params:[DLMM_PROGRAM_ID,{
+                  commitment:'confirmed',encoding:'base64',
+                  dataSlice:{offset:0,length:0},
+                  filters:[{dataSize:8120},{memcmp:{offset:40,bytes:probeOwner}}]
+                }]
+              }),
+              signal:AbortSignal.timeout(5000)
+            });
+            gpaLatencyMs=Date.now()-tGpa;
+            const j=await r.json();
+            if(r.ok&&!j?.error&&Array.isArray(j?.result)){gpaOk=true;}
+            else errors.push(`GPA_PROBE:${safeErr(j?.error?.message||`HTTP_${r.status}`)}`);
+          }catch(e){
+            gpaLatencyMs=Date.now()-tGpa;
+            errors.push(`GPA_PROBE:${safeErr(e)}`);
+          }
+          let wsOk=false,wsLatencyMs=null;
+          const tWs=Date.now();
+          const WsCtor=wsFactory||globalThis.WebSocket;
+          if(!WsCtor){
+            errors.push('WS_UNAVAILABLE');
+          }else{
+            await new Promise(resolveWs=>{
+              let settled=false,ws=null;
+              const done=(ok,errMsg=null)=>{
+                if(settled)return;
+                settled=true;
+                clearTimeout(timer);
+                wsLatencyMs=Date.now()-tWs;
+                wsOk=ok;
+                if(errMsg)errors.push(`WS_SLOT_SUBSCRIBE:${safeErr(errMsg)}`);
+                try{ws?.close?.();}catch{}
+                resolveWs();
+              };
+              const timer=setTimeout(()=>done(false,'TIMEOUT_5000MS'),5000);
+              timer.unref?.();
+              try{
+                ws=new WsCtor(testWsUrl);
+                ws.onopen=()=>{
+                  try{ws.send(JSON.stringify({jsonrpc:'2.0',id:1,method:'slotSubscribe',params:[]}));}
+                  catch(e){done(false,e);}
+                };
+                ws.onmessage=ev=>{
+                  try{
+                    const txt=typeof ev?.data==='string'?ev.data:String(ev?.data||'');
+                    const msg=JSON.parse(txt);
+                    if(msg?.id===1&&(typeof msg.result==='number'||typeof msg.result==='string')){
+                      done(true);
+                    }else if(msg?.error){
+                      done(false,msg.error.message||JSON.stringify(msg.error));
+                    }
+                  }catch{}
+                };
+                ws.onerror=ev=>done(false,ev?.message||ev?.error?.message||'WS_ERROR');
+                ws.onclose=()=>done(false,'WS_CLOSED_BEFORE_SUBSCRIBE');
+              }catch(e){done(false,e);}
+            });
+          }
+          sendJson(res,200,{
+            ok:httpOk&&wsOk,
+            httpOk,httpLatencyMs,slot,
+            gpaOk,gpaLatencyMs,
+            wsOk,wsLatencyMs,
+            rpcUrlMasked:maskRpcUrlForDisplay(testRpcUrl),
+            derivedWsUrlMasked:maskRpcUrlForDisplay(testWsUrl),
+            errors
+          });return;
+        }
+        if(req.method==='POST'&&path==='/api/live/test-telegram'){
+          const body=await readJsonBody(req);
+          const cfg=await loadRuntimeConfig(resolvedLiveDataDir);
+          const isMasked=s=>typeof s==='string'&&(s.includes('••••')||s.includes('[REDACTED]'));
+          const botToken=(typeof body.telegramBotToken==='string'&&body.telegramBotToken.trim()&&!isMasked(body.telegramBotToken))
+            ?body.telegramBotToken.trim()
+            :(cfg.telegramBotToken||'');
+          const chatId=(typeof body.telegramChatId==='string'&&body.telegramChatId.trim())
+            ?body.telegramChatId.trim()
+            :(cfg.telegramChatId||'');
+          if(!botToken||!chatId){
+            sendJson(res,400,{ok:false,sent:false,error:'TELEGRAM_CREDENTIALS_REQUIRED'});return;
+          }
+          const secrets=[botToken];
+          try{
+            const r=await optionsFetcher(`https://api.telegram.org/bot${botToken}/sendMessage`,{
+              method:'POST',
+              headers:{'content-type':'application/json'},
+              body:JSON.stringify({chat_id:chatId,text:'[TEST] Dynamic-DLMMIP Live Executor 告警通道连通测试成功'}),
+              signal:AbortSignal.timeout(5000)
+            });
+            const j=await r.json().catch(()=>({}));
+            const sent=Boolean(r.ok&&j?.ok);
+            const error=sent?null:redactSecrets(j?.description||`HTTP_${r.status}`,secrets);
+            sendJson(res,200,{ok:sent,sent,error});return;
+          }catch(e){
+            sendJson(res,200,{ok:false,sent:false,error:redactSecrets(e?.message||String(e),secrets)});return;
+          }
+        }
+        if(req.method==='POST'&&path==='/api/live/wallet/init'){
+          const ctrl=await tryControlCommand('WALLET_INIT',{},10_000);
+          if(ctrl.online){
+            const resp=ctrl.response;
+            if(!resp?.ok){
+              const isExists=resp?.code==='WALLET_ALREADY_EXISTS'||resp?.error==='WALLET_ALREADY_EXISTS';
+              sendJson(res,isExists?409:(resp?.statusCode||500),{ok:false,error:resp?.error||'WALLET_INIT_FAILED'});return;
+            }
+            sendJson(res,200,{ok:true,walletPubkey:resp.walletPubkey});return;
+          }
+          try{
+            const initRes=await initIsolatedHotWallet(resolvedLiveDataDir);
+            sendJson(res,200,{ok:true,walletPubkey:initRes.walletPubkey});return;
+          }catch(err){
+            if(err?.code==='WALLET_ALREADY_EXISTS'||err?.statusCode===409){
+              sendJson(res,409,{ok:false,error:'WALLET_ALREADY_EXISTS'});return;
+            }
+            sendJson(res,err?.statusCode||500,{ok:false,error:redactSecrets(err?.message||'WALLET_INIT_FAILED')});return;
+          }
+        }
+        if(req.method==='POST'&&path==='/api/live/wallet/phantom-challenge'){
+          const body=await readJsonBody(req);
+          const ownerRaw=String(body.ownerPhantomPubkey||'').trim();
+          let ownerPk;
+          try{ownerPk=new PublicKey(ownerRaw).toBase58();}catch{sendJson(res,400,{ok:false,error:'INVALID_OWNER_PHANTOM_PUBKEY'});return;}
+          const action=String(body.action||'BIND_OWNER').trim()||'BIND_OWNER';
+          const cfg=await loadRuntimeConfig(resolvedLiveDataDir);
+          pruneExpiredPhantomChallenges();
+          const challenge=createPhantomBindChallenge({walletPubkey:cfg.walletPubkey||'',ownerPhantomPubkey:ownerPk,action});
+          setBounded(pendingPhantomChallenges,challenge.nonce,challenge,MAX_PHANTOM_CHALLENGES);
+          sendJson(res,200,{ok:true,challenge});return;
+        }
+        if(req.method==='POST'&&path==='/api/live/wallet/phantom-bind'){
+          const body=await readJsonBody(req);
+          const nonce=String(body.nonce||'').trim();
+          if(!nonce){sendJson(res,400,{ok:false,error:'CHALLENGE_NONCE_REQUIRED'});return;}
+          pruneExpiredPhantomChallenges();
+          const entry=pendingPhantomChallenges.get(nonce);
+          if(!entry){sendJson(res,400,{ok:false,error:'CHALLENGE_NOT_FOUND_OR_EXPIRED'});return;}
+          pendingPhantomChallenges.delete(nonce);
+          if(Date.now()>entry.expiresAtMs){sendJson(res,400,{ok:false,error:'CHALLENGE_EXPIRED'});return;}
+          let ownerPk;
+          try{ownerPk=new PublicKey(String(body.ownerPhantomPubkey||'').trim()).toBase58();}
+          catch{sendJson(res,400,{ok:false,error:'INVALID_OWNER_PHANTOM_PUBKEY'});return;}
+          if(entry.ownerPhantomPubkey!==ownerPk||entry.message!==body.message){
+            sendJson(res,400,{ok:false,error:'CHALLENGE_MISMATCH'});return;
+          }
+          let lockRecord;
+          try{
+            lockRecord=await bindAndLockPhantomOwner(resolvedLiveDataDir,{
+              ownerPhantomPubkey:ownerPk,
+              message:body.message,
+              signature:body.signature,
+              lock:true
+            });
+          }catch(err){
+            sendJson(res,err?.statusCode||500,{ok:false,error:err?.code||err?.message||'PHANTOM_BIND_FAILED'});return;
+          }
+          await saveRuntimeConfig(resolvedLiveDataDir,{ownerPhantomPubkey:lockRecord.ownerPhantomPubkey}).catch(()=>{});
+          await tryControlCommand('RELOAD_CONFIG',{},5000).catch(()=>{});
+          sendJson(res,200,{
+            ok:true,
+            ownerPhantomPubkey:lockRecord.ownerPhantomPubkey,
+            withdrawAddressLocked:Boolean(lockRecord.locked),
+            lockedAt:lockRecord.lockedAt
+          });return;
+        }
+        if(req.method==='POST'&&path==='/api/live/wallet/withdraw'){
+          const body=await readJsonBody(req);
+          const dest=String(body.destinationPubkey||'').trim();
+          const execute=Boolean(body.execute);
+          if(execute){
+            if(dest.length<6||body.confirmPhrase!==dest.slice(-6)){
+              sendJson(res,400,{ok:false,error:'CONFIRM_PHRASE_MISMATCH'});return;
+            }
+          }
+          const ctrl=await tryControlCommand('WALLET_WITHDRAW',{
+            destinationPubkey:dest,
+            amountSol:body.amountSol??null,
+            execute
+          },execute?120_000:25_000);
+          if(ctrl.online){
+            const resp=ctrl.response;
+            const result=resp?.result??resp;
+            if(!resp?.ok||result?.ok===false){
+              const code=resp?.statusCode||result?.statusCode||422;
+              sendJson(res,code,{ok:false,error:result?.error||result?.status||resp?.error||'WITHDRAW_FAILED',result});return;
+            }
+            sendJson(res,200,{ok:true,result});return;
+          }
+          const cfg=await loadRuntimeConfig(resolvedLiveDataDir);
+          if(cfg.dryRun===false&&cfg.liveTradingArmed){
+            sendJson(res,409,{ok:false,error:'WITHDRAW_FORBIDDEN_IN_LIVE_MODE'});return;
+          }
+          if(!cfg.rpcUrl){
+            sendJson(res,400,{ok:false,error:'RPC_URL_REQUIRED'});return;
+          }
+          const secrets=collectConfigSecrets(cfg);
+          try{
+            const result=await executePureSolWithdrawal({
+              rpcUrl:cfg.rpcUrl,
+              dataDir:resolvedLiveDataDir,
+              keypairPath:cfg.keypairPath||null,
+              destinationPubkey:dest,
+              amountSol:body.amountSol??null,
+              execute,
+              fetcher:optionsFetcher
+            });
+            if(!result?.ok){
+              sendJson(res,result?.statusCode||422,{ok:false,error:result?.error||result?.status||'WITHDRAW_FAILED',result});return;
+            }
+            if(execute){
+              try{
+                let postNavSol=Number.isFinite(Number(result.postWithdrawEstimatedSol))
+                  ?Number(result.postWithdrawEstimatedSol)
+                  :0;
+                if(cfg.rpcUrl&&cfg.walletPubkey){
+                  try{
+                    const rec=createChainReconciler({rpcUrl:cfg.rpcUrl,idlPath,fetcher:optionsFetcher});
+                    const postSnap=await rec.reconcileWallet(cfg.walletPubkey,{minContextSlot:Number(result.slot)||0,includeV1Positions:false});
+                    if(Number.isFinite(Number(postSnap?.totalNavSol))){
+                      const slotFresh=Number(result.slot)>0&&Number(postSnap?.slot)>=Number(result.slot);
+                      const navConsistent=Number(postSnap.totalNavSol)<=postNavSol+0.01;
+                      if(slotFresh||navConsistent)postNavSol=Number(postSnap.totalNavSol);
+                    }
+                  }catch{}
+                }
+                const g=createRiskGuard({dataDir:resolvedLiveDataDir,config:cfg.riskCaps||{},extraSecrets:secrets});
+                await g.init();
+                await g.reanchorDailyNav(postNavSol);
+              }catch{}
+            }
+            sendJson(res,200,{ok:true,result});return;
+          }catch(err){
+            sendJson(res,err?.statusCode||400,{ok:false,error:redactSecrets(err?.code||err?.message||'WITHDRAW_FAILED',secrets)});return;
+          }
+        }
+        if(req.method==='POST'&&path==='/api/live/mode'){
+          const body=await readJsonBody(req);
+          const targetMode=String(body.mode||'').trim().toUpperCase();
+          if(!['PAUSED','DRY_RUN','LIVE'].includes(targetMode)){
+            sendJson(res,400,{ok:false,error:'INVALID_TARGET_MODE'});return;
+          }
+          if(targetMode==='LIVE'&&body.confirmPhrase!=='ARM LIVE SOL'){
+            sendJson(res,400,{ok:false,error:'CONFIRM_PHRASE_REQUIRED'});return;
+          }
+          const ctrl=await tryControlCommand('SET_MODE',{mode:targetMode,confirmPhrase:body.confirmPhrase},10_000);
+          if(ctrl.online){
+            const resp=ctrl.response;
+            if(!resp?.ok){
+              sendJson(res,resp?.statusCode||400,{ok:false,error:resp?.error||'SET_MODE_FAILED',nativeSol:resp?.nativeSol,requiredNativeSol:resp?.requiredNativeSol});return;
+            }
+            const cfg=await loadRuntimeConfig(resolvedLiveDataDir).catch(()=>null);
+            const effMode=resp.mode||targetMode;
+            syncShadowArenaForLive(cfg,effMode);
+            sendJson(res,200,{ok:true,mode:effMode,result:resp,shadowArenaPaused});return;
+          }
+          if(targetMode==='LIVE'){
+            sendJson(res,503,{ok:false,error:'DAEMON_OFFLINE_CANNOT_ARM_LIVE'});return;
+          }
+          const saved=await saveRuntimeConfig(resolvedLiveDataDir,{paused:targetMode==='PAUSED',dryRun:true,liveTradingArmed:false});
+          syncShadowArenaForLive(saved,targetMode);
+          sendJson(res,200,{ok:true,mode:targetMode,result:{ok:true,mode:targetMode,daemonOnline:false},shadowArenaPaused});return;
+        }
+        if(req.method==='POST'&&path==='/api/live/emergency-flatten'){
+          const body=await readJsonBody(req);
+          const execute=Boolean(body.execute);
+          if(execute&&body.confirmPhrase!=='FLATTEN ALL'){
+            sendJson(res,400,{ok:false,error:'CONFIRM_PHRASE_REQUIRED'});return;
+          }
+          const reason=String(body.reason||(execute?'OPERATOR_EMERGENCY_FLATTEN':'OPERATOR_FLATTEN_PREVIEW'));
+          const ctrl=await tryControlCommand('EMERGENCY_FLATTEN',{execute,reason},execute?180_000:35_000);
+          if(ctrl.online){
+            const resp=ctrl.response;
+            const result=resp?.result??resp;
+            if(!resp?.ok){sendJson(res,resp?.statusCode||500,{ok:false,error:resp?.error||'EMERGENCY_FLATTEN_FAILED',result});return;}
+            if(execute&&result?.allFlattenedOk===false){
+              sendJson(res,422,{ok:false,error:'EMERGENCY_FLATTEN_INCOMPLETE',result});return;
+            }
+            sendJson(res,200,{ok:true,result});return;
+          }
+          const cfg=await loadRuntimeConfig(resolvedLiveDataDir);
+          const secrets=collectConfigSecrets(cfg);
+          if(!cfg.rpcUrl||!cfg.walletPubkey){
+            sendJson(res,400,{ok:false,error:'EXECUTOR_NOT_CONFIGURED_FOR_FLATTEN'});return;
+          }
+          try{
+            let walletKeypair=null;
+            if(execute||cfg.keypairPath){
+              walletKeypair=await loadWalletKeypair({keypairPath:cfg.keypairPath||join(resolvedLiveDataDir,'wallet-keypair.json')});
+            }
+            if(execute){
+              await saveRuntimeConfig(resolvedLiveDataDir,{paused:true,dryRun:true,liveTradingArmed:false}).catch(()=>{});
+            }
+            const result=await runEmergencyFlatten({
+              walletPubkey:cfg.walletPubkey,
+              walletKeypair,
+              rpcUrl:cfg.rpcUrl,
+              idlPath,
+              dryRun:!execute,
+              liveTradingArmed:execute,
+              jupiterApiBase:cfg.jupiterApiBase,
+              jupiterApiKey:cfg.jupiterApiKey,
+              fetcher:optionsFetcher
+            });
+            if(execute&&result?.allFlattenedOk===false){
+              sendJson(res,422,{ok:false,error:'EMERGENCY_FLATTEN_INCOMPLETE',result});return;
+            }
+            sendJson(res,200,{ok:true,result});return;
+          }catch(err){
+            sendJson(res,err?.statusCode||500,{ok:false,error:redactSecrets(err?.message||'EMERGENCY_FLATTEN_FAILED',secrets)});return;
+          }
+        }
+        if(req.method==='POST'&&path==='/api/live/reset-breakers'){
+          const body=await readJsonBody(req);
+          const clearKillSwitch=Boolean(body.clearKillSwitch);
+          const clearTxFailures=Boolean(body.clearTxFailures);
+          const clearRpcDisconnect=Boolean(body.clearRpcDisconnect);
+          const operatorReason=String(body.operatorReason||'OPERATOR_RESET');
+          if(clearKillSwitch&&body.confirmPhrase!=='RESET KILLSWITCH'){
+            sendJson(res,400,{ok:false,error:'CONFIRM_PHRASE_REQUIRED'});return;
+          }
+          const ctrl=await tryControlCommand('RESET_BREAKERS',{
+            clearKillSwitch,clearTxFailures,clearRpcDisconnect,operatorReason
+          },10_000);
+          if(ctrl.online){
+            const resp=ctrl.response;
+            if(!resp?.ok){sendJson(res,resp?.statusCode||400,{ok:false,error:resp?.error||'RESET_BREAKERS_FAILED',activePositionsCount:resp?.activePositionsCount});return;}
+            sendJson(res,200,{ok:true,result:resp.result??resp});return;
+          }
+          const cfg=await loadRuntimeConfig(resolvedLiveDataDir);
+          const secrets=collectConfigSecrets(cfg);
+          let reanchorDailyNavSol=null;
+          if(clearKillSwitch&&cfg.rpcUrl&&cfg.walletPubkey){
+            try{
+              const reconciler=createChainReconciler({rpcUrl:cfg.rpcUrl,idlPath,fetcher:optionsFetcher});
+              const snap=await reconciler.reconcileWallet(cfg.walletPubkey,{includeV1Positions:true});
+              if(Array.isArray(snap?.positions)&&snap.positions.length>0){
+                sendJson(res,409,{ok:false,error:'RESET_KILLSWITCH_REQUIRES_ZERO_POSITIONS',activePositionsCount:snap.positions.length});return;
+              }
+              if(Number(snap?.totalNavSol)>0)reanchorDailyNavSol=Number(snap.totalNavSol);
+            }catch(err){
+              sendJson(res,502,{ok:false,error:`ONCHAIN_VERIFY_FAILED:${redactSecrets(err?.message||err,secrets)}`});return;
+            }
+          }
+          const guard=createRiskGuard({dataDir:resolvedLiveDataDir,config:cfg.riskCaps||{},extraSecrets:secrets});
+          await guard.init();
+          const result=await guard.resetCircuitBreakers({
+            clearKillSwitch,
+            reanchorDailyNavSol,
+            clearTxFailures,
+            clearRpcDisconnect,
+            operatorReason
+          });
+          sendJson(res,200,{ok:true,result});return;
+        }
+        if(req.method==='POST'&&path==='/api/live/shadow-arena'){
+          const body=await readJsonBody(req);
+          if(typeof body.paused!=='boolean'){
+            sendJson(res,400,{ok:false,error:'INVALID_PAUSED_FLAG'});return;
+          }
+          setShadowArenaPaused(body.paused);
+          await saveRuntimeConfig(resolvedLiveDataDir,{pauseShadowArenaWhenLiveRunning:body.paused}).catch(()=>{});
+          await tryControlCommand('RELOAD_CONFIG',{},5000).catch(()=>{});
+          sendJson(res,200,{ok:true,shadowArenaPaused});return;
+        }
+        sendJson(res,404,{error:'ROUTE_NOT_FOUND',path});return;
+      }
       if(req.method==='POST'){
         if(req.headers?.origin){
           try{if(new URL(req.headers.origin).host!==req.headers.host){sendJson(res,403,{error:'CROSS_ORIGIN_FORBIDDEN'});return;}}
@@ -439,10 +1152,12 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,idlPath=IDL_PATH,rpc
       logger.recordError(`HTTP_${errCode}`,null,err?.message?.slice(0,120)||null);
       sendJson(res,500,{error:'INTERNAL_SERVER_ERROR'}); }
   }
-  return {handler,startWatcher,stopWatcher,shutdown,stitchLiveCandle,hunter}; }
+  return {handler,startWatcher,stopWatcher,shutdown,stitchLiveCandle,hunter,liveDataDir:resolvedLiveDataDir,getLiveAuthToken,getShadowArenaPaused:()=>shadowArenaPaused}; }
 const isMain=process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]; if(isMain){
   const {values}=parseArgs({options:{port:{type:'string',default:process.env.COCKPIT_PORT||'8791'},host:{type:'string',default:process.env.COCKPIT_HOST||'127.0.0.1'}}});
-  const port=Number(values.port),host=values.host,app=createCockpitApp(); app.startWatcher();
+  const port=Number(values.port),host=values.host,app=createCockpitApp();
+  await app.getLiveAuthToken();
+  app.startWatcher();
   const server=applyCockpitServerLimits(createServer((req,res)=>{void app.handler(req,res);}));
   server.listen(port,host,()=>console.log(`AutoResearch Pure-SOL Autonomous LP Arena: http://${host}:${port}`));
   let closing=false;

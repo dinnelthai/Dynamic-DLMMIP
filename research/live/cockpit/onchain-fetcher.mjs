@@ -23,7 +23,7 @@ function estimateCenterArrayIndex({currentPrice,binStep,decimalsX=6,decimalsY=9}
   if(!Number.isSafeInteger(approxActiveId)||Math.abs(approxActiveId)>=0x7fff0)return null;
   return binIdToBinArrayIndex(new BN(approxActiveId)).toNumber();
 }
-export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',fetcher=fetch,concurrency=3,spacingMs=150,timeoutMs=7500,onDiagnostic=()=>{}}={}){
+export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',fetcher=fetch,concurrency=3,spacingMs=150,timeoutMs=7500,onDiagnostic=()=>{},onRpcCall=null}={}){
   let coder=null,rpcLanes=null,laneCursor=0,reqId=1,totalRpcCalls=0,totalBatchCalls=0;
   const cache=new Map(),inFlight=new Map(),metaHints=new Map(),mintMetaCache=new Map(CANONICAL_MINTS),badPoolCache=new Map();
   const setBounded=(map,key,val,limit)=>{if(map.has(key))map.delete(key);map.set(key,val);while(map.size>limit)map.delete(map.keys().next().value);};
@@ -37,7 +37,7 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
       const n=Math.max(1,Math.min(6,Math.round(Number(concurrency)||3)));
       const laneSpacing=Math.max(0,Math.min(5000,Math.round(Number(spacingMs)||150)));
       const laneTimeout=Math.max(1000,Math.min(30000,Math.round(Number(timeoutMs)||7500)));
-      rpcLanes=Array.from({length:n},()=>createReadRpc(rpcUrl,{fetcher,timeoutMs:laneTimeout,totalMs:Math.min(60000,laneTimeout*2+2000),maxAttempts:2,spacingMs:laneSpacing,maxBytes:16*1024*1024,grant:null}));
+      rpcLanes=Array.from({length:n},()=>createReadRpc(rpcUrl,{fetcher,timeoutMs:laneTimeout,totalMs:Math.min(60000,laneTimeout*2+2000),maxAttempts:2,spacingMs:laneSpacing,maxBytes:16*1024*1024,grant:null,onRpcCall}));
     }
   }
   function rpc(request){

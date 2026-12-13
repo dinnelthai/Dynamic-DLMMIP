@@ -120,12 +120,26 @@ chmod 700 "$REMOTE_DIR/data/live-executor/positions"
 chmod 644 "$REMOTE_DIR/data/raw/dlmm-idl.json"
 chmod -R a+rX "$REMOTE_DIR/research" "$REMOTE_DIR/data/vendor" "$REMOTE_DIR/scripts"
 
+# Unconditionally install the non-destructive drop-in for autoresearch-cockpit.service
+# so ReadWritePaths on data/live-executor is in place even if cockpit is installed later.
+mkdir -p /etc/systemd/system/autoresearch-cockpit.service.d
+cat >/etc/systemd/system/autoresearch-cockpit.service.d/live-executor-rw.conf <<DROPIN
+[Service]
+Environment=EXECUTOR_DATA_DIR=${REMOTE_DIR}/data/live-executor
+ReadWritePaths=${REMOTE_DIR}/data/live-executor
+DROPIN
+
 systemctl daemon-reload
 systemctl enable dlmm-live-executor.service
 systemctl restart dlmm-live-executor.service
+if systemctl list-unit-files autoresearch-cockpit.service >/dev/null 2>&1 || [ -f /etc/systemd/system/autoresearch-cockpit.service ]; then
+  if systemctl is-active --quiet autoresearch-cockpit.service || [ -f /etc/systemd/system/autoresearch-cockpit.service ]; then
+    systemctl restart autoresearch-cockpit.service || true
+  fi
+fi
 EOF
 
-echo "==> [5/5] Verifying dlmm-live-executor.service status ..."
+echo "==> [5/5] Verifying dlmm-live-executor.service (and autoresearch-cockpit.service if installed) ..."
 sleep 4
-ssh "${SSH_OPTS[@]}" "$VPS_HOST" "systemctl is-active dlmm-live-executor.service && journalctl -u dlmm-live-executor.service -n 15 --no-pager"
+ssh "${SSH_OPTS[@]}" "$VPS_HOST" "systemctl is-active dlmm-live-executor.service && journalctl -u dlmm-live-executor.service -n 15 --no-pager && (if [ -f /etc/systemd/system/autoresearch-cockpit.service ]; then systemctl is-active autoresearch-cockpit.service; fi)"
 echo "==> Deploy complete: dlmm-live-executor.service (default DRY_RUN=true, LIVE_TRADING_ARMED=false)"

@@ -8,6 +8,8 @@ import {tmpdir} from 'node:os';
 import {Readable} from 'node:stream';
 import {EventEmitter} from 'node:events';
 import {fileURLToPath} from 'node:url';
+import {createPrivateKey, generateKeyPairSync, sign as cryptoSign} from 'node:crypto';
+import bs58 from 'bs58';
 import {PublicKey} from '@solana/web3.js';
 import {IntegerKernel as K} from '../../integer.mjs';
 import {createCockpitApp, applyCockpitServerLimits} from './cockpit-server.mjs';
@@ -224,13 +226,14 @@ test('M3 P0-8a: SSE auth, per-IP quota (MAX_SSE_PER_IP = 4), timeout(0), Host DN
 
   // 5. public/cockpit.js extracts #token= from URL hash fragment (never ?token=) and uses X-Cockpit-Token in SSE fetch
   const uiSrc = await readFile(join(ROOT, 'research/live/cockpit/public/cockpit.js'), 'utf8');
-  const tokenLine = uiSrc.split('\n').find(l => l.startsWith('const COCKPIT_TOKEN='));
-  assert.ok(tokenLine, 'COCKPIT_TOKEN initializer must exist in cockpit.js');
+  const tokenLine = uiSrc.split('\n').find(l => l.startsWith('const COCKPIT_TOKEN=') || l.startsWith('const getCockpitToken='));
+  assert.ok(tokenLine, 'COCKPIT_TOKEN or getCockpitToken initializer must exist in cockpit.js');
   const store = new Map();
   let replacedUrl = null;
   const evalToken = (hashStr, searchStr = '') => {
     replacedUrl = null;
-    const fn = new Function('location', 'sessionStorage', 'history', `${tokenLine}; return COCKPIT_TOKEN;`);
+    const isGetter = tokenLine.startsWith('const getCockpitToken=');
+    const fn = new Function('location', 'sessionStorage', 'history', `${tokenLine}; return ${isGetter ? 'getCockpitToken()' : 'COCKPIT_TOKEN'};`);
     return fn(
       {hash: hashStr, search: searchStr, pathname: '/cockpit'},
       {getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v)},
@@ -240,7 +243,11 @@ test('M3 P0-8a: SSE auth, per-IP quota (MAX_SSE_PER_IP = 4), timeout(0), Host DN
   assert.equal(evalToken('', '?token=leaked-query'), '', '?token= in query string must NOT be accepted by cockpit.js');
   assert.equal(evalToken('#token=hash-secret-99&view=detail', '?foo=1'), 'hash-secret-99', '#token= in hash fragment must be extracted');
   assert.equal(replacedUrl, '/cockpit?foo=1#view=detail', '#token= must be stripped from URL hash while preserving query & other hash params');
-  assert.ok(uiSrc.includes("fetch(`./api/cockpit/autopilot-stream${fp}`,{headers:{'X-Cockpit-Token':COCKPIT_TOKEN}"), 'cockpit.js must authenticate SSE via fetch + X-Cockpit-Token when token is set');
+  assert.ok(
+    uiSrc.includes("fetch(`./api/cockpit/autopilot-stream${fp}`,{headers:{'X-Cockpit-Token':COCKPIT_TOKEN}") ||
+    uiSrc.includes("fetch(`./api/cockpit/autopilot-stream${fp}`,{headers:{'X-Cockpit-Token':tok}"),
+    'cockpit.js must authenticate SSE via fetch + X-Cockpit-Token when token is set'
+  );
 });
 
 test('M3 P1-2, P2-1, P2-2: stitchLiveCandle flash crash preservation, observeExternalMarket WSOL wiring, and serialized forceRescan', async () => {
@@ -610,6 +617,659 @@ test('M3 Iter2 P0-8a & P2-1: concurrent SSE burst quota, undefined remoteAddress
   } finally {
     await new Promise(resolve => srv.close(resolve));
     await appLocal.shutdown();
+    await rm(tmpDir, {recursive: true, force: true});
+  }
+});
+
+function createEd25519Signer() {
+  const {publicKey, privateKey} = generateKeyPairSync('ed25519');
+  const spki = publicKey.export({format: 'der', type: 'spki'});
+  const rawPub = spki.subarray(spki.length - 32);
+  const pubkeyBase58 = new PublicKey(rawPub).toBase58();
+  const signMessage = msg => bs58.encode(cryptoSign(null, Buffer.from(String(msg), 'utf8'), privateKey));
+  return {pubkeyBase58, signMessage};
+}
+
+test('Live Control-Plane: /api/live/* mandatory auth (even when cockpit authToken is empty) & strict CSRF Origin guards', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'cockpit-live-auth-'));
+  const liveDir = join(tmpDir, 'live-executor');
+  const appAuto = createCockpitApp({
+    rootDir: ROOT,
+    dataDir: tmpDir,
+    liveDataDir: liveDir,
+    idlPath: IDL_PATH,
+    enableNetworkRpc: false,
+    authToken: '',
+    fetcher: async () => new Response(JSON.stringify({data: []}), {status: 200})
+  });
+  try {
+    // 1. Even with authToken: '', /api/live/* MUST reject unauthenticated & ?token= requests with 401
+    const autoTok = await appAuto.getLiveAuthToken();
+    assert.ok(autoTok.length >= 32, 'auto-generated cockpit-auth.json token must be non-empty');
+
+    const rNoAuth = makeMockReqRes('GET', '/api/live/auth-check');
+    await appAuto.handler(rNoAuth.req, rNoAuth.res);
+    assert.equal(rNoAuth.result().statusCode, 401);
+
+    const rQueryTok = makeMockReqRes('GET', `/api/live/auth-check?token=${autoTok}`);
+    await appAuto.handler(rQueryTok.req, rQueryTok.res);
+    assert.equal(rQueryTok.result().statusCode, 401, '?token= must never authenticate /api/live/*');
+
+    const rHdr = makeMockReqRes('GET', '/api/live/auth-check', {
+      headers: {'x-cockpit-token': autoTok}
+    });
+    await appAuto.handler(rHdr.req, rHdr.res);
+    assert.equal(rHdr.result().statusCode, 200);
+    assert.deepEqual(rHdr.result().json(), {ok: true, authorized: true});
+
+    const rBearer = makeMockReqRes('GET', '/api/live/auth-check', {
+      headers: {authorization: `Bearer ${autoTok}`}
+    });
+    await appAuto.handler(rBearer.req, rBearer.res);
+    assert.equal(rBearer.result().statusCode, 200);
+
+    // 2. CSRF Origin mismatch on PUT and POST -> 403 CROSS_ORIGIN_FORBIDDEN
+    const rBadOriginPut = makeMockReqRes('PUT', '/api/live/config', {
+      headers: {
+        host: '127.0.0.1:8791',
+        origin: 'https://evil.attacker.example',
+        'x-cockpit-token': autoTok
+      },
+      body: {maxCandidatesWhenIdle: 4}
+    });
+    await appAuto.handler(rBadOriginPut.req, rBadOriginPut.res);
+    assert.equal(rBadOriginPut.result().statusCode, 403);
+    assert.equal(rBadOriginPut.result().json().error, 'CROSS_ORIGIN_FORBIDDEN');
+
+    const rBadOriginPost = makeMockReqRes('POST', '/api/live/shadow-arena', {
+      headers: {
+        host: '127.0.0.1:8791',
+        origin: 'http://127.0.0.1:9999',
+        'x-cockpit-token': autoTok
+      },
+      body: {paused: true}
+    });
+    await appAuto.handler(rBadOriginPost.req, rBadOriginPost.res);
+    assert.equal(rBadOriginPost.result().statusCode, 403);
+    assert.equal(rBadOriginPost.result().json().error, 'CROSS_ORIGIN_FORBIDDEN');
+  } finally {
+    await appAuto.shutdown();
+  }
+
+  // 3. Non-loopback Host requires Origin header on POST/PUT even when authorized
+  const appRemote = createCockpitApp({
+    rootDir: ROOT,
+    dataDir: tmpDir,
+    liveDataDir: liveDir,
+    idlPath: IDL_PATH,
+    enableNetworkRpc: false,
+    authToken: 'prod-cockpit-secret-99',
+    fetcher: async () => new Response(JSON.stringify({data: []}), {status: 200})
+  });
+  try {
+    const rMissingOrigin = makeMockReqRes('POST', '/api/live/shadow-arena', {
+      headers: {
+        host: 'dlmm.flowgateai.com',
+        'x-cockpit-token': 'prod-cockpit-secret-99'
+      },
+      body: {paused: true}
+    });
+    await appRemote.handler(rMissingOrigin.req, rMissingOrigin.res);
+    assert.equal(rMissingOrigin.result().statusCode, 403);
+    assert.equal(rMissingOrigin.result().json().error, 'ORIGIN_REQUIRED');
+
+    const rValidOrigin = makeMockReqRes('POST', '/api/live/shadow-arena', {
+      headers: {
+        host: 'dlmm.flowgateai.com',
+        origin: 'https://dlmm.flowgateai.com',
+        'x-cockpit-token': 'prod-cockpit-secret-99'
+      },
+      body: {paused: true}
+    });
+    await appRemote.handler(rValidOrigin.req, rValidOrigin.res);
+    assert.equal(rValidOrigin.result().statusCode, 200);
+    assert.equal(rValidOrigin.result().json().shadowArenaPaused, true);
+  } finally {
+    await appRemote.shutdown();
+    await rm(tmpDir, {recursive: true, force: true});
+  }
+});
+
+test('Live Control-Plane: GET/PUT /api/live/config secret masking, write-only preservation, ZAN WS derivation, status & ledger', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'cockpit-live-cfg-'));
+  const liveDir = join(tmpDir, 'live-executor');
+  const tok = 'live-cfg-secret-token';
+  const zanKey = 'a1b2c3d4e5f67890abcdef1234567890';
+  const zanRpc = `https://api.zan.top/node/v1/solana/mainnet/${zanKey}`;
+  const tgToken = '123456789:AAFakeSecretTelegramTokenXYZ12345';
+
+  class MockWebSocket {
+    constructor(url) {
+      this.url = url;
+      setImmediate(() => {
+        this.onopen?.();
+      });
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.method === 'slotSubscribe') {
+        setImmediate(() => {
+          this.onmessage?.({data: JSON.stringify({jsonrpc: '2.0', id: msg.id, result: 42})});
+        });
+      }
+    }
+    close() {}
+  }
+
+  const app = createCockpitApp({
+    rootDir: ROOT,
+    dataDir: tmpDir,
+    liveDataDir: liveDir,
+    idlPath: IDL_PATH,
+    enableNetworkRpc: false,
+    authToken: tok,
+    wsFactory: MockWebSocket,
+    fetcher: async (url, init) => {
+      const u = String(url);
+      if (u.includes('api.telegram.org')) {
+        return new Response(JSON.stringify({ok: true, result: {message_id: 1}}), {status: 200});
+      }
+      const body = JSON.parse(init.body);
+      if (body.method === 'getSlot') {
+        return new Response(JSON.stringify({jsonrpc: '2.0', id: body.id, result: 333444555}), {status: 200});
+      }
+      if (body.method === 'getProgramAccounts') {
+        return new Response(JSON.stringify({jsonrpc: '2.0', id: body.id, result: []}), {status: 200});
+      }
+      return new Response(JSON.stringify({}), {status: 404});
+    }
+  });
+  try {
+    // 1. PUT config with ZAN RPC + Telegram token -> auto-derives /node/ws/v1/ and masks all secrets
+    const rPut = makeMockReqRes('PUT', '/api/live/config', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        rpcUrl: zanRpc,
+        telegramBotToken: tgToken,
+        telegramChatId: '-100123456',
+        riskCaps: {maxTotalDeploySol: 2.5, maxSolPerPosition: 0.8}
+      }
+    });
+    await app.handler(rPut.req, rPut.res);
+    assert.equal(rPut.result().statusCode, 200);
+    const putJson = rPut.result().json();
+    assert.equal(putJson.ok, true);
+    assert.equal(putJson.config.hasRpcUrl, true);
+    assert.ok(!rPut.result().raw.includes(zanKey), 'raw ZAN API key must never appear in response');
+    assert.ok(!rPut.result().raw.includes(tgToken), 'raw Telegram token must never appear in response');
+    assert.ok(putJson.config.rpcUrlMasked.includes('api.zan.top/node/v1/solana/mainnet/••••7890'));
+    assert.ok(putJson.config.wsUrlMasked.includes('wss://api.zan.top/node/ws/v1/solana/mainnet/••••7890'));
+
+    // 2. Subsequent PUT with masked/blank secrets preserves original secrets on disk
+    const rPut2 = makeMockReqRes('PUT', '/api/live/config', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        rpcUrl: putJson.config.rpcUrlMasked,
+        telegramBotToken: '',
+        maxCandidatesWhenIdle: 5
+      }
+    });
+    await app.handler(rPut2.req, rPut2.res);
+    assert.equal(rPut2.result().statusCode, 200);
+    const rawDisk = JSON.parse(await readFile(join(liveDir, 'runtime-config.json'), 'utf8'));
+    assert.equal(rawDisk.rpcUrl, zanRpc, 'masked RPC placeholder must preserve existing rpcUrl');
+    assert.equal(rawDisk.wsUrl, `wss://api.zan.top/node/ws/v1/solana/mainnet/${zanKey}`);
+    assert.equal(rawDisk.telegramBotToken, tgToken, 'blank telegramBotToken must preserve existing secret');
+    assert.equal(rawDisk.maxCandidatesWhenIdle, 5);
+
+    // 3. GET /api/live/config & GET /api/live/status never leak secrets and return all required status keys
+    const rGetCfg = makeMockReqRes('GET', '/api/live/config', {headers: {'x-cockpit-token': tok}});
+    await app.handler(rGetCfg.req, rGetCfg.res);
+    assert.equal(rGetCfg.result().statusCode, 200);
+    assert.ok(!rGetCfg.result().raw.includes(zanKey));
+
+    const rStatus = makeMockReqRes('GET', '/api/live/status', {headers: {'x-cockpit-token': tok}});
+    await app.handler(rStatus.req, rStatus.res);
+    assert.equal(rStatus.result().statusCode, 200);
+    const st = rStatus.result().json();
+    assert.equal(st.ok, true);
+    assert.equal(st.daemonOnline, false);
+    assert.ok(!rStatus.result().raw.includes(zanKey));
+    for (const k of ['configSummary', 'rpcQuota', 'walletPubkey', 'ownerPhantomPubkey', 'withdrawAddressLocked', 'mode', 'navBreakdown', 'activePositions', 'candidateFunnel', 'riskStatus', 'dryRunHealth', 'wsStatus', 'lastError']) {
+      assert.ok(k in st.status, `status must include ${k}`);
+    }
+
+    // 4. POST /api/live/test-rpc & /api/live/test-telegram
+    const rTestRpc = makeMockReqRes('POST', '/api/live/test-rpc', {headers: {'x-cockpit-token': tok}, body: {}});
+    await app.handler(rTestRpc.req, rTestRpc.res);
+    assert.equal(rTestRpc.result().statusCode, 200);
+    const rpcRes = rTestRpc.result().json();
+    assert.equal(rpcRes.ok, true);
+    assert.equal(rpcRes.httpOk, true);
+    assert.equal(rpcRes.gpaOk, true);
+    assert.equal(rpcRes.wsOk, true);
+    assert.equal(rpcRes.slot, 333444555);
+    assert.ok(!rTestRpc.result().raw.includes(zanKey));
+
+    const rTestTg = makeMockReqRes('POST', '/api/live/test-telegram', {headers: {'x-cockpit-token': tok}, body: {}});
+    await app.handler(rTestTg.req, rTestTg.res);
+    assert.equal(rTestTg.result().statusCode, 200);
+    assert.equal(rTestTg.result().json().sent, true);
+
+    // 5. GET /api/live/ledger parses JSONL, redacts secrets, returns newest first & summary
+    await writeFile(join(liveDir, 'realized-ledger.jsonl'), [
+      JSON.stringify({event: 'EXIT_TO_SOL', realizedPnlSol: 0.015, rentRecoveredSol: 0.057, gasSol: 0.0001, note: zanRpc}),
+      'malformed-json-line',
+      JSON.stringify({event: 'EXIT_TO_SOL', realizedPnlSol: -0.005, rentRecoveredSol: 0.057, gasSol: 0.0002})
+    ].join('\n') + '\n');
+    const rLedger = makeMockReqRes('GET', '/api/live/ledger?limit=10', {headers: {'x-cockpit-token': tok}});
+    await app.handler(rLedger.req, rLedger.res);
+    assert.equal(rLedger.result().statusCode, 200);
+    const lJson = rLedger.result().json();
+    assert.equal(lJson.records.length, 2);
+    assert.equal(lJson.records[0].realizedPnlSol, -0.005, 'ledger must be returned newest first');
+    assert.ok(!rLedger.result().raw.includes(zanKey), 'ledger must redact secrets');
+    assert.equal(lJson.summary.totalTrades, 2);
+    assert.equal(lJson.summary.realizedPnlSol, 0.01);
+    assert.equal(lJson.summary.totalRentRecoveredSol, 0.114);
+    assert.equal(lJson.summary.totalGasSol, 0.0003);
+  } finally {
+    await app.shutdown();
+    await rm(tmpDir, {recursive: true, force: true});
+  }
+});
+
+test('Live Control-Plane: wallet/init (200 -> 409) and Phantom challenge/bind Ed25519 lock, bad sig 401, replay 400, rebind 409', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'cockpit-live-wallet-'));
+  const liveDir = join(tmpDir, 'live-executor');
+  const tok = 'live-wallet-secret-token';
+  const app = createCockpitApp({
+    rootDir: ROOT,
+    dataDir: tmpDir,
+    liveDataDir: liveDir,
+    idlPath: IDL_PATH,
+    enableNetworkRpc: false,
+    authToken: tok,
+    fetcher: async () => new Response(JSON.stringify({data: []}), {status: 200})
+  });
+  try {
+    // 1. wallet/init -> 200 first time, 409 second time
+    const rInit1 = makeMockReqRes('POST', '/api/live/wallet/init', {headers: {'x-cockpit-token': tok}, body: {}});
+    await app.handler(rInit1.req, rInit1.res);
+    assert.equal(rInit1.result().statusCode, 200);
+    const walletPubkey = rInit1.result().json().walletPubkey;
+    assert.ok(new PublicKey(walletPubkey).toBase58() === walletPubkey);
+
+    const rInit2 = makeMockReqRes('POST', '/api/live/wallet/init', {headers: {'x-cockpit-token': tok}, body: {}});
+    await app.handler(rInit2.req, rInit2.res);
+    assert.equal(rInit2.result().statusCode, 409);
+    assert.equal(rInit2.result().json().error, 'WALLET_ALREADY_EXISTS');
+
+    // 2. Phantom challenge + bad signature -> 401
+    const ownerA = createEd25519Signer();
+    const ownerB = createEd25519Signer();
+
+    const rChBad = makeMockReqRes('POST', '/api/live/wallet/phantom-challenge', {
+      headers: {'x-cockpit-token': tok},
+      body: {ownerPhantomPubkey: ownerA.pubkeyBase58}
+    });
+    await app.handler(rChBad.req, rChBad.res);
+    assert.equal(rChBad.result().statusCode, 200);
+    const chBad = rChBad.result().json().challenge;
+
+    const rBindBadSig = makeMockReqRes('POST', '/api/live/wallet/phantom-bind', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        ownerPhantomPubkey: ownerA.pubkeyBase58,
+        nonce: chBad.nonce,
+        message: chBad.message,
+        signature: ownerB.signMessage(chBad.message),
+        lock: true
+      }
+    });
+    await app.handler(rBindBadSig.req, rBindBadSig.res);
+    assert.equal(rBindBadSig.result().statusCode, 401);
+    assert.equal(rBindBadSig.result().json().error, 'INVALID_PHANTOM_SIGNATURE');
+
+    // 3. Valid Phantom challenge + valid Ed25519 signature -> 200 & locked
+    const rChOk = makeMockReqRes('POST', '/api/live/wallet/phantom-challenge', {
+      headers: {'x-cockpit-token': tok},
+      body: {ownerPhantomPubkey: ownerA.pubkeyBase58}
+    });
+    await app.handler(rChOk.req, rChOk.res);
+    const chOk = rChOk.result().json().challenge;
+
+    const rBindOk = makeMockReqRes('POST', '/api/live/wallet/phantom-bind', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        ownerPhantomPubkey: ownerA.pubkeyBase58,
+        nonce: chOk.nonce,
+        message: chOk.message,
+        signature: ownerA.signMessage(chOk.message),
+        lock: true
+      }
+    });
+    await app.handler(rBindOk.req, rBindOk.res);
+    assert.equal(rBindOk.result().statusCode, 200);
+    const bindJson = rBindOk.result().json();
+    assert.equal(bindJson.ownerPhantomPubkey, ownerA.pubkeyBase58);
+    assert.equal(bindJson.withdrawAddressLocked, true);
+
+    // 4. Replay of used nonce -> 400
+    const rReplay = makeMockReqRes('POST', '/api/live/wallet/phantom-bind', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        ownerPhantomPubkey: ownerA.pubkeyBase58,
+        nonce: chOk.nonce,
+        message: chOk.message,
+        signature: ownerA.signMessage(chOk.message),
+        lock: true
+      }
+    });
+    await app.handler(rReplay.req, rReplay.res);
+    assert.equal(rReplay.result().statusCode, 400);
+
+    // 5. Re-binding a DIFFERENT Phantom pubkey -> 409 WITHDRAW_ADDRESS_LOCKED
+    const rChB = makeMockReqRes('POST', '/api/live/wallet/phantom-challenge', {
+      headers: {'x-cockpit-token': tok},
+      body: {ownerPhantomPubkey: ownerB.pubkeyBase58}
+    });
+    await app.handler(rChB.req, rChB.res);
+    const chB = rChB.result().json().challenge;
+
+    const rBindB = makeMockReqRes('POST', '/api/live/wallet/phantom-bind', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        ownerPhantomPubkey: ownerB.pubkeyBase58,
+        nonce: chB.nonce,
+        message: chB.message,
+        signature: ownerB.signMessage(chB.message),
+        lock: true
+      }
+    });
+    await app.handler(rBindB.req, rBindB.res);
+    assert.equal(rBindB.result().statusCode, 409);
+    assert.equal(rBindB.result().json().error, 'WITHDRAW_ADDRESS_LOCKED');
+  } finally {
+    await app.shutdown();
+    await rm(tmpDir, {recursive: true, force: true});
+  }
+});
+
+test('Live Control-Plane: mode, emergency-flatten, reset-breakers, withdraw confirmation guards & shadow-arena toggle', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'cockpit-live-guards-'));
+  const liveDir = join(tmpDir, 'live-executor');
+  const tok = 'live-guards-secret-token';
+  const app = createCockpitApp({
+    rootDir: ROOT,
+    dataDir: tmpDir,
+    liveDataDir: liveDir,
+    idlPath: IDL_PATH,
+    enableNetworkRpc: false,
+    authToken: tok,
+    fetcher: async () => new Response(JSON.stringify({data: []}), {status: 200})
+  });
+  try {
+    // 1. POST /api/live/mode LIVE requires confirmPhrase 'ARM LIVE SOL', and refuses when daemon offline (503)
+    const rModeNoPhrase = makeMockReqRes('POST', '/api/live/mode', {
+      headers: {'x-cockpit-token': tok},
+      body: {mode: 'LIVE', confirmPhrase: 'WRONG'}
+    });
+    await app.handler(rModeNoPhrase.req, rModeNoPhrase.res);
+    assert.equal(rModeNoPhrase.result().statusCode, 400);
+
+    const rModeOffline = makeMockReqRes('POST', '/api/live/mode', {
+      headers: {'x-cockpit-token': tok},
+      body: {mode: 'LIVE', confirmPhrase: 'ARM LIVE SOL'}
+    });
+    await app.handler(rModeOffline.req, rModeOffline.res);
+    assert.equal(rModeOffline.result().statusCode, 503);
+
+    const rModeDry = makeMockReqRes('POST', '/api/live/mode', {
+      headers: {'x-cockpit-token': tok},
+      body: {mode: 'DRY_RUN'}
+    });
+    await app.handler(rModeDry.req, rModeDry.res);
+    assert.equal(rModeDry.result().statusCode, 200);
+    assert.equal(rModeDry.result().json().mode, 'DRY_RUN');
+
+    // 2. POST /api/live/emergency-flatten execute=true requires 'FLATTEN ALL'
+    const rFlatBad = makeMockReqRes('POST', '/api/live/emergency-flatten', {
+      headers: {'x-cockpit-token': tok},
+      body: {execute: true, confirmPhrase: 'NOPE'}
+    });
+    await app.handler(rFlatBad.req, rFlatBad.res);
+    assert.equal(rFlatBad.result().statusCode, 400);
+
+    // 3. POST /api/live/reset-breakers clearKillSwitch=true requires 'RESET KILLSWITCH'
+    const rResetBad = makeMockReqRes('POST', '/api/live/reset-breakers', {
+      headers: {'x-cockpit-token': tok},
+      body: {clearKillSwitch: true, confirmPhrase: 'WRONG'}
+    });
+    await app.handler(rResetBad.req, rResetBad.res);
+    assert.equal(rResetBad.result().statusCode, 400);
+
+    await mkdir(liveDir, {recursive: true});
+    await writeFile(join(liveDir, '.killswitch'), JSON.stringify({reason: 'TEST_KS'}) + '\n');
+    const rResetOk = makeMockReqRes('POST', '/api/live/reset-breakers', {
+      headers: {'x-cockpit-token': tok},
+      body: {clearKillSwitch: true, confirmPhrase: 'RESET KILLSWITCH', operatorReason: 'UNIT_TEST'}
+    });
+    await app.handler(rResetOk.req, rResetOk.res);
+    assert.equal(rResetOk.result().statusCode, 200);
+    assert.equal(rResetOk.result().json().result.clearedKillSwitch, true);
+
+    // 4. POST /api/live/wallet/withdraw execute=true requires last 6 chars of destinationPubkey
+    const destPk = new PublicKey(Buffer.alloc(32, 9)).toBase58();
+    const rWithdrawBad = makeMockReqRes('POST', '/api/live/wallet/withdraw', {
+      headers: {'x-cockpit-token': tok},
+      body: {destinationPubkey: destPk, amountSol: 0.1, execute: true, confirmPhrase: '000000'}
+    });
+    await app.handler(rWithdrawBad.req, rWithdrawBad.res);
+    assert.equal(rWithdrawBad.result().statusCode, 400);
+    assert.equal(rWithdrawBad.result().json().error, 'CONFIRM_PHRASE_MISMATCH');
+
+    // 5. POST /api/live/shadow-arena toggles shadowArenaPaused & persists flag
+    const rPause = makeMockReqRes('POST', '/api/live/shadow-arena', {
+      headers: {'x-cockpit-token': tok},
+      body: {paused: true}
+    });
+    await app.handler(rPause.req, rPause.res);
+    assert.equal(rPause.result().statusCode, 200);
+    assert.equal(rPause.result().json().shadowArenaPaused, true);
+    assert.equal(app.getShadowArenaPaused(), true);
+
+    const rResume = makeMockReqRes('POST', '/api/live/shadow-arena', {
+      headers: {'x-cockpit-token': tok},
+      body: {paused: false}
+    });
+    await app.handler(rResume.req, rResume.res);
+    assert.equal(rResume.result().statusCode, 200);
+    assert.equal(rResume.result().json().shadowArenaPaused, false);
+    assert.equal(app.getShadowArenaPaused(), false);
+  } finally {
+    await app.shutdown();
+    await rm(tmpDir, {recursive: true, force: true});
+  }
+});
+
+test('Audit Regression & UI<->Backend Contract: status/config/ledger/flatten/withdraw fields, 422 on failed withdraw/flatten, paused persistence, and client WS key masking', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'cockpit-live-contract-'));
+  const liveDir = join(tmpDir, 'live-executor');
+  const tok = 'contract-test-secret-token';
+  const owner = createEd25519Signer();
+  let mockGpaPositions = [];
+  let mockSimErr = null;
+
+  const app = createCockpitApp({
+    rootDir: ROOT,
+    dataDir: tmpDir,
+    liveDataDir: liveDir,
+    idlPath: IDL_PATH,
+    enableNetworkRpc: false,
+    authToken: tok,
+    fetcher: async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === 'getProgramAccounts') {
+        return new Response(JSON.stringify({jsonrpc: '2.0', id: body.id, result: mockGpaPositions}), {status: 200});
+      }
+      if (body.method === 'getMultipleAccounts') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            context: {slot: 400_000_000},
+            value: [
+              {lamports: 2_000_000_000, data: ['', 'base64'], owner: '11111111111111111111111111111111'},
+              null
+            ]
+          }
+        }), {status: 200});
+      }
+      if (body.method === 'getRecentPrioritizationFees') {
+        return new Response(JSON.stringify({jsonrpc: '2.0', id: body.id, result: [{prioritizationFee: 5000}]}), {status: 200});
+      }
+      if (body.method === 'getLatestBlockhash') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {context: {slot: 400_000_000}, value: {blockhash: PublicKey.default.toBase58(), lastValidBlockHeight: 400_000_100}}
+        }), {status: 200});
+      }
+      if (body.method === 'simulateTransaction') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {context: {slot: 400_000_000}, value: {err: mockSimErr, unitsConsumed: 35000, logs: []}}
+        }), {status: 200});
+      }
+      return new Response(JSON.stringify({jsonrpc: '2.0', id: body.id, result: null}), {status: 200});
+    }
+  });
+  try {
+    // 1. Init wallet, bind Phantom (even with lock:false must stay locked=true), save nested zanQuotaConfig
+    const rInit = makeMockReqRes('POST', '/api/live/wallet/init', {headers: {'x-cockpit-token': tok}, body: {}});
+    await app.handler(rInit.req, rInit.res);
+    assert.equal(rInit.result().statusCode, 200);
+
+    const rCh = makeMockReqRes('POST', '/api/live/wallet/phantom-challenge', {
+      headers: {'x-cockpit-token': tok},
+      body: {ownerPhantomPubkey: owner.pubkeyBase58}
+    });
+    await app.handler(rCh.req, rCh.res);
+    const ch = rCh.result().json().challenge;
+    const rBind = makeMockReqRes('POST', '/api/live/wallet/phantom-bind', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        ownerPhantomPubkey: owner.pubkeyBase58,
+        nonce: ch.nonce,
+        message: ch.message,
+        signature: owner.signMessage(ch.message),
+        lock: false
+      }
+    });
+    await app.handler(rBind.req, rBind.res);
+    assert.equal(rBind.result().statusCode, 200);
+    assert.equal(rBind.result().json().withdrawAddressLocked, true, 'P2-1: server must always lock Phantom bind');
+
+    const rCfgPut = makeMockReqRes('PUT', '/api/live/config', {
+      headers: {'x-cockpit-token': tok},
+      body: {
+        rpcUrl: 'https://api.zan.top/node/v1/solana/mainnet/abcdef0123456789abcdef0123456789',
+        zanQuotaConfig: {monthlyCreditLimit: 75_000_000, dailyCreditBudget: 2_200_000}
+      }
+    });
+    await app.handler(rCfgPut.req, rCfgPut.res);
+    assert.equal(rCfgPut.result().statusCode, 200);
+    const cfgOut = rCfgPut.result().json().config;
+    assert.equal(cfgOut.rpcConfigured, true);
+    assert.equal(cfgOut.wsConfigured, true);
+    assert.equal(cfgOut.zanQuotaConfig.monthlyCreditLimit, 75_000_000);
+    assert.equal(cfgOut.zanQuotaConfig.dailyCreditBudget, 2_200_000);
+
+    // 2. P1-4: PAUSED mode persists to runtime-config.json and reflects in offline /api/live/status
+    const rPause = makeMockReqRes('POST', '/api/live/mode', {
+      headers: {'x-cockpit-token': tok},
+      body: {mode: 'PAUSED'}
+    });
+    await app.handler(rPause.req, rPause.res);
+    assert.equal(rPause.result().statusCode, 200);
+
+    // 3. UI <-> Backend Contract Check on GET /api/live/status
+    const rSt = makeMockReqRes('GET', '/api/live/status', {headers: {'x-cockpit-token': tok}});
+    await app.handler(rSt.req, rSt.res);
+    assert.equal(rSt.result().statusCode, 200);
+    const st = rSt.result().json().status;
+    assert.equal(st.mode, 'PAUSED', 'P1-4: offline status must restore persisted PAUSED mode');
+    // riskStatus contract (P0-3)
+    for (const k of ['killSwitchActive', 'dailyDrawdownPct', 'maxDailyDrawdownPct', 'maxConsecutiveTxFailures', 'consecutiveTxFailures', 'txFailurePaused', 'rpcDisconnectPaused']) {
+      assert.ok(k in st.riskStatus, `riskStatus missing ${k}`);
+    }
+    // navBreakdown contract (P1-1 #4)
+    for (const k of ['totalNavSol', 'nativeSol', 'wsolSol', 'spendableLiquidSol', 'positionsPrincipalSol', 'positionsUnclaimedFeeSol', 'positionsRentSol']) {
+      assert.ok(k in st.navBreakdown, `navBreakdown missing ${k}`);
+    }
+    // rpcQuota contract (P1-1 #5)
+    for (const k of ['callsLast1m', 'creditsLast1m', 'rateLimit429CountToday', 'creditsTodayUtc', 'creditsMonthUtc', 'dailyCreditBudget', 'monthlyCreditLimit', 'dailyUsagePct', 'monthlyUsagePct', 'p50LatencyMs', 'p95LatencyMs', 'byMethod']) {
+      assert.ok(k in st.rpcQuota, `rpcQuota missing ${k}`);
+    }
+    for (const m of ['getProgramAccounts', 'getMultipleAccounts', 'getTokenAccountsByOwner', 'getAccountInfo', 'simulateTransaction', 'sendTransaction', 'other']) {
+      assert.ok(m in st.rpcQuota.byMethod, `rpcQuota.byMethod missing ${m}`);
+    }
+    // candidateFunnel contract (P1-1 #7)
+    for (const s of ['apiScanned', 'tierAdmitted', 'probed', 'seriesReady', 'positiveEv']) {
+      assert.ok(s in st.candidateFunnel.stages, `candidateFunnel.stages missing ${s}`);
+    }
+    assert.ok(Array.isArray(st.candidateFunnel.topCandidates));
+    // dryRunHealth contract (P1-1 #3)
+    for (const k of ['continuousUptimeMs', 'simTxPassCount', 'simTxFailCount', 'wsReconnects', 'qualifiedForLiveArm']) {
+      assert.ok(k in st.dryRunHealth, `dryRunHealth missing ${k}`);
+    }
+
+    // 4. P0-1 & P0-2: /api/live/wallet/withdraw returns 409 when on-chain position exists & 422 when simulation fails (NEVER HTTP 200!)
+    mockGpaPositions = [{pubkey: new PublicKey(Buffer.alloc(32, 7)).toBase58(), account: {data: ['', 'base64']}}];
+    const rWOpenPos = makeMockReqRes('POST', '/api/live/wallet/withdraw', {
+      headers: {'x-cockpit-token': tok},
+      body: {destinationPubkey: owner.pubkeyBase58, amountSol: 'MAX', execute: false}
+    });
+    await app.handler(rWOpenPos.req, rWOpenPos.res);
+    assert.equal(rWOpenPos.result().statusCode, 409, 'P0-1: open on-chain position must return 409');
+    assert.equal(rWOpenPos.result().json().ok, false);
+    assert.equal(rWOpenPos.result().json().error, 'POSITIONS_STILL_OPEN');
+
+    mockGpaPositions = [];
+    mockSimErr = {InstructionError: [0, 'Custom']};
+    const rWSimFail = makeMockReqRes('POST', '/api/live/wallet/withdraw', {
+      headers: {'x-cockpit-token': tok},
+      body: {destinationPubkey: owner.pubkeyBase58, amountSol: 0.5, execute: false}
+    });
+    await app.handler(rWSimFail.req, rWSimFail.res);
+    assert.equal(rWSimFail.result().statusCode, 422, 'P0-2: failed withdrawal simulation must return 422 (NOT 200)');
+    assert.equal(rWSimFail.result().json().ok, false);
+
+    mockSimErr = null;
+    const rWOk = makeMockReqRes('POST', '/api/live/wallet/withdraw', {
+      headers: {'x-cockpit-token': tok},
+      body: {destinationPubkey: owner.pubkeyBase58, amountSol: 'MAX', execute: false}
+    });
+    await app.handler(rWOk.req, rWOk.res);
+    assert.equal(rWOk.result().statusCode, 200);
+    assert.equal(rWOk.result().json().ok, true);
+    assert.equal(rWOk.result().json().result.transferSol, 1.9985);
+
+    // 5. P2-2: Verify live-console.js maskUrlSecretClient strips trailing slash and masks ZAN key & query api-key
+    const consoleSrc = await readFile(join(ROOT, 'research/live/cockpit/public/live-console.js'), 'utf8');
+    const fnMatch = consoleSrc.match(/function maskUrlSecretClient\(urlStr\) \{[\s\S]*?\n\}/);
+    assert.ok(fnMatch, 'maskUrlSecretClient helper must exist in live-console.js');
+    const maskFn = new Function(`${fnMatch[0]}; return maskUrlSecretClient;`)();
+    const secretKey = 'a1b2c3d4e5f67890abcdef1234567890';
+    const maskedTrailing = maskFn(`wss://api.zan.top/node/ws/v1/solana/mainnet/${secretKey}/`);
+    assert.ok(!maskedTrailing.includes(secretKey), `P2-2: trailing slash URL leaked secret: ${maskedTrailing}`);
+    assert.ok(maskedTrailing.includes('••••7890'));
+    const maskedQuery = maskFn(`wss://mainnet.helius-rpc.com/?api-key=${secretKey}`);
+    assert.ok(!maskedQuery.includes(secretKey), `P2-2: query api-key leaked secret: ${maskedQuery}`);
+  } finally {
+    await app.shutdown();
     await rm(tmpDir, {recursive: true, force: true});
   }
 });

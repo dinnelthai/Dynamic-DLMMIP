@@ -269,30 +269,79 @@ export async function listPersistedPositions(positionsDir = DEFAULT_POSITIONS_DI
   return out;
 }
 
-export function createJsonRpcCaller({rpcUrl, fetcher = fetch, timeoutMs = 12000}) {
+export function createJsonRpcCaller({
+  rpcUrl,
+  fetcher = fetch,
+  timeoutMs = 12000,
+  maxRateLimitRetries = 2,
+  rateLimitRetryMs = 350,
+  onRpcCall = null,
+  sleep = ms => new Promise(r => setTimeout(r, ms))
+}) {
   const url = new URL(rpcUrl);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
     throw new Error('RPC_SCHEME_INVALID');
   }
+  const retries = Math.max(0, Math.trunc(Number(maxRateLimitRetries) || 0));
+  const baseDelayMs = Math.max(10, Number(rateLimitRetryMs) || 350);
   let nextId = 1;
-  return async function rpcCall(method, params) {
-    const id = nextId++;
-    const res = await fetcher(url, {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({jsonrpc: '2.0', id, method, params}),
-      signal: AbortSignal.timeout(timeoutMs),
-      redirect: 'error'
-    });
-    if (!res.ok) throw new Error(`RPC_HTTP_${res.status}`);
-    const payload = await res.json();
-    if (payload?.jsonrpc !== '2.0' || payload.id !== id) throw new Error('RPC_BAD_ENVELOPE');
-    if (payload.error) {
-      const err = new Error(`RPC_ERROR_${payload.error.code ?? 'UNKNOWN'}: ${payload.error.message ?? ''}`);
-      err.rpcCode = payload.error.code ?? null;
-      throw err;
+  const emitMetric = evt => {
+    if (typeof onRpcCall === 'function') {
+      try { onRpcCall(evt); } catch { /* telemetry must never break RPC */ }
     }
-    return payload.result;
+  };
+  return async function rpcCall(method, params) {
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      const id = nextId++;
+      const t0 = Date.now();
+      try {
+        const res = await fetcher(url, {
+          method: 'POST',
+          headers: {'content-type': 'application/json'},
+          body: JSON.stringify({jsonrpc: '2.0', id, method, params}),
+          signal: AbortSignal.timeout(timeoutMs),
+          redirect: 'error'
+        });
+        const latencyMs = Math.max(0, Date.now() - t0);
+        if (!res.ok) {
+          const is429 = res.status === 429;
+          emitMetric({method, latencyMs, ok: false, status: res.status, is429, tsMs: Date.now()});
+          if (is429 && attempt < retries) {
+            const jitter = 0.75 + Math.random() * 0.5;
+            await sleep(Math.round(baseDelayMs * (2 ** attempt) * jitter));
+            continue;
+          }
+          const err = new Error(`RPC_HTTP_${res.status}`);
+          err.httpStatus = res.status;
+          throw err;
+        }
+        const payload = await res.json();
+        if (payload?.jsonrpc !== '2.0' || payload.id !== id) {
+          emitMetric({method, latencyMs, ok: false, status: res.status, is429: false, tsMs: Date.now()});
+          throw new Error('RPC_BAD_ENVELOPE');
+        }
+        if (payload.error) {
+          const isRateLimit = payload.error.code === -32005;
+          emitMetric({method, latencyMs, ok: false, status: res.status, is429: isRateLimit, tsMs: Date.now()});
+          if (isRateLimit && attempt < retries) {
+            const jitter = 0.75 + Math.random() * 0.5;
+            await sleep(Math.round(baseDelayMs * (2 ** attempt) * jitter));
+            continue;
+          }
+          const err = new Error(`RPC_ERROR_${payload.error.code ?? 'UNKNOWN'}: ${payload.error.message ?? ''}`);
+          err.rpcCode = payload.error.code ?? null;
+          throw err;
+        }
+        emitMetric({method, latencyMs, ok: true, status: res.status, is429: false, tsMs: Date.now()});
+        return payload.result;
+      } catch (err) {
+        if (err?.httpStatus === undefined && err?.rpcCode === undefined && err?.message !== 'RPC_BAD_ENVELOPE') {
+          emitMetric({method, latencyMs: Math.max(0, Date.now() - t0), ok: false, status: 0, is429: false, tsMs: Date.now()});
+        }
+        throw err;
+      }
+    }
+    throw new Error('RPC_RATE_LIMIT_EXHAUSTED');
   };
 }
 
@@ -720,6 +769,8 @@ export function createTxExecutor({
   positionsDir = DEFAULT_POSITIONS_DIR,
   dryRun = process.env.DRY_RUN !== 'false',
   liveTradingArmed = process.env.LIVE_TRADING_ARMED === 'true',
+  onRpcCall = null,
+  rateLimitRetryMs = 350,
   sleep = ms => new Promise(r => setTimeout(r, ms)),
   keypairFactory = () => Keypair.generate(),
   config = {}
@@ -730,7 +781,21 @@ export function createTxExecutor({
     dryRun: Boolean(dryRun),
     liveTradingArmed: Boolean(liveTradingArmed)
   };
-  const callRpc = rpcCall ?? createJsonRpcCaller({rpcUrl, fetcher, timeoutMs: cfg.rpcTimeoutMs});
+  const rawCallRpc = rpcCall ?? createJsonRpcCaller({rpcUrl, fetcher, timeoutMs: cfg.rpcTimeoutMs, rateLimitRetryMs, onRpcCall, sleep});
+  const callRpc = (rpcCall && typeof onRpcCall === 'function')
+    ? async (method, params) => {
+      const t0 = Date.now();
+      try {
+        const res = await rawCallRpc(method, params);
+        try { onRpcCall({method, latencyMs: Math.max(0, Date.now() - t0), ok: true, status: 200, is429: false, tsMs: Date.now()}); } catch {}
+        return res;
+      } catch (err) {
+        const is429 = err?.httpStatus === 429 || err?.rpcCode === -32005 || /RPC_HTTP_429/.test(String(err?.message || ''));
+        try { onRpcCall({method, latencyMs: Math.max(0, Date.now() - t0), ok: false, status: err?.httpStatus ?? 0, is429, tsMs: Date.now()}); } catch {}
+        throw err;
+      }
+    }
+    : rawCallRpc;
   const canBroadcast = !cfg.dryRun && cfg.liveTradingArmed;
 
   const resolvedWalletPubkey = walletKeypair

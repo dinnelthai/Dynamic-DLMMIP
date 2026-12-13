@@ -21,14 +21,27 @@
       </div>
     </div>
     <nav class="view-nav" aria-label="视图层级">
+      <button type="button" id="navLiveBtn" class="nav-live-btn">
+        <span class="nav-icon">⚡</span> 实盘执行台 <span id="liveTopModeBadge" class="live-mode-badge standby mono">STANDBY</span>
+      </button>
       <button type="button" id="navOverviewBtn" class="active">
-        <span class="nav-icon">◈</span> 多池舰队全景大屏
+        <span class="nav-icon">◈</span> 多池舰队全景大屏 <span class="paper-sim-tag mono">PAPER SIM</span>
       </button>
       <button type="button" id="navDetailBtn">
         <span class="nav-icon">◎</span> 单池量子光谱详情 <b id="navDetailPair" class="mono"></b>
       </button>
     </nav>
     <div class="master-controls">
+      <button type="button" id="btnShadowToggle" class="btn-tool shadow-toggle-pill" title="切换五策略影子研究舱运行/暂停以节省 ZAN RPC 额度">
+        <span id="shadowToggleDot" class="shadow-dot running"></span>
+        <span id="shadowToggleLabel">影子舱: 运行中</span>
+      </button>
+      <button type="button" id="btnAuthUnlock" class="btn-tool btn-auth-pill" title="解锁实盘控制权限 (X-Cockpit-Token)">
+        <span id="authUnlockIcon">🔒</span> <span id="authUnlockText">解锁控制台</span>
+      </button>
+      <button type="button" id="btnOpenLiveConfig" class="btn-tool btn-config-pill" title="打开实盘全量配置抽屉">
+        <span>⚙️ 实盘全量配置</span>
+      </button>
       <div class="autopilot-seal" title="旗舰核心卫星组合母基金 + 4套单策略基准对照 (0合约/≤1x纯现货全自动托管)">
         <span class="live-beacon"></span>
         <span>100% 全自动托管 · 旗舰组合 + 4基准 (100 SOL)</span>
@@ -39,7 +52,7 @@
       </a>
       <div class="intercept-shield" title="只读 RPC 物理移除 sendTransaction，所有 AI 交易均生成真实未签名报文并在签名门前硬拦截">
         <span class="shield-dot"></span>
-        <span>签名门拦截 <b id="hdrInterceptCount" class="mono">0</b> 笔 · 0 下单</span>
+        <span>PAPER SIM · 0 广播 · 拦截 <b id="hdrInterceptCount" class="mono">0</b> 笔</span>
       </div>
     </div>
   </header>
@@ -288,6 +301,397 @@
       </aside>
     </div>
   </main>
+  <main id="liveScreen" class="screen-live" hidden>
+    <section id="liveKillSwitchBanner" class="live-killswitch-banner" hidden>
+      <div class="ks-banner-copy">
+        <strong>🚨 KILL-SWITCH 熔断保护已触发 · 所有新开仓已冻结</strong>
+        <p id="liveKillSwitchReason" class="mono">检测到风控熔断或连续链上异常，请核查链上持仓与净值后再人工解除。</p>
+      </div>
+      <button type="button" id="btnOpenResetBreakers" class="btn-ks-reset">核查完毕 · 重锚净值并解除熔断</button>
+    </section>
+
+    <section id="liveOnboardingCard" class="holo-panel onboarding-card">
+      <div class="panel-header">
+        <div>
+          <h3>🚀 实盘首次启航 5 步检查单 (First-Run Onboarding)</h3>
+          <small>Phantom 仅用于身份认证、入金与唯一提现目标（已锁定）；24×7 交易与破位止损由 VPS 隔离热钱包托管运行，无需 Phantom 弹窗签名。</small>
+        </div>
+        <button type="button" id="btnToggleOnboarding" class="btn-tool">收起引导</button>
+      </div>
+      <div id="liveOnboardingBody" class="onboarding-steps-grid">
+        <div class="onboard-step" id="onboardStep1">
+          <div class="step-head"><span class="step-num mono">STEP 01</span><span id="step1Status" class="step-pill pending mono">待配置</span></div>
+          <strong>ZAN RPC &amp; WS 连通</strong>
+          <p>配置 ZAN 主网 HTTP + WebSocket 节点并通过 HTTP / gPA / WS 三项实测。</p>
+          <button type="button" id="btnStep1Config" class="btn-live-sm">⚙️ 配置并测试 ZAN</button>
+        </div>
+        <div class="onboard-step" id="onboardStep2">
+          <div class="step-head"><span class="step-num mono">STEP 02</span><span id="step2Status" class="step-pill pending mono">待绑定</span></div>
+          <strong>绑定 Phantom 主钱包 &amp; 生成托管热钱包</strong>
+          <p>Phantom 签名锁定唯一提现地址；VPS 生成 0600 隔离热钱包并入金 ≥ 0.19 SOL。</p>
+          <div class="step-wallet-box">
+            <canvas id="depositQrCanvas" class="deposit-qr-canvas" width="72" height="72" aria-label="热钱包视觉指纹"></canvas>
+            <div class="step-wallet-meta mono">
+              <div id="step2PhantomInfo">Phantom: 未绑定</div>
+              <div id="step2HotWalletInfo">热钱包: 未生成</div>
+              <div id="step2BalanceCheck" class="step-bal-hint">需入金 ≥ 0.19 SOL</div>
+            </div>
+          </div>
+          <div class="step-actions-row">
+            <button type="button" id="btnPhantomBind" class="btn-live-sm accent-violet">👻 连接 Phantom 并锁定</button>
+            <button type="button" id="btnInitHotWallet" class="btn-live-sm accent-cyan">🔐 生成 VPS 热钱包 (0600)</button>
+            <button type="button" id="btnCopyHotWalletStep" class="btn-live-sm" hidden>📋 复制入金地址</button>
+          </div>
+        </div>
+        <div class="onboard-step" id="onboardStep3">
+          <div class="step-head"><span class="step-num mono">STEP 03</span><span id="step3Status" class="step-pill pending mono">0%</span></div>
+          <strong>2 小时 DRY_RUN 实网预演</strong>
+          <p>真实拉取主网深度与模拟签名校验，验证 0 异常且 WS 稳定连接。</p>
+          <div class="live-progress-track"><div id="dryRunProgressBar" class="live-progress-fill cyan" style="width:0%"></div></div>
+          <small id="dryRunMetrics" class="mono">连续运行 0.00h / 2.00h · 模拟 0/0 · WS 重连 0</small>
+        </div>
+        <div class="onboard-step" id="onboardStep4">
+          <div class="step-head"><span class="step-num mono">STEP 04</span><span id="step4Status" class="step-pill pending mono">未武装</span></div>
+          <strong>二次确认开启 LIVE 实盘</strong>
+          <p>核对风控硬上限并手动输入 ARM LIVE SOL 武装实盘广播。</p>
+          <button type="button" id="btnStep4ArmLive" class="btn-live-sm accent-gold">🚀 武装开启 LIVE</button>
+        </div>
+        <div class="onboard-step" id="onboardStep5">
+          <div class="step-head"><span class="step-num mono">STEP 05</span><span id="step5Status" class="step-pill pending mono">就绪</span></div>
+          <strong>应急全平 &amp; 提现回 Phantom</strong>
+          <p>任何时候可一键全平仓位并将纯 SOL 原路退回已锁定的 Phantom 主钱包。</p>
+          <div class="step-actions-row">
+            <button type="button" id="btnStep5Flatten" class="btn-live-sm accent-coral">🚨 应急全平</button>
+            <button type="button" id="btnStep5Withdraw" class="btn-live-sm">💸 提现 SOL</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="live-hero-grid" aria-label="Zone A 链上资金风控与 ZAN 额度总览">
+      <article class="holo-kpi primary live-hero-card">
+        <div class="holo-scanline"></div>
+        <div class="live-card-head">
+          <span class="kpi-label">链上真实净值 (TRUTH-FROM-CHAIN NAV)</span>
+          <span id="liveOwnerPhantomBadge" class="owner-lock-pill mono">🔓 未锁定提现地址</span>
+        </div>
+        <div class="kpi-val-row">
+          <strong id="liveTotalNav" class="mono neon-cyan">0.0000 SOL</strong>
+          <span id="liveModeChip" class="live-mode-badge standby mono">STANDBY</span>
+        </div>
+        <div class="nav-breakdown-grid mono">
+          <div><span>Native SOL</span><b id="navNativeSol">0.0000</b></div>
+          <div><span>WSOL</span><b id="navWsol">0.0000</b></div>
+          <div><span>LP 本金+费</span><b id="navLpSol">0.0000</b></div>
+          <div><span>可退租金</span><b id="navRentSol">0.0000</b></div>
+        </div>
+        <div class="wallet-copy-row mono">
+          <span id="liveHotWalletAddr" title="VPS 托管热钱包公钥">热钱包: 未初始化</span>
+          <button type="button" id="btnCopyHotWallet" class="btn-xs" hidden>复制地址</button>
+        </div>
+      </article>
+
+      <article class="holo-kpi live-hero-card">
+        <div class="live-card-head">
+          <span class="kpi-label">日内回撤熔断仪 &amp; WS 破位监听</span>
+          <span id="liveWsState" class="ws-state-pill offline mono">WS 离线</span>
+        </div>
+        <div class="drawdown-meter-wrap">
+          <div class="drawdown-labels mono">
+            <span>日内回撤 / 上限</span>
+            <strong id="liveDrawdownText">0.00% / 3.00%</strong>
+          </div>
+          <div class="live-progress-track"><div id="liveDrawdownBar" class="live-progress-fill cyan" style="width:0%"></div></div>
+        </div>
+        <div class="risk-mini-grid mono">
+          <div><span>连续交易失败</span><b id="liveTxFailures">0 / 3</b></div>
+          <div><span>守护进程状态</span><b id="liveDaemonMeta">离线</b></div>
+        </div>
+        <div class="risk-card-footer">
+          <small id="liveLastError" class="mono">无最近错误</small>
+          <button type="button" id="btnCardResetBreakers" class="btn-xs">重置风控器</button>
+        </div>
+      </article>
+
+      <article class="holo-kpi live-hero-card zan-quota-card">
+        <div class="live-card-head">
+          <span class="kpi-label">实时 ZAN RPC 额度看板 (REAL-TIME QUOTA)</span>
+          <button type="button" id="btnZanShadowToggle" class="btn-xs mono">影子盘: 检测中</button>
+        </div>
+        <div class="zan-rate-row mono">
+          <div><span>实时速率</span><strong id="zanCallsPerMin" class="neon-cyan">0 /m</strong></div>
+          <div><span>Credits/分</span><strong id="zanCreditsPerMin" class="neon-gold">0</strong></div>
+          <div><span>p50 / p95</span><strong id="zanLatencyText">— / — ms</strong></div>
+          <div><span>429 限流</span><strong id="zan429Count">0</strong></div>
+        </div>
+        <div class="zan-bars-stack mono">
+          <div class="zan-bar-row">
+            <span>今日预算</span>
+            <div class="live-progress-track"><div id="zanDailyBar" class="live-progress-fill cyan" style="width:0%"></div></div>
+            <b id="zanDailyText">0%</b>
+          </div>
+          <div class="zan-bar-row">
+            <span>本月额度</span>
+            <div class="live-progress-track"><div id="zanMonthlyBar" class="live-progress-fill violet" style="width:0%"></div></div>
+            <b id="zanMonthlyText">0%</b>
+          </div>
+        </div>
+        <div id="zanMethodBar" class="zan-method-bar" title="按 RPC 方法拆解 Credits 占比"></div>
+        <div id="zanMethodLegend" class="zan-method-legend mono">gPA 0% · multi 0% · token 0% · sim 0% · send 0%</div>
+      </article>
+
+      <article class="holo-kpi live-hero-card live-control-card">
+        <div class="live-card-head">
+          <span class="kpi-label">紧急制动与出金台 (EXECUTION &amp; EXIT)</span>
+          <span id="liveRiskCapsSummary" class="mono" style="font-size:10px;color:var(--text-sec)">上限 — SOL</span>
+        </div>
+        <div class="mode-action-grid">
+          <button type="button" id="btnModeDryRun" class="btn-live-action cyan">▶️ 开启 DRY_RUN</button>
+          <button type="button" id="btnModePause" class="btn-live-action">⏹ 暂停 PAUSED</button>
+          <button type="button" id="btnModeArmLive" class="btn-live-action gold">🚀 解锁开启 LIVE</button>
+        </div>
+        <div class="danger-action-stack">
+          <button type="button" id="btnEmergencyFlatten" class="btn-live-danger">🚨 一键紧急全平 (Emergency Flatten)</button>
+          <button type="button" id="btnWithdrawSol" class="btn-live-withdraw" disabled>💸 提现纯 SOL 回绑定 Phantom</button>
+          <small id="withdrawLockHint" class="mono">需先绑定 Phantom、退出 LIVE 且 0 持仓</small>
+        </div>
+      </article>
+    </section>
+
+    <section class="live-positions-section">
+      <div class="section-bar">
+        <div class="section-title-group">
+          <h2 class="glow-heading"><i></i>Zone B · 活跃纯 SOL 买盘仓位矩阵 (Active On-Chain Positions)</h2>
+          <span id="livePosCount" class="sub-badge mono">0 活跃仓位</span>
+        </div>
+      </div>
+      <div id="livePositionsGrid" class="live-pos-grid">
+        <div class="live-empty-card mono">当前链上无活跃 PositionV2 仓位 · 等待 DRY_RUN / LIVE 引擎捕捉正 EV 池</div>
+      </div>
+    </section>
+
+    <section class="live-funnel-section">
+      <div class="holo-panel">
+        <div class="panel-header">
+          <div>
+            <h3>Zone C · 5 级候选漏斗 &amp; 「为何暂未开仓」实时诊断表 (Top 12)</h3>
+            <small>完整透明展示 Meteora 扫描 → 老盘/协整初筛 → 主网直采 → 9 样本预热 → 因果门禁与 Feynman-Kac 净 EV 拒单原因</small>
+          </div>
+          <div class="live-funnel-strip mono">
+            <div class="lf-stage"><small>01 扫描</small><strong id="liveFunnel1">0</strong></div>
+            <span class="lf-arrow">→</span>
+            <div class="lf-stage"><small>02 准入</small><strong id="liveFunnel2">0</strong></div>
+            <span class="lf-arrow">→</span>
+            <div class="lf-stage"><small>03 直采</small><strong id="liveFunnel3">0</strong></div>
+            <span class="lf-arrow">→</span>
+            <div class="lf-stage"><small>04 预热9</small><strong id="liveFunnel4">0</strong></div>
+            <span class="lf-arrow">→</span>
+            <div class="lf-stage final"><small>05 EV&gt;0</small><strong id="liveFunnel5">0</strong></div>
+          </div>
+        </div>
+        <div class="radar-table-wrap">
+          <table class="radar-table mono">
+            <thead>
+              <tr>
+                <th>交易对 / 分层</th>
+                <th>预热进度 (n/9)</th>
+                <th>因果 VR(4)</th>
+                <th>路径效率</th>
+                <th>30s 毒流</th>
+                <th>Feynman-Kac 净 EV</th>
+                <th>状态 / 中文拒单原因</th>
+              </tr>
+            </thead>
+            <tbody id="liveCandidateRows">
+              <tr><td colspan="7" style="text-align:center;color:var(--text-dim);padding:20px">等待守护进程上报候选池漏斗数据…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="live-ledger-section">
+      <div class="holo-panel">
+        <div class="panel-header">
+          <div>
+            <h3>Zone D · 链上已实现审计账本 (Realized On-Chain Audit Ledger)</h3>
+            <small>持久记录每一笔实盘开平仓、回收租金、Gas 与 Jupiter 真实换汇滑点</small>
+          </div>
+          <div class="ledger-summary-pills mono">
+            <span>累计净损益 <b id="ledgerTotalPnl" class="neon-cyan">+0.0000 SOL</b></span>
+            <span>回收租金 <b id="ledgerTotalRent" class="neon-gold">0.0000 SOL</b></span>
+            <span>累计 Gas <b id="ledgerTotalGas">0.0000 SOL</b></span>
+            <span>总笔数 <b id="ledgerTotalTrades">0</b></span>
+            <button type="button" id="btnRefreshLedger" class="btn-xs">刷新</button>
+          </div>
+        </div>
+        <div class="radar-table-wrap">
+          <table class="radar-table mono">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>事件</th>
+                <th>交易对 / 池</th>
+                <th>预期 EV / 实盘 PnL</th>
+                <th>Jupiter 滑点</th>
+                <th>Gas</th>
+                <th>租金</th>
+                <th>链上浏览器</th>
+              </tr>
+            </thead>
+            <tbody id="liveLedgerRows">
+              <tr><td colspan="8" style="text-align:center;color:var(--text-dim);padding:20px">暂无链上实盘成交记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="liveConfigDrawer" class="live-drawer-backdrop" hidden>
+    <aside class="live-drawer-panel" role="dialog" aria-modal="true" aria-labelledby="liveDrawerTitle">
+      <div class="drawer-header">
+        <div>
+          <h3 id="liveDrawerTitle">⚙️ 实盘全量配置 (Hot-Reload)</h3>
+          <small>所有密钥仅存于本机 0600 配置文件，界面仅展示脱敏状态；留空即保留已保存密钥。</small>
+        </div>
+        <button type="button" id="btnCloseConfigTop" class="btn-xs">✕</button>
+      </div>
+      <div class="drawer-body">
+        <section class="cfg-group">
+          <h4>1. ZAN RPC &amp; WebSocket 节点</h4>
+          <div id="cfgRpcStatus" class="cfg-status-line mono">当前状态: 读取中…</div>
+          <label class="cfg-field">
+            <span>ZAN HTTP RPC URL（粘贴 https://api.zan.top/node/v1/solana/mainnet/&lt;KEY&gt; 自动推导 WS）</span>
+            <input type="password" id="cfgRpcUrl" autocomplete="off" placeholder="留空保留已保存 RPC URL">
+          </label>
+          <label class="cfg-field">
+            <span>ZAN WebSocket URL（可选，留空自动按 HTTP 推导 /node/ws/v1/）</span>
+            <input type="password" id="cfgWsUrl" autocomplete="off" placeholder="留空自动推导或保留已保存 WS URL">
+          </label>
+          <small id="cfgWsDerivedHint" class="mono cfg-hint"></small>
+          <div class="cfg-action-row">
+            <button type="button" id="btnTestRpc" class="btn-live-sm accent-cyan">🧪 测试 ZAN HTTP + gPA + WS</button>
+            <div id="cfgRpcTestResult" class="cfg-test-result mono"></div>
+          </div>
+        </section>
+
+        <section class="cfg-group">
+          <h4>2. ZAN 额度预算 &amp; 影子盘省流</h4>
+          <div class="cfg-grid-2">
+            <label class="cfg-field">
+              <span>月度 Credits 额度上限</span>
+              <input type="number" id="cfgMonthlyCreditLimit" min="100000" max="10000000000" step="100000" value="50000000">
+            </label>
+            <label class="cfg-field">
+              <span>每日 Credits 预警预算</span>
+              <input type="number" id="cfgDailyCreditBudget" min="10000" step="10000" value="1600000">
+            </label>
+          </div>
+          <div class="cfg-grid-2">
+            <label class="cfg-field">
+              <span>空仓期最大直采候选数</span>
+              <input type="number" id="cfgMaxCandidatesIdle" min="1" max="12" step="1" value="6">
+            </label>
+            <label class="cfg-checkbox">
+              <input type="checkbox" id="cfgPauseShadowWhenLive" checked>
+              <span>实盘/预演运行时自动暂停影子研究舱省流</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="cfg-group">
+          <h4>3. 实盘风控硬上限 (Hard Risk Caps)</h4>
+          <div class="cfg-grid-2">
+            <label class="cfg-field">
+              <span>总投入上限 MAX_TOTAL_DEPLOY_SOL</span>
+              <input type="number" id="cfgMaxTotalDeploy" min="0.05" max="50" step="0.05" value="1.0">
+            </label>
+            <label class="cfg-field">
+              <span>单仓上限 MAX_SOL_PER_POSITION</span>
+              <input type="number" id="cfgMaxSolPerPos" min="0.05" max="20" step="0.05" value="0.5">
+            </label>
+            <label class="cfg-field">
+              <span>最大并发仓位 MAX_CONCURRENT_POSITIONS</span>
+              <input type="number" id="cfgMaxConcurrentPos" min="1" max="10" step="1" value="2">
+            </label>
+            <label class="cfg-field">
+              <span>日内回撤熔断 % MAX_DAILY_DRAWDOWN_PCT</span>
+              <input type="number" id="cfgMaxDailyDrawdown" min="0.5" max="15" step="0.5" value="3.0">
+            </label>
+          </div>
+        </section>
+
+        <section class="cfg-group">
+          <h4>4. Jupiter 换汇 &amp; Telegram 实时告警</h4>
+          <div class="cfg-grid-2">
+            <label class="cfg-field">
+              <span>JUPITER_API_BASE</span>
+              <input type="text" id="cfgJupiterBase" placeholder="https://lite-api.jup.ag/swap/v1">
+            </label>
+            <label class="cfg-field">
+              <span>JUPITER_API_KEY（只写脱敏）</span>
+              <input type="password" id="cfgJupiterKey" autocomplete="off" placeholder="留空保留已保存 Key">
+            </label>
+            <label class="cfg-field">
+              <span>TELEGRAM_BOT_TOKEN（只写脱敏）</span>
+              <input type="password" id="cfgTgToken" autocomplete="off" placeholder="留空保留已保存 Token">
+            </label>
+            <label class="cfg-field">
+              <span>TELEGRAM_CHAT_ID</span>
+              <input type="text" id="cfgTgChatId" placeholder="例如 -1001234567890">
+            </label>
+          </div>
+          <div class="cfg-action-row">
+            <button type="button" id="btnTestTelegram" class="btn-live-sm accent-violet">📨 发送测试告警</button>
+            <div id="cfgTgTestResult" class="cfg-test-result mono"></div>
+          </div>
+        </section>
+      </div>
+      <div class="drawer-footer">
+        <button type="button" id="btnCloseConfigFooter" class="btn-tool">取消</button>
+        <button type="button" id="btnSaveConfig" class="btn-live-action cyan">💾 保存并热重载</button>
+      </div>
+    </aside>
+  </div>
+
+  <div id="liveAuthModal" class="live-modal-backdrop" hidden>
+    <div class="live-modal" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+      <div class="modal-head">
+        <h3 id="authModalTitle">🔒 解锁实盘控制台权限</h3>
+        <button type="button" id="btnCloseAuthModal" class="btn-xs">✕</button>
+      </div>
+      <p class="modal-desc">请输入启动服务时配置的 <code>COCKPIT_AUTH_TOKEN</code>。Token 仅保存在当前浏览器标签页的 <code>sessionStorage</code> 中。</p>
+      <label class="cfg-field">
+        <span>X-Cockpit-Token</span>
+        <input type="password" id="authTokenInput" autocomplete="off" placeholder="输入访问令牌…">
+      </label>
+      <div id="authModalError" class="modal-error mono" hidden></div>
+      <div class="modal-actions">
+        <button type="button" id="btnCancelAuthModal" class="btn-tool">取消</button>
+        <button type="button" id="btnSubmitAuthToken" class="btn-live-action cyan">验证并解锁</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="liveConfirmModal" class="live-modal-backdrop" hidden>
+    <div class="live-modal wide" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+      <div class="modal-head">
+        <h3 id="confirmModalTitle">二次安全确认</h3>
+        <button type="button" id="btnCloseConfirmModal" class="btn-xs">✕</button>
+      </div>
+      <div id="confirmModalBody" class="modal-body-stack"></div>
+      <div id="confirmModalError" class="modal-error mono" hidden></div>
+      <div class="modal-actions">
+        <button type="button" id="btnCancelConfirmModal" class="btn-tool">取消</button>
+        <button type="button" id="btnSubmitConfirmModal" class="btn-live-action gold">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="liveToastHost" class="live-toast-host" aria-live="polite"></div>
+
   <script type="module" src="./assets/cockpit.js"></script>
+  <script type="module" src="./assets/live-console.js"></script>
 </body>
 </html>

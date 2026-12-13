@@ -3,10 +3,13 @@ import {join} from 'node:path';
 const MAX_LOG_BYTES=20*1024*1024,TAIL_READ_BYTES=512*1024;
 function redactString(str){
   return String(str)
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"'`]+):([^@\s/"'`]+)@/gi,'$1[REDACTED]:[REDACTED]@')
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^@\s/"'`]+)@/gi,'$1[REDACTED]@')
-    .replace(/([?&](?:api[-_]?key|token|key|secret|auth)=)([^&#\s"'`]+)/gi,'$1[REDACTED]')
-    .replace(/(\/v[23]\/)([^/?#\s"'`]+)/gi,'$1[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"'`,;)}\]<>\\]+):([^@\s/"'`,;)}\]<>\\]+)@/gi,'$1[REDACTED]:[REDACTED]@')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^@\s/"'`,;)}\]<>\\]+)@/gi,'$1[REDACTED]@')
+    .replace(/([?&](?:api[-_]?key|token|key|secret|auth)=)([^&#\s"'`,;)}\]<>\\]+)/gi,'$1[REDACTED]')
+    .replace(/(\/node\/(?:ws\/)?v\d+\/[^/\s"'`,;)}\]<>\\]+\/[^/\s"'`,;)}\]<>\\]+\/)([^/?#\s"'`,;)}\]<>\\]{10,})/gi,'$1[REDACTED]')
+    .replace(/(\/(?:ws\/)?v\d+\/[^/\s"'`,;)}\]<>\\]+\/mainnet\/)([^/?#\s"'`,;)}\]<>\\]{10,})/gi,'$1[REDACTED]')
+    .replace(/(\/v[23]\/)([^/?#\s"'`,;)}\]<>\\]+)/gi,'$1[REDACTED]')
+    .replace(/(\/)([0-9a-f]{24,})(?=[/?#\s"'`,;)}\]<>\\]|$)/gi,'$1[REDACTED]')
     .replace(/\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{4,})/gi,'$1 [REDACTED]');
 }
 export function redactSecrets(val,seen=new WeakSet()){

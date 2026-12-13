@@ -64,6 +64,95 @@ export function getUtcDayKey(nowMs = Date.now()) {
 }
 
 /**
+ * Extract secret tokens (path API keys, query keys, userinfo credentials) from an RPC/WS URL
+ * so they can be registered in extraSecrets for universal log/alert redaction.
+ */
+export function extractUrlPathSecrets(urlStr) {
+  const raw = String(urlStr || '').trim();
+  if (!raw) return [];
+  const found = new Set();
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return [];
+  }
+  if (parsed.password && parsed.password.length >= 6) found.add(parsed.password);
+  if (parsed.username && parsed.username.length >= 6) found.add(parsed.username);
+
+  for (const [k, v] of parsed.searchParams.entries()) {
+    if (/(?:api[-_]?key|key|token|secret|auth|pass)/i.test(k) && v && v.length >= 6) {
+      found.add(v);
+    }
+  }
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const prev = i > 0 ? segments[i - 1].toLowerCase() : '';
+    const isKnownPrefix = /^(?:v\d+|rpc|solana|mainnet|devnet|testnet)$/.test(prev);
+    const isZanAfterNetwork = i >= 2 && /^(?:mainnet|devnet|testnet)$/.test(prev);
+    if ((isKnownPrefix || isZanAfterNetwork) && /^[A-Za-z0-9_-]{12,}$/.test(seg) && !/^(?:solana|mainnet|devnet|testnet|node|ws|rpc|v\d+)$/i.test(seg)) {
+      found.add(seg);
+    } else if (/^[0-9a-f]{24,}$/i.test(seg)) {
+      found.add(seg);
+    }
+  }
+  return [...found];
+}
+
+/**
+ * Mask sensitive credentials / API key path segments in an RPC or WS URL for safe UI display.
+ * Example: https://api.zan.top/node/v1/solana/mainnet/abcdef1234567890 ->
+ *          https://api.zan.top/node/v1/solana/mainnet/••••7890
+ */
+export function maskRpcUrlForDisplay(urlStr) {
+  const raw = String(urlStr || '').trim();
+  if (!raw) return '';
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return redactSecrets(raw);
+  }
+  const maskToken = tok => {
+    const s = String(tok || '');
+    if (s.length >= 8) return `••••${s.slice(-4)}`;
+    return '••••';
+  };
+  let origin = `${parsed.protocol}//`;
+  if (parsed.username || parsed.password) {
+    origin += '••••@';
+  }
+  origin += parsed.host;
+
+  const segments = parsed.pathname.split('/');
+  const maskedSegments = segments.map((seg, idx) => {
+    if (!seg) return seg;
+    const prev = idx > 0 ? segments[idx - 1].toLowerCase() : '';
+    const isKnownPrefix = /^(?:v\d+|rpc|solana|mainnet|devnet|testnet)$/.test(prev);
+    if (isKnownPrefix && /^[A-Za-z0-9_-]{12,}$/.test(seg) && !/^(?:solana|mainnet|devnet|testnet|node|ws|rpc|v\d+)$/i.test(seg)) {
+      return maskToken(seg);
+    }
+    if (/^[0-9a-f]{24,}$/i.test(seg)) {
+      return maskToken(seg);
+    }
+    return seg;
+  });
+
+  const maskedParams = [];
+  for (const [k, v] of parsed.searchParams.entries()) {
+    if (/(?:api[-_]?key|key|token|secret|auth|pass)/i.test(k) && v) {
+      maskedParams.push(`${encodeURIComponent(k)}=${maskToken(v)}`);
+    } else {
+      maskedParams.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+    }
+  }
+  const qs = maskedParams.length ? `?${maskedParams.join('&')}` : '';
+  return `${origin}${maskedSegments.join('/')}${qs}`;
+}
+
+/**
  * Redact RPC/WS API keys, query credentials, Telegram bot tokens, and explicit secrets
  * before writing to logs, `.killswitch`, or Telegram alerts.
  */
@@ -81,12 +170,26 @@ export function redactSecrets(input, extraSecrets = []) {
   // Redact Telegram bot tokens in URLs
   out = out.replace(/\/bot\d+:[A-Za-z0-9_-]+/g, '/bot[REDACTED]');
   // Redact URL userinfo credentials
-  out = out.replace(/(https?|wss?):\/\/[^/\s@]+@/gi, '$1://[REDACTED]@');
+  out = out.replace(/(https?|wss?):\/\/[^/\s@"'`,;)}\]<>\\]+@/gi, '$1://[REDACTED]@');
   // Redact sensitive query params (api-key, api_key, key, token, secret, auth, pass)
-  out = out.replace(/([?&][^=&\s#]*(?:api[-_]?key|key|token|secret|auth|pass)[^=&\s#]*)=([^&\s#]+)/gi, '$1=[REDACTED]');
-  // Redact long hex/base64-like path tokens commonly used in Alchemy/QuickNode/Helius URLs
-  out = out.replace(/(\/(?:v\d+|rpc|solana|mainnet)\/)([A-Za-z0-9_-]{20,})(?=[/?#\s]|$)/gi, '$1[REDACTED]');
-  out = out.replace(/(\/)([0-9a-f]{32,})(?=[/?#\s]|$)/gi, '$1[REDACTED]');
+  out = out.replace(
+    /([?&][^=&\s#"'`,;)}\]<>\\]*(?:api[-_]?key|key|token|secret|auth|pass)[^=&\s#"'`,;)}\]<>\\]*)=([^&\s#"'`,;)}\]<>\\]+)/gi,
+    '$1=[REDACTED]'
+  );
+  // Redact ZAN RPC/WS path keys: /node/v1/solana/mainnet/<KEY> and /node/ws/v1/solana/mainnet/<KEY>
+  out = out.replace(
+    /(\/node\/(?:ws\/)?v\d+\/[^/\s"'`,;)}\]<>\\]+\/[^/\s"'`,;)}\]<>\\]+\/)([^/?#\s"'`,;)}\]<>\\]{10,})(?=[/?#\s"'`,;)}\]<>\\]|$)/gi,
+    '$1[REDACTED]'
+  );
+  // Redact long path tokens commonly used in Alchemy/QuickNode/Helius/ZAN URLs
+  out = out.replace(
+    /(\/(?:v\d+|rpc|solana|mainnet|devnet|testnet)\/)([A-Za-z0-9_-]{16,})(?=[/?#\s"'`,;)}\]<>\\]|$)/gi,
+    '$1[REDACTED]'
+  );
+  out = out.replace(
+    /(\/)([0-9a-f]{24,})(?=[/?#\s"'`,;)}\]<>\\]|$)/gi,
+    '$1[REDACTED]'
+  );
   return out;
 }
 
@@ -158,6 +261,7 @@ export function createRiskGuard({
 
   let initialized = false;
   let killSwitchActive = false;
+  let killSwitchReason = null;
   let killSwitchInfo = null;
   let flattenInFlight = null;
 
@@ -216,6 +320,7 @@ export function createRiskGuard({
     const ks = await readKillSwitchFile();
     if (ks) {
       killSwitchActive = true;
+      killSwitchReason = ks.reason || 'KILLSWITCH_FILE_PRESENT';
       killSwitchInfo = ks;
     }
 
@@ -250,6 +355,7 @@ export function createRiskGuard({
     const ks = await readKillSwitchFile();
     if (ks) {
       killSwitchActive = true;
+      killSwitchReason = ks.reason || 'KILLSWITCH_FILE_PRESENT';
       killSwitchInfo = ks;
       return true;
     }
@@ -272,6 +378,7 @@ export function createRiskGuard({
       const nowIso = new Date(nowFn()).toISOString();
       const safeReason = sanitize(reason);
       killSwitchActive = true;
+      killSwitchReason = safeReason;
       const prevSkippedMints = Array.isArray(killSwitchInfo?.skippedUnroutableMints)
         ? killSwitchInfo.skippedUnroutableMints
         : [];
@@ -686,15 +793,157 @@ export function createRiskGuard({
     };
   }
 
+  /**
+   * Operator-initiated reset of circuit breakers and/or .killswitch.
+   * When clearing .killswitch on the same UTC day, pass `reanchorDailyNavSol` (>0) so
+   * dayStartNavSol and dayHighNavSol re-anchor to live NAV and do not immediately re-trip.
+   */
+  async function resetCircuitBreakers({
+    clearKillSwitch = false,
+    reanchorDailyNavSol = null,
+    clearTxFailures = false,
+    clearRpcDisconnect = false,
+    operatorReason = 'OPERATOR_RESET'
+  } = {}) {
+    if (!initialized) await init();
+    const nowMs = nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    const safeReason = sanitize(operatorReason || 'OPERATOR_RESET');
+
+    let clearedKillSwitch = false;
+    let reanchoredDailyNavSol = null;
+    let clearedTxFailures = false;
+    let clearedRpcDisconnect = false;
+
+    if (clearKillSwitch) {
+      await unlink(resolvedKillSwitchPath).catch(err => {
+        if (err?.code !== 'ENOENT') throw err;
+      });
+      killSwitchActive = false;
+      killSwitchReason = null;
+      killSwitchInfo = null;
+      clearedKillSwitch = true;
+
+      const reanchorNum = Number(reanchorDailyNavSol);
+      if (reanchorDailyNavSol != null && Number.isFinite(reanchorNum) && reanchorNum > 0) {
+        const utcDay = getUtcDayKey(nowMs);
+        dailyState = {
+          schemaVersion: 1,
+          utcDay,
+          dayStartNavSol: reanchorNum,
+          dayHighNavSol: reanchorNum,
+          lastNavSol: reanchorNum,
+          lastUpdatedAt: nowIso
+        };
+        await persistDailyState();
+        reanchoredDailyNavSol = reanchorNum;
+      }
+    }
+
+    if (clearTxFailures) {
+      consecutiveTxFailures = 0;
+      lastTxFailureError = null;
+      txFailurePaused = false;
+      clearedTxFailures = true;
+    }
+
+    if (clearRpcDisconnect) {
+      rpcDisconnectedSince = null;
+      rpcDisconnectPaused = false;
+      lastRpcError = null;
+      lastHealthyRpcAt = nowMs;
+      clearedRpcDisconnect = true;
+    }
+
+    await emitAlert({
+      level: 'INFO',
+      event: 'CIRCUIT_BREAKERS_RESET',
+      operatorReason: safeReason,
+      clearedKillSwitch,
+      reanchoredDailyNavSol,
+      clearedTxFailures,
+      clearedRpcDisconnect,
+      resetAt: nowIso
+    });
+
+    return {
+      ok: true,
+      operatorReason: safeReason,
+      clearedKillSwitch,
+      reanchoredDailyNavSol,
+      clearedTxFailures,
+      clearedRpcDisconnect,
+      resetAt: nowIso,
+      status: getStatus()
+    };
+  }
+
+  /**
+   * Re-anchor today's UTC daily NAV baseline after an intentional operator SOL withdrawal
+   * so legitimate outbound transfers never trigger a false 3% daily drawdown kill-switch.
+   */
+  async function reanchorDailyNav(newNavSol) {
+    if (!initialized) await init();
+    const navNum = Number(newNavSol);
+    if (!Number.isFinite(navNum) || navNum < 0) {
+      throw new Error('INVALID_REANCHOR_NAV_SOL');
+    }
+    const nowMs = nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    const utcDay = getUtcDayKey(nowMs);
+    dailyState = {
+      schemaVersion: 1,
+      utcDay,
+      dayStartNavSol: navNum,
+      dayHighNavSol: navNum,
+      lastNavSol: navNum,
+      lastUpdatedAt: nowIso
+    };
+    await persistDailyState();
+    return {ok: true, utcDay, reanchoredNavSol: navNum, updatedAt: nowIso, status: getStatus()};
+  }
+
+  function updateConfig(nextCaps = {}) {
+    if (!nextCaps || typeof nextCaps !== 'object') return cfg;
+    if (Number.isFinite(Number(nextCaps.maxTotalDeploySol)) && Number(nextCaps.maxTotalDeploySol) > 0) {
+      cfg.maxTotalDeploySol = Number(nextCaps.maxTotalDeploySol);
+    }
+    if (Number.isFinite(Number(nextCaps.maxSolPerPosition)) && Number(nextCaps.maxSolPerPosition) > 0) {
+      cfg.maxSolPerPosition = Number(nextCaps.maxSolPerPosition);
+    }
+    if (Number.isInteger(Number(nextCaps.maxConcurrentPositions)) && Number(nextCaps.maxConcurrentPositions) >= 1) {
+      cfg.maxConcurrentPositions = Number(nextCaps.maxConcurrentPositions);
+    }
+    if (Number.isFinite(Number(nextCaps.maxDailyDrawdownPct)) && Number(nextCaps.maxDailyDrawdownPct) > 0 && Number(nextCaps.maxDailyDrawdownPct) <= 100) {
+      cfg.maxDailyDrawdownPct = Number(nextCaps.maxDailyDrawdownPct);
+    }
+    if (Number.isInteger(Number(nextCaps.maxConsecutiveTxFailures)) && Number(nextCaps.maxConsecutiveTxFailures) >= 1) {
+      cfg.maxConsecutiveTxFailures = Number(nextCaps.maxConsecutiveTxFailures);
+    }
+    if (Number.isFinite(Number(nextCaps.maxRpcDisconnectMs)) && Number(nextCaps.maxRpcDisconnectMs) >= 1000) {
+      cfg.maxRpcDisconnectMs = Number(nextCaps.maxRpcDisconnectMs);
+    }
+    return cfg;
+  }
+
   function getStatus() {
+    const refNav = Math.max(Number(dailyState.dayStartNavSol) || 0, Number(dailyState.dayHighNavSol) || 0);
+    const curNav = Number(dailyState.lastNavSol);
+    const computedDdPct = (refNav > 0 && Number.isFinite(curNav) && curNav >= 0)
+      ? Math.max(0, ((refNav - curNav) / refNav) * 100)
+      : (Number.isFinite(Number(killSwitchInfo?.drawdownPct)) ? Math.max(0, Number(killSwitchInfo.drawdownPct)) : 0);
     return {
       config: cfg,
       initialized,
       statePath: resolvedStatePath,
       killSwitchPath: resolvedKillSwitchPath,
       killSwitchActive,
+      killSwitchReason,
       killSwitchInfo,
       dailyState: {...dailyState},
+      dailyDrawdownPct: Number(computedDdPct.toFixed(4)),
+      maxDailyDrawdownPct: cfg.maxDailyDrawdownPct,
+      maxConsecutiveTxFailures: cfg.maxConsecutiveTxFailures,
       consecutiveTxFailures,
       txFailurePaused,
       rpcDisconnectPaused,
@@ -709,9 +958,12 @@ export function createRiskGuard({
     statePath: resolvedStatePath,
     killSwitchPath: resolvedKillSwitchPath,
     init,
+    updateConfig,
     evaluateDailyDrawdown,
     triggerKillSwitch,
     retryKillSwitchFlatten,
+    resetCircuitBreakers,
+    reanchorDailyNav,
     canOpenPosition,
     computeSafeAllocSol,
     canExecuteEmergencyClose,

@@ -17,18 +17,18 @@ function fitCanvas(canvas){
   if(!canvas)return null; const dpr=Math.min(2,window.devicePixelRatio||1),w=canvas.clientWidth,h=canvas.clientHeight; if(w<=0||h<=0)return null;
   const pw=Math.round(w*dpr),ph=Math.round(h*dpr); if(canvas.width!==pw||canvas.height!==ph){canvas.width=pw;canvas.height=ph;}
   const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);return {ctx,w,h}; }
-const COCKPIT_TOKEN=(()=>{try{const rawHash=String(location.hash||'').replace(/^#/,''),hp=new URLSearchParams(rawHash),u=hp.get('token');if(u){sessionStorage.setItem('cockpitAuthToken',u);hp.delete('token');const nh=hp.toString();history.replaceState(null,'',location.pathname+location.search+(nh?'#'+nh:''));return u;}return sessionStorage.getItem('cockpitAuthToken')||'';}catch{return '';}})();
+const getCockpitToken=(()=>{try{const rawHash=String(location.hash||'').replace(/^#/,''),hp=new URLSearchParams(rawHash),u=hp.get('token');if(u){sessionStorage.setItem('cockpitAuthToken',u);hp.delete('token');const nh=hp.toString();history.replaceState(null,'',location.pathname+location.search+(nh?'#'+nh:''));}}catch{}return ()=>{try{return sessionStorage.getItem('cockpitAuthToken')||'';}catch{return '';}};})();
 async function apiReq(url,opts={}){
-  const hdrs={...(opts.headers||{})};
-  if(COCKPIT_TOKEN)hdrs['X-Cockpit-Token']=COCKPIT_TOKEN;
+  const hdrs={...(opts.headers||{})},tok=getCockpitToken();
+  if(tok)hdrs['X-Cockpit-Token']=tok;
   const res=await fetch(url,{...opts,headers:hdrs}),json=await res.json();
   if(!res.ok)throw new Error(json.error||`HTTP ${res.status}`);
   return json;
 }
 const apiGet=url=>apiReq(url),apiPost=(url,body)=>apiReq(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 function connectStream(){
-  if(state.sse)state.sse.close(); const fp=state.detailPool?`?focus=${encodeURIComponent(state.detailPool)}`:'';
-  if(!COCKPIT_TOKEN){
+  if(state.sse)state.sse.close(); const fp=state.detailPool?`?focus=${encodeURIComponent(state.detailPool)}`:'',tok=getCockpitToken();
+  if(!tok){
     const es=new EventSource(`./api/cockpit/autopilot-stream${fp}`);state.sse=es;
     es.addEventListener('warroom',ev=>{try{applyWarRoomPayload(JSON.parse(ev.data));}catch{}});
     return;
@@ -37,7 +37,7 @@ function connectStream(){
   state.sse={close(){closed=true;ac.abort();}};
   (async()=>{
     try{
-      const res=await fetch(`./api/cockpit/autopilot-stream${fp}`,{headers:{'X-Cockpit-Token':COCKPIT_TOKEN},signal:ac.signal});
+      const res=await fetch(`./api/cockpit/autopilot-stream${fp}`,{headers:{'X-Cockpit-Token':tok},signal:ac.signal});
       if(!res.ok||!res.body)return;
       const reader=res.body.getReader(),dec=new TextDecoder();let buf='';
       while(!closed){
@@ -175,8 +175,9 @@ function renderOverviewFeed(feed){
 }
 async function openPoolDetail(poolAddr){
   if(!poolAddr)return; state.detailPool=poolAddr;state.view='detail';state.selectedReceiptId=null;state.sonarBarsLerp=[];state.detailCandles=[];
+  const ls=$('liveScreen');if(ls)ls.hidden=true;
   $('overviewScreen').hidden=true;const dt=$('detailScreen');dt.hidden=false;dt.classList.remove('view-enter');void dt.offsetWidth;dt.classList.add('view-enter');
-  $('navOverviewBtn').classList.remove('active');$('navDetailBtn').classList.add('active');window.scrollTo({top:0,behavior:'smooth'});
+  $('navLiveBtn')?.classList.remove('active');$('navOverviewBtn').classList.remove('active');$('navDetailBtn').classList.add('active');window.scrollTo({top:0,behavior:'smooth'});
   try{
     let payload;
     try{payload=await apiPost('./api/cockpit/autopilot-config',{focusPool:poolAddr});}
@@ -186,8 +187,8 @@ async function openPoolDetail(poolAddr){
   }catch{}
 }
 function backToOverview(){
-  state.view='overview';$('detailScreen').hidden=true;const ov=$('overviewScreen');ov.hidden=false;ov.classList.remove('view-enter');void ov.offsetWidth;ov.classList.add('view-enter');
-  $('navDetailBtn').classList.remove('active');$('navOverviewBtn').classList.add('active');if(state.data)updateOverviewDom(state.data); }
+  state.view='overview';const ls=$('liveScreen');if(ls)ls.hidden=true;$('detailScreen').hidden=true;const ov=$('overviewScreen');ov.hidden=false;ov.classList.remove('view-enter');void ov.offsetWidth;ov.classList.add('view-enter');
+  $('navLiveBtn')?.classList.remove('active');$('navDetailBtn').classList.remove('active');$('navOverviewBtn').classList.add('active');if(state.data)updateOverviewDom(state.data); }
 async function loadDetailCandles(){
   const poolAddr=rawPoolOf(state.detailPool);if(!poolAddr)return;
   try{
@@ -420,7 +421,7 @@ function masterLoop(now){
     $('ovDeployed').textContent=`${tw.deployed.cur.toFixed(4)} SOL (${(state.data?.summary?.utilizationPct||0).toFixed(0)}%)`;
     $('ovFeesEarned').textContent=`+${tw.fees.cur.toFixed(6)} SOL`; drawRadarDish(now);drawOverviewEquity(now);
     for(const rec of state.stratRegistry.values())drawStrategySparkline(rec,now); for(const rec of state.podRegistry.values())drawPodSpectrum(rec,now);
-  }else{drawDetailCandles(now);drawDetailQuantumSonar(now);}
+  }else if(state.view==='detail'){drawDetailCandles(now);drawDetailQuantumSonar(now);}
   requestAnimationFrame(masterLoop); }
 $('dtCandleCanvas').addEventListener('pointermove',ev=>{state.candleHoverX=ev.clientX-ev.currentTarget.getBoundingClientRect().left;});
 $('dtCandleCanvas').addEventListener('pointerleave',()=>{state.candleHoverX=null;});
@@ -436,16 +437,22 @@ $('radarFilterTabs').addEventListener('click',ev=>{
   const b=ev.target.closest('button[data-tf]');if(!b)return; state.detailTimeframe=b.dataset.tf;
   for(const btn of $('dtTfGroup').querySelectorAll('button[data-tf]'))btn.classList.toggle('active',btn===b); void loadDetailCandles(); });
 $('btnDumpJson')?.addEventListener('click',async ev=>{
-  if(!COCKPIT_TOKEN)return;
+  const tok=getCockpitToken();if(!tok)return;
   ev.preventDefault();
   try{
-    const res=await fetch('./api/cockpit/dump',{headers:{'X-Cockpit-Token':COCKPIT_TOKEN}});
+    const res=await fetch('./api/cockpit/dump',{headers:{'X-Cockpit-Token':tok}});
     if(!res.ok)throw new Error(`HTTP ${res.status}`);
     const blob=await res.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');
     a.href=url;a.download=`dlmm-cockpit-dump-${Date.now()}.json`;document.body.appendChild(a);a.click();a.remove();
     setTimeout(()=>URL.revokeObjectURL(url),1000);
   }catch(err){console.error('dump failed',err);}
 });
+window.addEventListener('cockpit:view-live',()=>{
+  state.view='live';$('overviewScreen').hidden=true;$('detailScreen').hidden=true;
+  const ls=$('liveScreen');if(ls){ls.hidden=false;ls.classList.remove('view-enter');void ls.offsetWidth;ls.classList.add('view-enter');}
+  $('navOverviewBtn')?.classList.remove('active');$('navDetailBtn')?.classList.remove('active');$('navLiveBtn')?.classList.add('active');
+});
+window.addEventListener('cockpit:auth-updated',()=>{connectStream();});
 async function boot(){
   try{applyWarRoomPayload(await apiGet('./api/cockpit/autopilot'));}catch{}
   connectStream();requestAnimationFrame(masterLoop); setInterval(()=>{if(state.view==='detail')void loadDetailCandles();},15000); }

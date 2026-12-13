@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import {appendFile, chmod, mkdir, readFile, unlink} from 'node:fs/promises';
+import {appendFile, chmod, mkdir, readFile, stat, unlink} from 'node:fs/promises';
+import {createServer} from 'node:net';
 import {dirname, join, resolve} from 'node:path';
 import {parseArgs} from 'node:util';
 import {fileURLToPath, pathToFileURL} from 'node:url';
@@ -42,10 +43,25 @@ import {
 import {
   createRiskGuard,
   DEFAULT_RISK_DATA_DIR,
+  extractUrlPathSecrets,
+  maskRpcUrlForDisplay,
   redactSecrets,
   resolveRiskConfigFromEnv,
   writeFileAtomic0600
 } from './risk-guard.mjs';
+import {
+  CONTROL_SOCKET_FILENAME,
+  LIVE_STATUS_FILENAME,
+  createRpcQuotaTracker,
+  deriveWsUrlFromRpc,
+  executePureSolWithdrawal,
+  initIsolatedHotWallet,
+  loadRuntimeConfig,
+  maskRuntimeConfig,
+  readWithdrawLock,
+  saveRuntimeConfig,
+  sendControlCommand
+} from './live-config.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..', '..', '..');
@@ -104,14 +120,41 @@ async function loadDotEnvNonOverwriting(envPath) {
   }
 }
 
-/**
- * Derive a WebSocket URL from an HTTP(S) Solana RPC URL when --ws / SOLANA_WS_URL is omitted.
- */
-export function deriveWsUrlFromRpc(rpcUrl) {
-  const u = new URL(rpcUrl);
-  if (u.protocol === 'https:') u.protocol = 'wss:';
-  else if (u.protocol === 'http:') u.protocol = 'ws:';
-  return u.toString();
+export {deriveWsUrlFromRpc, sendControlCommand};
+
+const REJECT_REASON_ZH = Object.freeze({
+  PRICE_SERIES_WARMING_UP: '价格样本预热中（等待链上采样达标）',
+  VR4_NON_CONSOLIDATING: 'VR(4) 过高，行情非震荡区间',
+  EFFICIENCY_TRENDING: '路径效率过高，处于单边趋势中',
+  STRESS_DUMP: '检测到急跌/砸盘风险，禁止入场',
+  TOXIC_FLOW_30S_BLOCKED: '30秒有毒流 Markout 超标，暂避入场',
+  FLAT_QUANTIZED_PRICE_SERIES: '价格无实质跳动，等待真实波动',
+  NEGATIVE_EV_NO_LP: 'Feynman-Kac 净期望收益为负，持纯 SOL 观望',
+  SHALLOW_EXIT_DEPTH: '池子 SOL 退出深度不足',
+  INSUFFICIENT_DECODED_BID_BINS: '可用买盘 Bin 数量不足',
+  INSUFFICIENT_ALLOC_SOL: '可分配 SOL 低于最小开仓门槛',
+  FARMED_POOL_BLOCKED: '含激励 Farm 池，已拦截',
+  NON_SOL_QUOTE_BLOCKED: '非 */SOL 计价池，已拦截',
+  FREEZE_AUTHORITY_RISK: '代币存在 Freeze Authority 风险',
+  POOL_DISABLED: '池子状态已禁用',
+  TOKEN_2022_TRANSFER_FEE_TOO_HIGH: 'Token-2022 转账税过高',
+  TOKEN_2022_PERMANENT_DELEGATE: 'Token-2022 存在永久授权风险',
+  TOKEN_2022_TRANSFER_HOOK: 'Token-2022 存在 TransferHook 风险',
+  TOKEN_2022_NON_TRANSFERABLE: 'Token-2022 不可转移',
+  MEME_FRESH_BLOCKED: '新币/低成熟度 Meme，不满足准入分层',
+  STABLE_OR_EXCLUDED_ASSET: '稳定币或排除资产',
+  DEAD_FLOW: '24h 成交量或手续费过低',
+  FEE_TOO_HIGH: '池子费率过高',
+  SKIPPED_DUPLICATE_MINT_X: '同币种已有活跃仓位或冷却中',
+  DRY_RUN_COOLDOWN: '模拟开仓冷却期内',
+  OPEN_PAUSED: '风控暂停开仓中'
+});
+
+function translateRejectReasonZh(rejectCode, fallbackReason = '') {
+  if (rejectCode && REJECT_REASON_ZH[rejectCode]) {
+    return REJECT_REASON_ZH[rejectCode];
+  }
+  return fallbackReason || rejectCode || '未满足入场条件';
 }
 
 /**
@@ -180,7 +223,9 @@ export function createDefaultMeteoraCandidateFetcher({
   isExcluded = null,
   onError = () => {}
 } = {}) {
-  return async function fetchDefaultCandidates() {
+  const lastScanStats = {apiScanned: 0, tierAdmitted: 0, updatedAtMs: 0};
+  async function fetchDefaultCandidates(opts = {}) {
+    const cap = Math.max(1, Math.min(12, Math.trunc(Number(opts?.maxCandidates ?? maxCandidates) || 4)));
     try {
       const qs = new URLSearchParams({
         page: '1',
@@ -231,13 +276,19 @@ export function createDefaultMeteoraCandidateFetcher({
         });
       }
 
+      lastScanStats.apiScanned = rawList.length;
+      lastScanStats.tierAdmitted = admitted.length;
+      lastScanStats.updatedAtMs = Date.now();
+
       admitted.sort((a, b) => (b.fees24h / Math.max(1, b.tvl)) - (a.fees24h / Math.max(1, a.tvl)));
-      return admitted.slice(0, Math.max(1, Math.min(8, maxCandidates)));
+      return admitted.slice(0, cap);
     } catch (err) {
       onError(err);
       return [];
     }
-  };
+  }
+  fetchDefaultCandidates.getLastScanStats = () => ({...lastScanStats});
+  return fetchDefaultCandidates;
 }
 
 /**
@@ -426,17 +477,27 @@ export function createLiveDaemon({
   fetcher = fetch,
   jupiterApiBase = process.env.JUPITER_API_BASE || undefined,
   jupiterApiKey = process.env.JUPITER_API_KEY || undefined,
+  telegramBotToken = process.env.TELEGRAM_BOT_TOKEN || '',
+  telegramChatId = process.env.TELEGRAM_CHAT_ID || '',
   idlPath = DEFAULT_IDL_PATH,
   dataDir = DEFAULT_RISK_DATA_DIR,
   positionsDir = null,
   ledgerPath = null,
   entryMetaPath = null,
+  statusPath = null,
+  controlSocketPath = null,
+  enableControlSocket = undefined,
   dryRun = process.env.DRY_RUN !== 'false',
   liveTradingArmed = process.env.LIVE_TRADING_ARMED === 'true',
+  paused: initialPaused = false,
   heartbeatMs = DEFAULT_HEARTBEAT_MS,
   drainTimeoutMs = 20_000,
   dryRunSimCooldownMs = DEFAULT_DRY_RUN_SIM_COOLDOWN_MS,
   enableDefaultCandidateScanner = false,
+  maxCandidatesWhenIdle = 6,
+  zanMonthlyCreditLimit = 50_000_000,
+  zanDailyCreditBudget = null,
+  pauseShadowArenaWhenLiveRunning = true,
   riskConfig = {},
   policyConfig = {},
   reconciler = null,
@@ -446,6 +507,7 @@ export function createLiveDaemon({
   riskGuard = null,
   wsSubscriber = null,
   telegram = null,
+  rpcQuotaTracker = null,
   emergencyFlatten = null,
   fetchCandidates = undefined,
   fetchMarket = null,
@@ -458,8 +520,9 @@ export function createLiveDaemon({
   nowFn = () => Date.now(),
   onLog = () => {}
 } = {}) {
-  const effectiveDryRun = dryRun !== false;
-  const effectiveArmed = !effectiveDryRun && liveTradingArmed === true;
+  let effectiveDryRun = dryRun !== false;
+  let effectiveArmed = !effectiveDryRun && liveTradingArmed === true;
+  let isPaused = Boolean(initialPaused);
   if (!effectiveDryRun && !effectiveArmed) {
     throw new Error('LIVE_DAEMON_REQUIRES_LIVE_TRADING_ARMED_TRUE');
   }
@@ -467,55 +530,122 @@ export function createLiveDaemon({
     throw new Error('LIVE_DAEMON_REQUIRES_WALLET_KEYPAIR');
   }
 
-  const resolvedWallet = walletKeypair
-    ? walletKeypair.publicKey.toBase58()
-    : (walletPubkey instanceof PublicKey ? walletPubkey.toBase58() : walletPubkey);
-  if (!resolvedWallet) {
-    throw new Error('LIVE_DAEMON_WALLET_REQUIRED');
-  }
+  let activeKeypair = walletKeypair || null;
+  let activeWallet = activeKeypair
+    ? activeKeypair.publicKey.toBase58()
+    : (walletPubkey instanceof PublicKey ? walletPubkey.toBase58() : (walletPubkey || null));
+  let activeRpcUrl = String(rpcUrl || '').trim();
+  let activeWsUrl = wsUrl ? String(wsUrl).trim() : null;
+  let activeJupiterApiBase = jupiterApiBase;
+  let activeJupiterApiKey = jupiterApiKey;
+  let activeTelegramBotToken = telegramBotToken;
+  let activeTelegramChatId = telegramChatId;
+  let activeMaxCandidatesWhenIdle = Math.max(1, Math.min(12, Math.trunc(Number(maxCandidatesWhenIdle) || 6)));
+  let activePauseShadowArena = pauseShadowArenaWhenLiveRunning !== false;
 
   const resolvedDataDir = resolve(dataDir);
   const resolvedPositionsDir = positionsDir ? resolve(positionsDir) : join(resolvedDataDir, 'positions');
   const resolvedLedgerPath = ledgerPath ? resolve(ledgerPath) : join(resolvedDataDir, DEFAULT_LEDGER_FILENAME);
   const resolvedEntryMetaPath = entryMetaPath ? resolve(entryMetaPath) : join(resolvedDataDir, DEFAULT_ENTRY_META_FILENAME);
+  const resolvedStatusPath = statusPath ? resolve(statusPath) : join(resolvedDataDir, LIVE_STATUS_FILENAME);
+  const resolvedControlSocketPath = controlSocketPath ? resolve(controlSocketPath) : join(resolvedDataDir, CONTROL_SOCKET_FILENAME);
 
-  const extraSecrets = [
-    process.env.TELEGRAM_BOT_TOKEN,
-    process.env.JUPITER_API_KEY,
-    jupiterApiKey
-  ].filter(Boolean);
+  function collectExtraSecrets() {
+    return [...new Set([
+      process.env.TELEGRAM_BOT_TOKEN,
+      process.env.JUPITER_API_KEY,
+      activeTelegramBotToken,
+      activeJupiterApiKey,
+      ...extractUrlPathSecrets(activeRpcUrl),
+      ...extractUrlPathSecrets(activeWsUrl),
+      ...extractUrlPathSecrets(process.env.SOLANA_RPC_URL),
+      ...extractUrlPathSecrets(process.env.SOLANA_WS_URL)
+    ].filter(Boolean))];
+  }
+
+  let extraSecrets = collectExtraSecrets();
   const sanitize = v => redactSecrets(v, extraSecrets);
   const safeLog = (level, msg) => onLog(level, sanitize(msg));
 
-  const resolvedRiskCfg = riskGuard?.config ?? resolveRiskConfigFromEnv(process.env, riskConfig);
+  const quotaTracker = rpcQuotaTracker ?? createRpcQuotaTracker({
+    dataDir: resolvedDataDir,
+    monthlyCreditLimit: zanMonthlyCreditLimit,
+    dailyCreditBudget: zanDailyCreditBudget,
+    nowFn
+  });
+  const onRpcCallMetric = evt => quotaTracker.record(evt);
+  let quotaLoaded = false;
+  let cachedWithdrawLock = null;
+  let activeRuntimeConfig = null;
 
-  const tg = telegram ?? createTelegramNotifier({fetcher, extraSecrets});
-  const chainReconciler = reconciler ?? createChainReconciler({idlPath, rpcUrl, rpcCall, fetcher});
-  const executor = txExecutor ?? createTxExecutor({
-    rpcUrl,
-    rpcCall,
+  function isStandbyUnconfigured() {
+    if (!activeWallet) return true;
+    if (!reconciler && !activeRpcUrl) return true;
+    return false;
+  }
+
+  function getMode() {
+    if (isStandbyUnconfigured()) return 'STANDBY_UNCONFIGURED';
+    if (isPaused) return 'PAUSED';
+    if (effectiveArmed && !effectiveDryRun) return 'LIVE';
+    return 'DRY_RUN';
+  }
+
+  let resolvedRiskCfg = riskGuard?.config ?? resolveRiskConfigFromEnv(process.env, riskConfig);
+
+  let tg = telegram ?? createTelegramNotifier({
+    botToken: activeTelegramBotToken,
+    chatId: activeTelegramChatId,
     fetcher,
-    walletKeypair,
-    walletPubkey: resolvedWallet,
-    positionsDir: resolvedPositionsDir,
-    dryRun: effectiveDryRun,
-    liveTradingArmed: effectiveArmed,
-    config: {
-      maxSolPerPosition: resolvedRiskCfg.maxSolPerPosition
-    }
+    extraSecrets
   });
-  const jupLiquidator = liquidator ?? createJupiterLiquidator({
-    rpcUrl,
-    rpcCall,
-    fetcher,
-    jupiterApiBase,
-    jupiterApiKey,
-    walletKeypair,
-    walletPubkey: resolvedWallet,
-    dryRun: effectiveDryRun,
-    liveTradingArmed: effectiveArmed,
-    txExecutor: executor
-  });
+
+  function buildChainReconciler() {
+    if (reconciler) return reconciler;
+    if (!activeRpcUrl) return null;
+    return createChainReconciler({idlPath, rpcUrl: activeRpcUrl, rpcCall, fetcher, onRpcCall: onRpcCallMetric});
+  }
+
+  function buildExecutor() {
+    if (txExecutor) return txExecutor;
+    if (!activeRpcUrl && !rpcCall) return null;
+    return createTxExecutor({
+      rpcUrl: activeRpcUrl || 'https://api.mainnet-beta.solana.com',
+      rpcCall,
+      fetcher,
+      walletKeypair: activeKeypair,
+      walletPubkey: activeWallet,
+      positionsDir: resolvedPositionsDir,
+      dryRun: effectiveDryRun,
+      liveTradingArmed: effectiveArmed,
+      onRpcCall: onRpcCallMetric,
+      config: {
+        maxSolPerPosition: resolvedRiskCfg.maxSolPerPosition
+      }
+    });
+  }
+
+  function buildLiquidator(execInst) {
+    if (liquidator) return liquidator;
+    if (!activeRpcUrl && !rpcCall) return null;
+    return createJupiterLiquidator({
+      rpcUrl: activeRpcUrl || 'https://api.mainnet-beta.solana.com',
+      rpcCall,
+      fetcher,
+      jupiterApiBase: activeJupiterApiBase,
+      jupiterApiKey: activeJupiterApiKey,
+      walletKeypair: activeKeypair,
+      walletPubkey: activeWallet,
+      dryRun: effectiveDryRun,
+      liveTradingArmed: effectiveArmed,
+      txExecutor: execInst,
+      onRpcCall: onRpcCallMetric
+    });
+  }
+
+  let chainReconciler = buildChainReconciler();
+  let executor = buildExecutor();
+  let jupLiquidator = buildLiquidator(executor);
   const effMaxSnapshotAgeMs = Math.max(1000, Number(policyConfig?.maxSnapshotAgeMs ?? maxSnapshotAgeMs) || DEFAULT_MAX_SNAPSHOT_AGE_MS);
   const effSafetyRejectTtlMs = Math.max(1000, Number(safetyRejectTtlMs) || DEFAULT_SAFETY_REJECT_TTL_MS);
   const defaultMinSampleIntervalMs = Math.max(1000, Math.floor((Number(heartbeatMs) || DEFAULT_HEARTBEAT_MS) * 0.8));
@@ -549,6 +679,7 @@ export function createLiveDaemon({
     : (enableDefaultCandidateScanner
       ? createDefaultMeteoraCandidateFetcher({
         fetcher,
+        maxCandidates: activeMaxCandidatesWhenIdle,
         isExcluded: isSafetyRejected,
         onError: err => safeLog('WARN', `Candidate scan error: ${err?.message || err}`)
       })
@@ -563,9 +694,10 @@ export function createLiveDaemon({
       // Offline / injected-reconciler unit test mode without live market fetcher
       return null;
     } else {
-      if (!directMarketFetcher) {
-        directMarketFetcher = createDirectOnChainFetcher({idlPath, rpcUrl, fetcher});
+      if (!directMarketFetcher && activeRpcUrl) {
+        directMarketFetcher = createDirectOnChainFetcher({idlPath, rpcUrl: activeRpcUrl, fetcher, onRpcCall: onRpcCallMetric});
       }
+      if (!directMarketFetcher) return null;
       if (cand && typeof directMarketFetcher.primePoolHint === 'function') {
         directMarketFetcher.primePoolHint(poolAddress, cand);
       }
@@ -581,66 +713,76 @@ export function createLiveDaemon({
     return snap;
   }
 
-  const flattenFn = emergencyFlatten ?? (async () => runEmergencyFlatten({
-    walletPubkey: resolvedWallet,
-    walletKeypair,
-    walletSource: walletKeypair ? 'KEYPAIR' : 'PUBKEY',
-    rpcUrl,
+  const flattenFn = emergencyFlatten ?? (async (ctx = {}) => runEmergencyFlatten({
+    walletPubkey: activeWallet,
+    walletKeypair: activeKeypair,
+    walletSource: activeKeypair ? 'KEYPAIR' : 'PUBKEY',
+    rpcUrl: activeRpcUrl,
     rpcCall,
     fetcher,
-    jupiterApiBase,
-    jupiterApiKey,
+    jupiterApiBase: activeJupiterApiBase,
+    jupiterApiKey: activeJupiterApiKey,
     idlPath,
-    dryRun: effectiveDryRun,
-    liveTradingArmed: effectiveArmed,
+    dryRun: ctx.forceDryRun === true ? true : (ctx.forceExecute === true ? false : effectiveDryRun),
+    liveTradingArmed: ctx.forceDryRun === true ? false : (ctx.forceExecute === true ? Boolean(activeKeypair) : effectiveArmed),
     positionsDir: resolvedPositionsDir,
-    knownPoolByMint: buildKnownPoolByMint()
+    knownPoolByMint: buildKnownPoolByMint(),
+    onRpcCall: onRpcCallMetric
   }));
 
-  const guard = riskGuard ?? createRiskGuard({
-    dataDir: resolvedDataDir,
-    config: riskConfig,
-    extraSecrets,
-    nowFn,
-    onEmergencyFlatten: async ctx => {
-      const res = await flattenFn(ctx);
-      ingestFlattenSkippedMints(res);
-      await recordLedger({
-        event: ctx.isRetry ? 'KILLSWITCH_FLATTEN_RETRY' : 'KILLSWITCH_FLATTEN',
-        trigger: ctx.reason,
-        pool: null,
-        positionPubkey: null,
-        navBeforeSol: ctx.currentNavSol,
-        navAfterSol: res?.finalNavSol ?? ctx.currentNavSol,
-        realizedPnlSol: ctx.referenceNavSol > 0 ? Number((ctx.currentNavSol - ctx.referenceNavSol).toFixed(6)) : 0,
-        realizedPnlPct: ctx.drawdownPct != null ? Number((-ctx.drawdownPct).toFixed(4)) : null,
-        allFlattenedOk: res?.allFlattenedOk ?? null,
-        status: res?.allFlattenedOk === false ? 'PARTIAL_OR_FAILED' : (res?.mode || 'EXECUTED'),
-        summary: res?.summary ?? null
-      });
-      return res;
-    },
-    onAlert: async alert => {
-      const modeTag = effectiveDryRun ? '[DRY-RUN]' : '[LIVE]';
-      if (alert.event === 'KILLSWITCH_TRIGGERED' || alert.event === 'KILLSWITCH_FLATTEN_RETRY') {
-        await tg.send(
-          `${modeTag} ${alert.event === 'KILLSWITCH_FLATTEN_RETRY' ? 'KILL-SWITCH FLATTEN RETRY' : 'KILL-SWITCH TRIGGERED!'}\nReason: ${alert.reason}\nRef NAV: ${Number(alert.referenceNavSol || 0).toFixed(4)} SOL -> Current: ${Number(alert.currentNavSol || 0).toFixed(4)} SOL\nFlatten: ${alert.flattenStatus}${alert.flattenError ? ` (${alert.flattenError})` : ''}\nLockfile: ${alert.killSwitchPath}`
-        );
-      } else if (alert.event === 'CIRCUIT_BREAKER_TX_FAILURES') {
-        await tg.send(
-          `${modeTag} CIRCUIT BREAKER: New opens paused after ${alert.consecutiveTxFailures} consecutive tx failures.\nLast error: ${alert.error}`
-        );
-      } else if (alert.event === 'CIRCUIT_BREAKER_TX_RECOVERED') {
-        await tg.send(`${modeTag} Tx execution recovered. Consecutive failure circuit breaker cleared.`);
-      } else if (alert.event === 'CIRCUIT_BREAKER_RPC_DISCONNECT') {
-        await tg.send(
-          `${modeTag} CIRCUIT BREAKER: New opens paused — RPC/WS disconnected for ${Math.round((alert.disconnectDurationMs || 0) / 1000)}s.`
-        );
-      } else if (alert.event === 'CIRCUIT_BREAKER_RPC_RECOVERED') {
-        await tg.send(`${modeTag} RPC/WS connection recovered. Circuit breaker cleared.`);
+  function buildRiskGuard(customRiskCfg = riskConfig) {
+    if (riskGuard) return riskGuard;
+    return createRiskGuard({
+      dataDir: resolvedDataDir,
+      config: customRiskCfg,
+      extraSecrets,
+      nowFn,
+      onEmergencyFlatten: async ctx => {
+        const res = await flattenFn(ctx);
+        ingestFlattenSkippedMints(res);
+        await recordLedger({
+          event: ctx.isRetry ? 'KILLSWITCH_FLATTEN_RETRY' : 'KILLSWITCH_FLATTEN',
+          trigger: ctx.reason,
+          pool: null,
+          positionPubkey: null,
+          navBeforeSol: ctx.currentNavSol,
+          navAfterSol: res?.finalNavSol ?? ctx.currentNavSol,
+          drawdownSol: ctx.referenceNavSol > 0 ? Number((ctx.currentNavSol - ctx.referenceNavSol).toFixed(6)) : 0,
+          drawdownPct: ctx.drawdownPct != null ? Number((-ctx.drawdownPct).toFixed(4)) : null,
+          allFlattenedOk: res?.allFlattenedOk ?? null,
+          status: res?.allFlattenedOk === false ? 'PARTIAL_OR_FAILED' : (res?.mode || 'EXECUTED'),
+          summary: res?.summary ?? null
+        });
+        return res;
+      },
+      onAlert: async alert => {
+        const modeTag = effectiveDryRun ? '[DRY-RUN]' : '[LIVE]';
+        if (alert.event === 'KILLSWITCH_TRIGGERED' || alert.event === 'KILLSWITCH_FLATTEN_RETRY') {
+          await tg.send(
+            `${modeTag} ${alert.event === 'KILLSWITCH_FLATTEN_RETRY' ? 'KILL-SWITCH FLATTEN RETRY' : 'KILL-SWITCH TRIGGERED!'}\nReason: ${alert.reason}\nRef NAV: ${Number(alert.referenceNavSol || 0).toFixed(4)} SOL -> Current: ${Number(alert.currentNavSol || 0).toFixed(4)} SOL\nFlatten: ${alert.flattenStatus}${alert.flattenError ? ` (${alert.flattenError})` : ''}\nLockfile: ${alert.killSwitchPath}`
+          );
+        } else if (alert.event === 'CIRCUIT_BREAKER_TX_FAILURES') {
+          await tg.send(
+            `${modeTag} CIRCUIT BREAKER: New opens paused after ${alert.consecutiveTxFailures} consecutive tx failures.\nLast error: ${alert.error}`
+          );
+        } else if (alert.event === 'CIRCUIT_BREAKER_TX_RECOVERED') {
+          await tg.send(`${modeTag} Tx execution recovered. Consecutive failure circuit breaker cleared.`);
+        } else if (alert.event === 'CIRCUIT_BREAKER_RPC_DISCONNECT') {
+          await tg.send(
+            `${modeTag} CIRCUIT BREAKER: New opens paused — RPC/WS disconnected for ${Math.round((alert.disconnectDurationMs || 0) / 1000)}s.`
+          );
+        } else if (alert.event === 'CIRCUIT_BREAKER_RPC_RECOVERED') {
+          await tg.send(`${modeTag} RPC/WS connection recovered. Circuit breaker cleared.`);
+        } else if (alert.event === 'CIRCUIT_BREAKERS_RESET') {
+          await tg.send(
+            `${modeTag} Circuit breakers reset by operator (${alert.operatorReason}). KillSwitch cleared: ${alert.clearedKillSwitch}${alert.reanchoredDailyNavSol != null ? `, NAV re-anchored to ${Number(alert.reanchoredDailyNavSol).toFixed(4)} SOL` : ''}.`
+          );
+        }
       }
-    }
-  });
+    });
+  }
+
+  let guard = buildRiskGuard(riskConfig);
 
   // Runtime state
   let coder = null;
@@ -648,11 +790,34 @@ export function createLiveDaemon({
   let stopping = false;
   let entryMetaLoaded = false;
   let heartbeatTimer = null;
+  let controlServer = null;
   let wsInstance = wsSubscriber;
   let lastSnapshot = null;
   let lastRestoredState = null;
+  let lastCycleError = null;
   let cycleCount = 0;
   let cycleInFlight = null;
+
+  const dryRunHealthState = {
+    startedAtMs: nowFn(),
+    simTxPassCount: 0,
+    simTxFailCount: 0,
+    wsReconnects: 0
+  };
+
+  let lastCandidateFunnel = {
+    updatedAtMs: 0,
+    stages: {
+      apiScanned: 0,
+      tierAdmitted: 0,
+      probed: 0,
+      onchainProbed: 0,
+      seriesReady: 0,
+      positiveEv: 0
+    },
+    candidates: [],
+    topCandidates: []
+  };
 
   // Per-pool / per-mint mutexes, graceful drain tracking & live metadata
   const inFlightPools = new Set();
@@ -668,7 +833,7 @@ export function createLiveDaemon({
   const dryRunSimulatedOpens = new Map(); // pool -> lastSimAtMs
   const quarantinedResidualMints = new Map(); // mint -> retryAfterMs
 
-  const txDeltaRpcCall = rpcCall ?? (!reconciler && !txExecutor ? createJsonRpcCaller({rpcUrl, fetcher}) : null);
+  let txDeltaRpcCall = rpcCall ?? (!reconciler && !txExecutor && activeRpcUrl ? createJsonRpcCaller({rpcUrl: activeRpcUrl, fetcher, onRpcCall: onRpcCallMetric}) : null);
   let cachedPositionRentExemptSol = null;
 
   async function resolveActualPositionRentSol(positionAddress, openSignature = null) {
@@ -827,8 +992,8 @@ export function createLiveDaemon({
   }
 
   function ensureWsSubscriber() {
-    if (!wsInstance) {
-      wsInstance = createSolanaWsSubscriber({rpcUrl, wsUrl});
+    if (!wsInstance && activeRpcUrl) {
+      wsInstance = createSolanaWsSubscriber({rpcUrl: activeRpcUrl, wsUrl: activeWsUrl});
     }
     return wsInstance;
   }
@@ -838,7 +1003,7 @@ export function createLiveDaemon({
       await appendRealizedLedgerRecord(resolvedLedgerPath, {
         dryRun: effectiveDryRun,
         broadcasted: effectiveArmed,
-        wallet: resolvedWallet,
+        wallet: activeWallet,
         ...entry
       });
     } catch (err) {
@@ -923,7 +1088,7 @@ export function createLiveDaemon({
   function deriveUserAta(mintStr, tokenProgramId) {
     return getAssociatedTokenAddressSync(
       new PublicKey(mintStr),
-      new PublicKey(resolvedWallet),
+      new PublicKey(activeWallet),
       false,
       resolveTokenProgramId(tokenProgramId)
     ).toBase58();
@@ -941,7 +1106,7 @@ export function createLiveDaemon({
     if (!effectiveArmed) return null;
     if (typeof chainReconciler.fetchWalletSpendableSol === 'function') {
       try {
-        const fresh = await chainReconciler.fetchWalletSpendableSol(resolvedWallet, {minContextSlot: minSlot});
+        const fresh = await chainReconciler.fetchWalletSpendableSol(activeWallet, {minContextSlot: minSlot});
         if (fresh && Number.isFinite(Number(fresh.spendableLiquidSol))) {
           return fresh;
         }
@@ -996,7 +1161,7 @@ export function createLiveDaemon({
       const loadedReadonly = Array.isArray(meta.loadedAddresses?.readonly) ? meta.loadedAddresses.readonly : [];
       const allKeys = [...staticKeys, ...loadedWritable, ...loadedReadonly];
       const keyStrings = allKeys.map(k => (typeof k === 'string' ? k : (typeof k?.pubkey === 'string' ? k.pubkey : k?.pubkey?.toBase58?.() || '')));
-      const walletIdx = keyStrings.indexOf(resolvedWallet);
+      const walletIdx = keyStrings.indexOf(activeWallet);
       if (walletIdx < 0 || walletIdx >= meta.preBalances.length || walletIdx >= meta.postBalances.length) {
         return null;
       }
@@ -1021,12 +1186,12 @@ export function createLiveDaemon({
       const preWsolMap = new Map();
       const postWsolMap = new Map();
       for (const b of meta.preTokenBalances ?? []) {
-        if (b?.owner === resolvedWallet && b?.mint === WSOL_MINT && Number.isInteger(b.accountIndex)) {
+        if (b?.owner === activeWallet && b?.mint === WSOL_MINT && Number.isInteger(b.accountIndex)) {
           preWsolMap.set(b.accountIndex, BigInt(b.uiTokenAmount?.amount || '0'));
         }
       }
       for (const b of meta.postTokenBalances ?? []) {
-        if (b?.owner === resolvedWallet && b?.mint === WSOL_MINT && Number.isInteger(b.accountIndex)) {
+        if (b?.owner === activeWallet && b?.mint === WSOL_MINT && Number.isInteger(b.accountIndex)) {
           postWsolMap.set(b.accountIndex, BigInt(b.uiTokenAmount?.amount || '0'));
         }
       }
@@ -1074,7 +1239,7 @@ export function createLiveDaemon({
     }
     if (typeof chainReconciler.reconcileWallet === 'function') {
       try {
-        const refreshedSnap = await chainReconciler.reconcileWallet(resolvedWallet, {
+        const refreshedSnap = await chainReconciler.reconcileWallet(activeWallet, {
           knownPoolByMint: buildKnownPoolByMint(),
           minContextSlot: minSlot
         });
@@ -1153,7 +1318,11 @@ export function createLiveDaemon({
 
     if (closeOk) {
       guard.recordTxSuccess();
+      if (effectiveDryRun && closeReceipt.status === 'DRY_RUN_SIMULATED') {
+        dryRunHealthState.simTxPassCount++;
+      }
     } else {
+      if (effectiveDryRun) dryRunHealthState.simTxFailCount++;
       await guard.recordTxFailure(new Error(`CLOSE_STATUS_${closeReceipt.status}`), {
         action: decision.signal,
         pool: position.pool,
@@ -1243,7 +1412,7 @@ export function createLiveDaemon({
           }
           if (!gotDirectBal) {
             try {
-              postCloseSnap = await chainReconciler.reconcileWallet(resolvedWallet, {
+              postCloseSnap = await chainReconciler.reconcileWallet(activeWallet, {
                 knownPoolByMint: buildKnownPoolByMint(),
                 minContextSlot: closeSlot,
                 expectedAbsentPositions: [position.address]
@@ -1349,7 +1518,7 @@ export function createLiveDaemon({
       const needFinalSnap = !finalPostExitSnap || Boolean(liquidationReceipt) || Boolean(inlineAtaCloseResult);
       if (needFinalSnap) {
         try {
-          finalPostExitSnap = await chainReconciler.reconcileWallet(resolvedWallet, {
+          finalPostExitSnap = await chainReconciler.reconcileWallet(activeWallet, {
             knownPoolByMint: buildKnownPoolByMint(),
             minContextSlot: targetMinSlot,
             expectedAbsentPositions: [position.address]
@@ -1580,6 +1749,9 @@ export function createLiveDaemon({
     }
 
     if (metaDirty) await persistEntryMeta();
+    if (actions.length > 0) {
+      await writeLiveStatus();
+    }
 
     return {
       handled: true,
@@ -1682,6 +1854,9 @@ export function createLiveDaemon({
    * Single-flight 10s heartbeat reconciliation & execution cycle.
    */
   async function runHeartbeatCycle() {
+    if (controlMutationActive) {
+      return {skipped: true, reason: 'CONTROL_MUTATION_IN_FLIGHT'};
+    }
     if (cycleInFlight) {
       return {skipped: true, reason: 'HEARTBEAT_CYCLE_IN_FLIGHT'};
     }
@@ -1699,20 +1874,50 @@ export function createLiveDaemon({
     cycleCount++;
     await initEntryMeta();
     await guard.init();
+    if (!quotaLoaded) {
+      quotaLoaded = true;
+      await quotaTracker.load();
+    }
+    try {
+      cachedWithdrawLock = await readWithdrawLock(resolvedDataDir);
+    } catch {
+      // Retain previous cachedWithdrawLock
+    }
     const cycleStartMs = nowFn();
 
-    // 1. Truth-from-Chain reconciliation
+    if (isStandbyUnconfigured()) {
+      await writeLiveStatus();
+      return {
+        cycle: cycleCount,
+        ok: true,
+        mode: 'STANDBY_UNCONFIGURED',
+        standby: true,
+        wallet: activeWallet,
+        slot: 0,
+        totalNavSol: null,
+        activePositionsCount: 0,
+        riskStatus: guard.getStatus()
+      };
+    }
+
+    // 1. Truth-from-Chain reconciliation (throttle legacy Position V1 gPA to startup + every 6th cycle = 60s)
+    const includeV1Positions = cycleCount === 1 || cycleCount % 6 === 0;
     let snapshot;
     try {
-      snapshot = await chainReconciler.reconcileWallet(resolvedWallet, {
-        knownPoolByMint: buildKnownPoolByMint()
+      snapshot = await chainReconciler.reconcileWallet(activeWallet, {
+        knownPoolByMint: buildKnownPoolByMint(),
+        includeV1Positions
       });
+      lastCycleError = null;
     } catch (err) {
+      lastCycleError = sanitize(err?.message || String(err));
       await guard.recordRpcFailure(err, nowFn());
+      await writeLiveStatus();
       return {
         cycle: cycleCount,
         ok: false,
-        error: sanitize(err?.message || String(err)),
+        mode: getMode(),
+        error: lastCycleError,
         riskStatus: guard.getStatus()
       };
     }
@@ -1822,9 +2027,11 @@ export function createLiveDaemon({
         ingestFlattenSkippedMints(retryFlattenResult?.flattenResult);
       }
       await syncWsSubscriptions().catch(() => {});
+      await writeLiveStatus();
       return {
         cycle: cycleCount,
         ok: false,
+        mode: getMode(),
         haltedByKillSwitch: true,
         newlyTriggeredKillSwitch: ddRes.newlyTriggered,
         retryFlattenResult,
@@ -1837,6 +2044,9 @@ export function createLiveDaemon({
 
     // 3. Sync / reconnect WS subscriptions for all active position pools
     const wsSync = await syncWsSubscriptions();
+    if (wsSync.reconnected > 0) {
+      dryRunHealthState.wsReconnects += wsSync.reconnected;
+    }
 
     // 4a. Reclaim empty position shells (~0.0574 SOL rent each)
     const emptyShellActions = [];
@@ -2087,11 +2297,27 @@ export function createLiveDaemon({
       if (Array.isArray(res)) positionActions.push(...res);
     }
 
-    // 6. Evaluate candidate openings when riskGuard permits (P0-2: nativeSol rent + multi-open WSOL depletion + DRY_RUN dedup + P1-2 per-mintX dedup)
+    // 6. Evaluate candidate openings when riskGuard permits & not paused (P0-2: nativeSol rent + multi-open WSOL depletion + DRY_RUN dedup + P1-2 per-mintX dedup)
     const openActions = [];
-    if (typeof candidateFetcher === 'function' && !guard.getStatus().openPaused) {
-      const candidates = await candidateFetcher();
+    const funnelRows = [];
+    let funnelOnchainProbed = 0;
+    let funnelSeriesReady = 0;
+    let funnelPositiveEv = 0;
+    let funnelApiScanned = 0;
+    let funnelTierAdmitted = 0;
+    const minSamplesCfg = policy?.config?.minPriceSamples ?? 9;
+
+    if (typeof candidateFetcher === 'function' && !guard.getStatus().openPaused && !isPaused) {
       let activeCount = [...activePositionsByPool.values()].reduce((s, l) => s + l.length, 0);
+      const probeLimit = activeCount === 0 ? activeMaxCandidatesWhenIdle : 4;
+      const candidates = await candidateFetcher({maxCandidates: probeLimit});
+      const candList = Array.isArray(candidates) ? candidates : [];
+      const scanStats = typeof candidateFetcher.getLastScanStats === 'function'
+        ? candidateFetcher.getLastScanStats()
+        : null;
+      funnelApiScanned = scanStats?.apiScanned || candList.length;
+      funnelTierAdmitted = scanStats?.tierAdmitted || candList.length;
+
       let deployedSol = [...activePositionsByPool.values()]
         .flat()
         .reduce((s, p) => s + Number(p.principalValueSol || 0), 0);
@@ -2106,20 +2332,67 @@ export function createLiveDaemon({
       }
       const openedMintsThisCycle = new Set();
 
-      for (const cand of Array.isArray(candidates) ? candidates : []) {
+      for (const cand of candList) {
         const pool = String(cand?.pool || cand?.address || '').trim();
-        if (!pool || activePositionsByPool.has(pool) || inFlightPools.has(pool)) continue;
+        const pairLabel = `${cand?.symbolX || cand?.token_x?.symbol || pool.slice(0, 6)}/SOL`;
+        const candTier = cand?.assetTier || 'UNKNOWN';
+        if (!pool) continue;
+        if (activePositionsByPool.has(pool) || inFlightPools.has(pool)) {
+          funnelRows.push({
+            pool,
+            pair: pairLabel,
+            tier: candTier,
+            samples: 0,
+            minSamples: minSamplesCfg,
+            vr4: null,
+            efficiency: null,
+            toxicMarkoutBps: null,
+            netEvDailyPct: null,
+            status: 'ACTIVE',
+            rejectCode: null,
+            rejectReasonZh: '持仓监控中'
+          });
+          continue;
+        }
         const candMintX = String(cand?.mintX || cand?.token_x?.address || '').trim();
         if (isSafetyRejected({pool, mintX: candMintX})) {
           continue;
         }
         if (candMintX && (activeMintXs.has(candMintX) || inFlightMints.has(candMintX) || openedMintsThisCycle.has(candMintX))) {
+          funnelRows.push({
+            pool,
+            pair: pairLabel,
+            tier: candTier,
+            samples: 0,
+            minSamples: minSamplesCfg,
+            vr4: null,
+            efficiency: null,
+            toxicMarkoutBps: null,
+            netEvDailyPct: null,
+            status: 'REJECTED',
+            rejectCode: 'SKIPPED_DUPLICATE_MINT_X',
+            rejectReasonZh: translateRejectReasonZh('SKIPPED_DUPLICATE_MINT_X')
+          });
           continue;
         }
 
         if (effectiveDryRun) {
           const lastSimAt = dryRunSimulatedOpens.get(pool) ?? 0;
           if (lastSimAt > 0 && nowFn() - lastSimAt < dryRunSimCooldownMs) {
+            funnelRows.push({
+              pool,
+              pair: pairLabel,
+              tier: candTier,
+              samples: minSamplesCfg,
+              minSamples: minSamplesCfg,
+              vr4: null,
+              efficiency: null,
+              toxicMarkoutBps: null,
+              netEvDailyPct: null,
+              status: 'COOLDOWN',
+              rejectCode: 'DRY_RUN_COOLDOWN',
+              rejectReasonZh: translateRejectReasonZh('DRY_RUN_COOLDOWN')
+            });
             continue;
           }
         }
@@ -2146,10 +2419,53 @@ export function createLiveDaemon({
         const openRes = await withPoolLock(pool, async () => {
           const market = await resolveMarketSnapshot(pool, cand);
           if (!market) return null;
+          funnelOnchainProbed++;
           if (market.mintX && (activeMintXs.has(market.mintX) || inFlightMints.has(market.mintX) || openedMintsThisCycle.has(market.mintX))) {
+            funnelRows.push({
+              pool,
+              pair: pairLabel,
+              tier: candTier,
+              samples: 0,
+              minSamples: minSamplesCfg,
+              vr4: null,
+              efficiency: null,
+              toxicMarkoutBps: null,
+              netEvDailyPct: null,
+              status: 'REJECTED',
+              rejectCode: 'SKIPPED_DUPLICATE_MINT_X',
+              rejectReasonZh: translateRejectReasonZh('SKIPPED_DUPLICATE_MINT_X')
+            });
             return {status: 'SKIPPED_DUPLICATE_MINT_X', pool, mintX: market.mintX};
           }
           const decision = policy.evaluatePool({cand, market, position: null, allocSol: budget.approvedSol});
+          const feat = decision?.features ?? null;
+          const samples = Number(feat?.sampleCount ?? 0);
+          if (feat?.ready) funnelSeriesReady++;
+          if (decision.signal === DECISION_SIGNALS.OPEN_PURE_SOL_BID) funnelPositiveEv++;
+
+          funnelRows.push({
+            pool,
+            pair: pairLabel,
+            tier: decision?.assetTier || candTier,
+            samples,
+            minSamples: minSamplesCfg,
+            vr4: feat?.vr4 != null ? Number(feat.vr4.toFixed(3)) : null,
+            efficiency: feat?.efficiency != null ? Number(feat.efficiency.toFixed(3)) : null,
+            toxicMarkoutBps: Number.isFinite(Number(decision?.toxicFlow?.bidMarkoutBps))
+              ? Number(Number(decision.toxicFlow.bidMarkoutBps).toFixed(1))
+              : null,
+            netEvDailyPct: Number.isFinite(Number(decision?.ev?.netEvDailyPct))
+              ? Number(Number(decision.ev.netEvDailyPct).toFixed(3))
+              : null,
+            status: decision.signal === DECISION_SIGNALS.OPEN_PURE_SOL_BID
+              ? 'OPEN_SIGNAL'
+              : (decision.rejectCode === 'PRICE_SERIES_WARMING_UP' ? 'WARMING_UP' : 'REJECTED'),
+            rejectCode: decision.rejectCode ?? null,
+            rejectReasonZh: decision.signal === DECISION_SIGNALS.OPEN_PURE_SOL_BID
+              ? `正 EV 入场信号 (+${Number(decision.ev?.netEvDailyPct || 0).toFixed(2)}%/d)`
+              : translateRejectReasonZh(decision.rejectCode, decision.reason)
+          });
+
           if (decision.signal !== DECISION_SIGNALS.OPEN_PURE_SOL_BID || !decision.plan) {
             if (decision.rejectCode && PERMANENT_SAFETY_REJECT_CODES.has(decision.rejectCode)) {
               const exp = nowFn() + effSafetyRejectTtlMs;
@@ -2196,6 +2512,7 @@ export function createLiveDaemon({
               guard.recordTxSuccess();
               if (effectiveDryRun) {
                 dryRunSimulatedOpens.set(pool, nowFn());
+                if (receipt.status === 'DRY_RUN_SIMULATED') dryRunHealthState.simTxPassCount++;
               } else {
                 const actualPosRentSol = await resolveActualPositionRentSol(receipt.positionPubkey, receipt.signature ?? null);
                 const synthPos = {
@@ -2245,6 +2562,8 @@ export function createLiveDaemon({
                 entryMetaByPosition.set(receipt.positionPubkey, {
                   pool,
                   mintX: market.mintX,
+                  symbolX: cand?.symbolX || market?.symbolX || null,
+                  pair: cand?.symbolX ? `${cand.symbolX}/SOL` : (market?.symbolX ? `${market.symbolX}/SOL` : null),
                   allocatedSol: decision.plan.amountYSol,
                   modelExpectedDailyEvPct: decision.ev?.netEvDailyPct ?? null,
                   modelWidthBins: decision.plan.binCount,
@@ -2278,11 +2597,13 @@ export function createLiveDaemon({
                 `${modeTag} OPEN PURE SOL BID\nPool: ${cand.symbolX || pool} (${pool})\nPosition: ${receipt.positionPubkey}\nRange: [${decision.plan.lowerBinId}..${decision.plan.upperBinId}] (${decision.plan.binCount} bins)\nSize: ${decision.plan.amountYSol.toFixed(4)} SOL | Model EV: +${Number(decision.ev?.netEvDailyPct || 0).toFixed(2)}%/d`
               );
             } else {
+              if (effectiveDryRun) dryRunHealthState.simTxFailCount++;
               await guard.recordTxFailure(new Error(`OPEN_STATUS_${receipt.status}`), {pool});
             }
 
             return receipt;
           } catch (err) {
+            if (effectiveDryRun) dryRunHealthState.simTxFailCount++;
             await guard.recordTxFailure(err, {action: 'OPEN_PURE_SOL_BID', pool});
             return {status: 'ERROR', pool, error: sanitize(err?.message || String(err))};
           }
@@ -2303,16 +2624,32 @@ export function createLiveDaemon({
           break;
         }
       }
+
+      const topRows = funnelRows.slice(0, 12);
+      lastCandidateFunnel = {
+        updatedAtMs: nowFn(),
+        stages: {
+          apiScanned: funnelApiScanned,
+          tierAdmitted: funnelTierAdmitted,
+          probed: funnelOnchainProbed,
+          onchainProbed: funnelOnchainProbed,
+          seriesReady: funnelSeriesReady,
+          positiveEv: funnelPositiveEv
+        },
+        candidates: topRows,
+        topCandidates: topRows
+      };
     }
 
     // Ensure any newly opened positions are subscribed on WS
     await syncWsSubscriptions();
+    await writeLiveStatus();
 
     return {
       cycle: cycleCount,
       ok: true,
-      mode: effectiveArmed ? 'LIVE' : 'DRY_RUN',
-      wallet: resolvedWallet,
+      mode: getMode(),
+      wallet: activeWallet,
       slot: snapshot.slot,
       totalNavSol: snapshot.totalNavSol,
       spendableLiquidSol: snapshot.spendableLiquidSol,
@@ -2325,9 +2662,714 @@ export function createLiveDaemon({
       wsolUnwrapResult,
       positionActions,
       openActions,
+      candidateFunnel: lastCandidateFunnel,
+      rpcQuota: quotaTracker.getSnapshot(),
       elapsedMs: nowFn() - cycleStartMs,
       riskStatus: guard.getStatus()
     };
+  }
+
+  function buildDryRunHealth() {
+    const nowMs = nowFn();
+    const curMode = getMode();
+    const activeTimer = curMode !== 'STANDBY_UNCONFIGURED' && curMode !== 'PAUSED';
+    const continuousUptimeMs = activeTimer ? Math.max(0, nowMs - dryRunHealthState.startedAtMs) : 0;
+    const qualifiedForLiveArm = Boolean(
+      activeTimer &&
+      activeWallet &&
+      activeKeypair &&
+      activeRpcUrl &&
+      !guard.isKillSwitchActive() &&
+      dryRunHealthState.simTxFailCount === 0 &&
+      continuousUptimeMs >= 2 * 3600 * 1000
+    );
+    return {
+      startedAtMs: dryRunHealthState.startedAtMs,
+      continuousUptimeMs,
+      simTxPassCount: dryRunHealthState.simTxPassCount,
+      simTxFailCount: dryRunHealthState.simTxFailCount,
+      wsReconnects: dryRunHealthState.wsReconnects,
+      qualifiedForLiveArm
+    };
+  }
+
+  function buildLiveStatusSnapshot() {
+    const nowMs = nowFn();
+    const activePosFlat = [...activePositionsByPool.values()].flat().map(p => {
+      const meta = entryMetaByPosition.get(p.address);
+      const symbolX = meta?.symbolX || p.symbolX || (p.mintX ? p.mintX.slice(0, 4).toUpperCase() : 'TOKEN');
+      const pair = meta?.pair || p.pair || `${symbolX}/SOL`;
+      return {
+        address: p.address,
+        positionPubkey: p.address,
+        pool: p.pool,
+        mintX: p.mintX,
+        symbolX,
+        pair,
+        lowerBinId: p.lowerBinId,
+        upperBinId: p.upperBinId,
+        activeId: p.activeId,
+        binStep: p.binStep,
+        amountX: Number(p.amountX || 0),
+        amountY: Number(p.amountY || 0),
+        feeX: Number(p.feeX || 0),
+        feeY: Number(p.feeY || 0),
+        principalValueSol: Number(p.principalValueSol || 0),
+        unclaimedFeeValueSol: Number(p.unclaimedFeeValueSol || 0),
+        rentSol: Number(p.rentSol || 0),
+        allocatedSol: Number(meta?.allocatedSol ?? p.allocatedSol ?? p.principalValueSol ?? 0),
+        modelExpectedDailyEvPct: meta?.modelExpectedDailyEvPct ?? p.modelExpectedDailyEvPct ?? null,
+        inRange: Boolean(p.inRange),
+        belowRange: Boolean(p.belowRange),
+        aboveRange: Boolean(p.aboveRange),
+        touchedRange: Boolean(p.touchedRange || meta?.touchedRange)
+      };
+    });
+
+    const positionsPrincipalSol = activePosFlat.reduce((s, p) => s + p.principalValueSol, 0);
+    const positionsUnclaimedFeeSol = activePosFlat.reduce((s, p) => s + p.unclaimedFeeValueSol, 0);
+    const positionsRentSol = activePosFlat.reduce((s, p) => s + p.rentSol, 0);
+    const residualTokensSol = (lastSnapshot?.residualTokens ?? []).reduce((s, t) => s + Number(t.valueSol || 0), 0);
+
+    const effectiveCfg = activeRuntimeConfig ?? {
+      rpcUrl: activeRpcUrl,
+      wsUrl: activeWsUrl || '',
+      walletPubkey: activeWallet || '',
+      keypairPath: activeKeypair ? join(resolvedDataDir, 'wallet-keypair.json') : '',
+      jupiterApiBase: activeJupiterApiBase,
+      jupiterApiKey: activeJupiterApiKey || '',
+      telegramBotToken: activeTelegramBotToken || '',
+      telegramChatId: activeTelegramChatId || '',
+      dryRun: effectiveDryRun,
+      liveTradingArmed: effectiveArmed,
+      paused: isPaused,
+      riskCaps: {
+        maxTotalDeploySol: guard.config.maxTotalDeploySol,
+        maxSolPerPosition: guard.config.maxSolPerPosition,
+        maxConcurrentPositions: guard.config.maxConcurrentPositions,
+        maxDailyDrawdownPct: guard.config.maxDailyDrawdownPct
+      },
+      zanMonthlyCreditLimit: quotaTracker.getSnapshot(nowMs).monthlyCreditLimit,
+      zanDailyCreditBudget: quotaTracker.getSnapshot(nowMs).dailyCreditBudget,
+      pauseShadowArenaWhenLiveRunning: activePauseShadowArena,
+      maxCandidatesWhenIdle: activeMaxCandidatesWhenIdle
+    };
+
+    const wsConnected = !wsInstance
+      ? false
+      : (typeof wsInstance.isConnected === 'function' ? Boolean(wsInstance.isConnected()) : true);
+    const wsConnecting = !wsInstance
+      ? false
+      : (typeof wsInstance.isConnecting === 'function' ? Boolean(wsInstance.isConnecting()) : false);
+    const effWsUrl = activeWsUrl || (activeRpcUrl ? (() => { try { return deriveWsUrlFromRpc(activeRpcUrl); } catch { return ''; } })() : '');
+
+    return {
+      schemaVersion: 1,
+      mode: getMode(),
+      daemonPid: process.pid,
+      updatedAtMs: nowMs,
+      cycleCount,
+      slot: lastSnapshot?.slot ?? 0,
+      navBreakdown: {
+        totalNavSol: lastSnapshot?.totalNavSol ?? null,
+        nativeSol: lastSnapshot?.nativeSol ?? null,
+        wsolSol: lastSnapshot?.wsolSol ?? null,
+        spendableLiquidSol: lastSnapshot?.spendableLiquidSol ?? null,
+        positionsPrincipalSol: Number(positionsPrincipalSol.toFixed(8)),
+        positionsUnclaimedFeeSol: Number(positionsUnclaimedFeeSol.toFixed(8)),
+        positionsRentSol: Number(positionsRentSol.toFixed(8)),
+        residualTokensSol: Number(residualTokensSol.toFixed(8))
+      },
+      activePositions: activePosFlat,
+      candidateFunnel: lastCandidateFunnel,
+      riskStatus: guard.getStatus(),
+      dryRunHealth: buildDryRunHealth(),
+      rpcQuota: quotaTracker.getSnapshot(nowMs),
+      wsStatus: {
+        connected: wsConnected,
+        connecting: wsConnecting,
+        subscribedPools: [...wsSubscriptions.keys()],
+        wsUrlMasked: maskRpcUrlForDisplay(effWsUrl)
+      },
+      walletPubkey: activeWallet || '',
+      ownerPhantomPubkey: cachedWithdrawLock?.ownerPhantomPubkey || null,
+      withdrawAddressLocked: Boolean(cachedWithdrawLock?.locked && cachedWithdrawLock?.ownerPhantomPubkey),
+      configSummary: maskRuntimeConfig(effectiveCfg, {withdrawLock: cachedWithdrawLock}),
+      lastError: lastCycleError
+    };
+  }
+
+  async function writeLiveStatus() {
+    try {
+      const snap = buildLiveStatusSnapshot();
+      await writeFileAtomic0600(resolvedStatusPath, JSON.stringify(snap, null, 2) + '\n');
+      return snap;
+    } catch (err) {
+      safeLog('WARN', `Failed to write live-status.json: ${err?.message || err}`);
+      return null;
+    }
+  }
+
+  async function drainInFlightCycle() {
+    if (cycleInFlight) {
+      await cycleInFlight.catch(() => {});
+    }
+    if (inFlightTasks.size > 0) {
+      await Promise.allSettled([...inFlightTasks]);
+    }
+  }
+
+  async function rebuildLiveClients({recreateWs = false} = {}) {
+    extraSecrets = collectExtraSecrets();
+    if (!telegram) {
+      tg = createTelegramNotifier({
+        botToken: activeTelegramBotToken,
+        chatId: activeTelegramChatId,
+        fetcher,
+        extraSecrets
+      });
+    }
+    if (!reconciler) {
+      chainReconciler = buildChainReconciler();
+    }
+    if (!txExecutor) {
+      executor = buildExecutor();
+    }
+    if (!liquidator) {
+      jupLiquidator = buildLiquidator(executor);
+    }
+    if (!reconciler && !txExecutor && !rpcCall && activeRpcUrl) {
+      txDeltaRpcCall = createJsonRpcCaller({rpcUrl: activeRpcUrl, fetcher, onRpcCall: onRpcCallMetric});
+    }
+    if (!marketFetcher) {
+      directMarketFetcher = null;
+    }
+    if (recreateWs && !wsSubscriber && wsInstance) {
+      try { await wsInstance.close(); } catch {}
+      wsInstance = null;
+      wsSubscriptions.clear();
+      if (activeRpcUrl && activePositionsByPool.size > 0) {
+        await syncWsSubscriptions().catch(() => {});
+      }
+    }
+  }
+
+  let controlMutationChain = Promise.resolve();
+  let controlMutationActive = false;
+  const MAX_CONTROL_LINE_BYTES = 256 * 1024;
+
+  function enqueueControlMutation(fn) {
+    const run = controlMutationChain.then(async () => {
+      controlMutationActive = true;
+      try {
+        return await fn();
+      } finally {
+        controlMutationActive = false;
+      }
+    }, async () => {
+      controlMutationActive = true;
+      try {
+        return await fn();
+      } finally {
+        controlMutationActive = false;
+      }
+    });
+    controlMutationChain = run.catch(() => {});
+    return run;
+  }
+
+  async function handleControlCommand(req) {
+    const cmd = String(req?.cmd || '').trim().toUpperCase();
+    if (cmd === 'PING' || cmd === 'GET_STATUS') {
+      return executeControlCommand(req);
+    }
+    return enqueueControlMutation(() => executeControlCommand(req));
+  }
+
+  async function executeControlCommand(req) {
+    const id = req?.id ?? null;
+    const cmd = String(req?.cmd || '').trim().toUpperCase();
+    const payload = req?.payload && typeof req.payload === 'object' ? req.payload : {};
+
+    try {
+      if (cmd === 'PING') {
+        return {id, ok: true, cmd, pong: true, pid: process.pid, mode: getMode(), tsMs: nowFn()};
+      }
+
+      if (cmd === 'GET_STATUS') {
+        try { cachedWithdrawLock = await readWithdrawLock(resolvedDataDir); } catch {}
+        const status = buildLiveStatusSnapshot();
+        return {id, ok: true, cmd, status};
+      }
+
+      if (cmd === 'RELOAD_CONFIG') {
+        await drainInFlightCycle();
+        const prevMode = getMode();
+        const cfg = await loadRuntimeConfig(resolvedDataDir);
+        activeRuntimeConfig = cfg;
+        try { cachedWithdrawLock = await readWithdrawLock(resolvedDataDir); } catch {}
+
+        const rpcChanged = Boolean(cfg.rpcUrl && cfg.rpcUrl !== activeRpcUrl);
+        const wsChanged = Boolean(cfg.wsUrl && cfg.wsUrl !== activeWsUrl);
+        if (cfg.rpcUrl) activeRpcUrl = cfg.rpcUrl;
+        if (cfg.wsUrl) activeWsUrl = cfg.wsUrl;
+        else if (rpcChanged && activeRpcUrl) activeWsUrl = deriveWsUrlFromRpc(activeRpcUrl);
+        if (cfg.jupiterApiBase) activeJupiterApiBase = cfg.jupiterApiBase;
+        if (cfg.jupiterApiKey !== undefined) activeJupiterApiKey = cfg.jupiterApiKey;
+        if (cfg.telegramBotToken !== undefined) activeTelegramBotToken = cfg.telegramBotToken;
+        if (cfg.telegramChatId !== undefined) activeTelegramChatId = cfg.telegramChatId;
+        if (cfg.walletPubkey) activeWallet = cfg.walletPubkey;
+        if (cfg.keypairPath) {
+          try {
+            activeKeypair = await loadWalletKeypair({keypairPath: cfg.keypairPath});
+            activeWallet = activeKeypair.publicKey.toBase58();
+          } catch (err) {
+            safeLog('WARN', `RELOAD_CONFIG could not load keypair: ${err?.message || err}`);
+          }
+        }
+        activeMaxCandidatesWhenIdle = cfg.maxCandidatesWhenIdle ?? activeMaxCandidatesWhenIdle;
+        activePauseShadowArena = cfg.pauseShadowArenaWhenLiveRunning !== false;
+        quotaTracker.updateLimits({
+          monthlyCreditLimit: cfg.zanMonthlyCreditLimit,
+          dailyCreditBudget: cfg.zanDailyCreditBudget
+        });
+
+        if (cfg.dryRun !== false || !cfg.liveTradingArmed) {
+          effectiveDryRun = true;
+          effectiveArmed = false;
+        }
+        if (cfg.paused !== undefined) {
+          isPaused = Boolean(cfg.paused);
+        }
+
+        if (!riskGuard) {
+          resolvedRiskCfg = resolveRiskConfigFromEnv(process.env, cfg.riskCaps);
+          if (typeof guard.updateConfig === 'function') {
+            guard.updateConfig(cfg.riskCaps);
+          } else {
+            guard = buildRiskGuard(cfg.riskCaps);
+            await guard.init();
+          }
+        }
+        await rebuildLiveClients({recreateWs: rpcChanged || wsChanged});
+        if (prevMode === 'STANDBY_UNCONFIGURED' && getMode() !== 'STANDBY_UNCONFIGURED') {
+          dryRunHealthState.startedAtMs = nowFn();
+          dryRunHealthState.simTxPassCount = 0;
+          dryRunHealthState.simTxFailCount = 0;
+          dryRunHealthState.wsReconnects = 0;
+        }
+        const status = await writeLiveStatus();
+        return {id, ok: true, cmd, mode: getMode(), configSummary: status?.configSummary ?? null};
+      }
+
+      if (cmd === 'SET_MODE') {
+        await drainInFlightCycle();
+        const target = String(payload.mode || '').trim().toUpperCase();
+        if (!['PAUSED', 'DRY_RUN', 'LIVE'].includes(target)) {
+          return {id, ok: false, cmd, error: 'INVALID_TARGET_MODE', statusCode: 400};
+        }
+
+        if (target === 'PAUSED') {
+          isPaused = true;
+          effectiveDryRun = true;
+          effectiveArmed = false;
+          await rebuildLiveClients();
+          activeRuntimeConfig = await saveRuntimeConfig(resolvedDataDir, {paused: true, dryRun: true, liveTradingArmed: false}).catch(() => activeRuntimeConfig);
+          const status = await writeLiveStatus();
+          return {id, ok: true, cmd, mode: getMode(), status};
+        }
+
+        if (target === 'DRY_RUN') {
+          const prevMode = getMode();
+          isPaused = false;
+          effectiveDryRun = true;
+          effectiveArmed = false;
+          if (prevMode !== 'DRY_RUN') {
+            dryRunHealthState.startedAtMs = nowFn();
+          }
+          await rebuildLiveClients();
+          activeRuntimeConfig = await saveRuntimeConfig(resolvedDataDir, {paused: false, dryRun: true, liveTradingArmed: false}).catch(() => activeRuntimeConfig);
+          const status = await writeLiveStatus();
+          return {id, ok: true, cmd, mode: getMode(), status};
+        }
+
+        // target === 'LIVE': enforce all preflight gates
+        if (payload.confirmPhrase !== 'ARM LIVE SOL') {
+          return {id, ok: false, cmd, error: 'CONFIRM_PHRASE_REQUIRED', statusCode: 400};
+        }
+        if (!activeKeypair) {
+          // Try loading from runtime-config keypairPath or default wallet-keypair.json
+          const cfg = await loadRuntimeConfig(resolvedDataDir).catch(() => null);
+          const kpPath = cfg?.keypairPath || join(resolvedDataDir, 'wallet-keypair.json');
+          try {
+            activeKeypair = await loadWalletKeypair({keypairPath: kpPath});
+            activeWallet = activeKeypair.publicKey.toBase58();
+          } catch {
+            return {id, ok: false, cmd, error: 'LIVE_PREFLIGHT_KEYPAIR_MISSING', statusCode: 400};
+          }
+        }
+        if (!activeRpcUrl && !reconciler) {
+          return {id, ok: false, cmd, error: 'LIVE_PREFLIGHT_RPC_MISSING', statusCode: 400};
+        }
+        await guard.init();
+        if (guard.isKillSwitchActive()) {
+          return {id, ok: false, cmd, error: 'LIVE_PREFLIGHT_KILLSWITCH_ACTIVE', statusCode: 409};
+        }
+        let nativeSolCheck = Number(lastSnapshot?.nativeSol ?? 0);
+        if (chainReconciler && activeWallet) {
+          try {
+            const freshSnap = await chainReconciler.reconcileWallet(activeWallet, {
+              knownPoolByMint: buildKnownPoolByMint(),
+              includeV1Positions: false
+            });
+            if (freshSnap) {
+              lastSnapshot = freshSnap;
+              nativeSolCheck = Number(freshSnap.nativeSol ?? 0);
+            }
+          } catch (err) {
+            return {id, ok: false, cmd, error: `LIVE_PREFLIGHT_RPC_ERROR:${sanitize(err?.message || err)}`, statusCode: 502};
+          }
+        }
+        if (nativeSolCheck < 0.19) {
+          return {
+            id,
+            ok: false,
+            cmd,
+            error: 'LIVE_PREFLIGHT_INSUFFICIENT_NATIVE_SOL',
+            nativeSol: nativeSolCheck,
+            requiredNativeSol: 0.19,
+            statusCode: 400
+          };
+        }
+
+        isPaused = false;
+        effectiveDryRun = false;
+        effectiveArmed = true;
+        await rebuildLiveClients();
+        activeRuntimeConfig = await saveRuntimeConfig(resolvedDataDir, {paused: false, dryRun: false, liveTradingArmed: true}).catch(() => activeRuntimeConfig);
+        await tg.send(`[LIVE] Operator ARMED LIVE SOL execution mode.\nWallet: ${activeWallet}\nNative SOL: ${nativeSolCheck.toFixed(4)} SOL`);
+        const status = await writeLiveStatus();
+        return {id, ok: true, cmd, mode: getMode(), status};
+      }
+
+      if (cmd === 'EMERGENCY_FLATTEN') {
+        await drainInFlightCycle();
+        const execute = Boolean(payload.execute);
+        const reason = sanitize(payload.reason || (execute ? 'OPERATOR_EMERGENCY_FLATTEN' : 'OPERATOR_FLATTEN_PREVIEW'));
+        const preNavSol = lastSnapshot?.totalNavSol ?? null;
+        if (execute) {
+          effectiveDryRun = true;
+          effectiveArmed = false;
+          isPaused = true;
+          await rebuildLiveClients();
+          activeRuntimeConfig = await saveRuntimeConfig(resolvedDataDir, {paused: true, dryRun: true, liveTradingArmed: false}).catch(() => activeRuntimeConfig);
+        }
+        const res = await flattenFn({
+          reason,
+          forceExecute: execute,
+          forceDryRun: !execute,
+          currentNavSol: preNavSol
+        });
+        if (execute) {
+          // Immediately refresh live chain snapshot & activePositionsByPool after flatten
+          if (chainReconciler && activeWallet) {
+            try {
+              const postSnap = await chainReconciler.reconcileWallet(activeWallet, {
+                knownPoolByMint: buildKnownPoolByMint(),
+                includeV1Positions: true
+              });
+              if (postSnap) {
+                lastSnapshot = postSnap;
+                const postRestored = restoreExecutorStateFromSnapshot(postSnap);
+                activePositionsByPool.clear();
+                for (const [pool, list] of postRestored.activePositionsByPool.entries()) {
+                  activePositionsByPool.set(pool, list.filter(p => p.quoteIsSol !== false));
+                }
+              }
+            } catch {
+              // Keep existing snapshot if post-flatten reconcile fails
+            }
+          }
+          await recordLedger({
+            event: 'OPERATOR_EMERGENCY_FLATTEN',
+            trigger: reason,
+            pool: null,
+            positionPubkey: null,
+            dryRun: Boolean(res?.dryRun ?? false),
+            broadcasted: Boolean(res?.broadcasted ?? true),
+            navBeforeSol: preNavSol ?? res?.initialNavSol ?? null,
+            navAfterSol: res?.finalNavSol ?? lastSnapshot?.totalNavSol ?? null,
+            allFlattenedOk: res?.allFlattenedOk ?? null,
+            status: res?.allFlattenedOk === false ? 'PARTIAL_OR_FAILED' : (res?.mode || 'EXECUTED'),
+            summary: res?.summary ?? null
+          });
+          await tg.send(`[OPERATOR] Emergency flatten executed (${reason}). allFlattenedOk=${res?.allFlattenedOk}. Mode disarmed to PAUSED.`);
+        }
+        await writeLiveStatus();
+        return {id, ok: true, cmd, execute, result: res};
+      }
+
+      if (cmd === 'RESET_BREAKERS') {
+        await drainInFlightCycle();
+        const clearKillSwitch = Boolean(payload.clearKillSwitch);
+        const clearTxFailures = Boolean(payload.clearTxFailures);
+        const clearRpcDisconnect = Boolean(payload.clearRpcDisconnect);
+        const operatorReason = sanitize(payload.operatorReason || 'OPERATOR_RESET');
+        let activeCount = [...activePositionsByPool.values()].reduce((s, l) => s + l.length, 0);
+        let liveNavForReanchor = Number(lastSnapshot?.totalNavSol) > 0 ? Number(lastSnapshot.totalNavSol) : null;
+        if (clearKillSwitch && chainReconciler && activeWallet) {
+          try {
+            const freshSnap = await chainReconciler.reconcileWallet(activeWallet, {
+              knownPoolByMint: buildKnownPoolByMint(),
+              includeV1Positions: true
+            });
+            if (freshSnap) {
+              lastSnapshot = freshSnap;
+              const liveRestored = restoreExecutorStateFromSnapshot(freshSnap);
+              activePositionsByPool.clear();
+              for (const [pool, list] of liveRestored.activePositionsByPool.entries()) {
+                activePositionsByPool.set(pool, list.filter(p => p.quoteIsSol !== false));
+              }
+              activeCount = Array.isArray(freshSnap.positions) ? freshSnap.positions.length : 0;
+              if (Number(freshSnap.totalNavSol) > 0) {
+                liveNavForReanchor = Number(freshSnap.totalNavSol);
+              }
+            }
+          } catch (err) {
+            return {
+              id,
+              ok: false,
+              cmd,
+              error: `ONCHAIN_VERIFY_FAILED:${sanitize(err?.message || err)}`,
+              statusCode: 502
+            };
+          }
+        }
+        if (clearKillSwitch && activeCount > 0) {
+          return {
+            id,
+            ok: false,
+            cmd,
+            error: 'RESET_KILLSWITCH_REQUIRES_ZERO_POSITIONS',
+            activePositionsCount: activeCount,
+            statusCode: 409
+          };
+        }
+        const reanchorDailyNavSol = clearKillSwitch ? liveNavForReanchor : null;
+        const resetRes = await guard.resetCircuitBreakers({
+          clearKillSwitch,
+          reanchorDailyNavSol,
+          clearTxFailures,
+          clearRpcDisconnect,
+          operatorReason
+        });
+        await recordLedger({
+          event: 'CIRCUIT_BREAKERS_RESET',
+          trigger: operatorReason,
+          pool: null,
+          positionPubkey: null,
+          reanchoredDailyNavSol: resetRes.reanchoredDailyNavSol,
+          clearedKillSwitch: resetRes.clearedKillSwitch,
+          clearedTxFailures: resetRes.clearedTxFailures,
+          clearedRpcDisconnect: resetRes.clearedRpcDisconnect,
+          status: 'RESET'
+        });
+        await writeLiveStatus();
+        return {id, ok: true, cmd, result: resetRes};
+      }
+
+      if (cmd === 'WALLET_INIT') {
+        await drainInFlightCycle();
+        const prevMode = getMode();
+        const initRes = await initIsolatedHotWallet(resolvedDataDir);
+        activeKeypair = await loadWalletKeypair({keypairPath: initRes.keypairPath});
+        activeWallet = initRes.walletPubkey;
+        effectiveDryRun = true;
+        effectiveArmed = false;
+        activeRuntimeConfig = await loadRuntimeConfig(resolvedDataDir);
+        await rebuildLiveClients();
+        if (prevMode === 'STANDBY_UNCONFIGURED' && getMode() !== 'STANDBY_UNCONFIGURED') {
+          dryRunHealthState.startedAtMs = nowFn();
+          dryRunHealthState.simTxPassCount = 0;
+          dryRunHealthState.simTxFailCount = 0;
+          dryRunHealthState.wsReconnects = 0;
+        }
+        await writeLiveStatus();
+        return {id, ok: true, cmd, walletPubkey: initRes.walletPubkey, keypairPath: initRes.keypairPath};
+      }
+
+      if (cmd === 'WALLET_WITHDRAW') {
+        await drainInFlightCycle();
+        if (getMode() === 'LIVE') {
+          return {id, ok: false, cmd, error: 'WITHDRAW_FORBIDDEN_IN_LIVE_MODE', statusCode: 409};
+        }
+        if (chainReconciler && activeWallet) {
+          try {
+            const freshSnap = await chainReconciler.reconcileWallet(activeWallet, {
+              knownPoolByMint: buildKnownPoolByMint(),
+              includeV1Positions: true
+            });
+            if (freshSnap) {
+              lastSnapshot = freshSnap;
+              const liveCount = Array.isArray(freshSnap.positions) ? freshSnap.positions.length : 0;
+              if (liveCount > 0) {
+                return {id, ok: false, cmd, error: 'WITHDRAW_REQUIRES_ZERO_ACTIVE_POSITIONS', activePositionsCount: liveCount, statusCode: 409};
+              }
+            }
+          } catch (err) {
+            return {id, ok: false, cmd, error: `ONCHAIN_VERIFY_FAILED:${sanitize(err?.message || err)}`, statusCode: 502};
+          }
+        } else {
+          const activeCount = [...activePositionsByPool.values()].reduce((s, l) => s + l.length, 0);
+          if (activeCount > 0) {
+            return {id, ok: false, cmd, error: 'WITHDRAW_REQUIRES_ZERO_ACTIVE_POSITIONS', activePositionsCount: activeCount, statusCode: 409};
+          }
+        }
+        const execute = Boolean(payload.execute);
+        const wRes = await executePureSolWithdrawal({
+          rpcUrl: activeRpcUrl,
+          dataDir: resolvedDataDir,
+          walletKeypair: activeKeypair,
+          destinationPubkey: payload.destinationPubkey,
+          amountSol: payload.amountSol ?? null,
+          execute,
+          callRpc: rpcCall ?? txDeltaRpcCall,
+          txExecutor: txExecutor ?? null,
+          fetcher,
+          onRpcCall: onRpcCallMetric
+        });
+        if (execute && wRes.ok) {
+          let postNavSol = Number.isFinite(Number(wRes.postWithdrawEstimatedSol))
+            ? Number(wRes.postWithdrawEstimatedSol)
+            : Math.max(0, Number(lastSnapshot?.totalNavSol || 0) - Number(wRes.transferSol || 0));
+          if (chainReconciler && activeWallet) {
+            try {
+              const postSnap = await chainReconciler.reconcileWallet(activeWallet, {
+                knownPoolByMint: buildKnownPoolByMint(),
+                minContextSlot: Number(wRes.slot) || 0,
+                includeV1Positions: false
+              });
+              if (postSnap && Number.isFinite(Number(postSnap.totalNavSol))) {
+                const slotFresh = Number(wRes.slot) > 0 && Number(postSnap.slot) >= Number(wRes.slot);
+                const navConsistent = Number(postSnap.totalNavSol) <= postNavSol + 0.01;
+                if (slotFresh || navConsistent) {
+                  lastSnapshot = postSnap;
+                  postNavSol = Number(postSnap.totalNavSol);
+                }
+              }
+            } catch {
+              // Fall back to estimated post-withdrawal NAV so re-anchoring still prevents false 3% kill-switch
+            }
+          }
+          if (typeof guard.reanchorDailyNav === 'function') {
+            await guard.reanchorDailyNav(postNavSol).catch(() => {});
+          }
+          await recordLedger({
+            event: 'WALLET_WITHDRAWAL',
+            source: 'OPERATOR',
+            pool: null,
+            positionPubkey: null,
+            destinationPubkey: wRes.destinationPubkey,
+            transferSol: wRes.transferSol,
+            reanchoredNavSol: postNavSol,
+            signature: wRes.signature ?? null,
+            status: wRes.status
+          });
+          await tg.send(`[WITHDRAW] Sent ${wRes.transferSol.toFixed(6)} SOL to locked Phantom owner ${wRes.destinationPubkey}\nPost-NAV re-anchored: ${postNavSol.toFixed(6)} SOL\nSig: ${wRes.signature || 'N/A'}`);
+          await writeLiveStatus();
+        }
+        if (!wRes.ok) {
+          return {
+            id,
+            ok: false,
+            cmd,
+            error: wRes.error || wRes.status || 'WITHDRAW_FAILED',
+            statusCode: wRes.statusCode || 422,
+            result: wRes
+          };
+        }
+        return {id, ok: true, cmd, result: wRes};
+      }
+
+      return {id, ok: false, cmd, error: `UNKNOWN_CONTROL_COMMAND:${cmd}`, statusCode: 400};
+    } catch (err) {
+      return {
+        id,
+        ok: false,
+        cmd,
+        error: sanitize(err?.message || String(err)),
+        code: err?.code || null,
+        statusCode: err?.statusCode || 500
+      };
+    }
+  }
+
+  async function startControlServer() {
+    if (controlServer) return resolvedControlSocketPath;
+    await mkdir(dirname(resolvedControlSocketPath), {recursive: true, mode: 0o700});
+    if (process.platform !== 'win32') {
+      await chmod(dirname(resolvedControlSocketPath), 0o700).catch(() => {});
+    }
+    await unlink(resolvedControlSocketPath).catch(() => {});
+
+    controlServer = createServer(socket => {
+      let buf = '';
+      socket.on('data', chunk => {
+        buf += chunk.toString('utf8');
+        if (Buffer.byteLength(buf, 'utf8') > MAX_CONTROL_LINE_BYTES) {
+          if (!socket.destroyed) {
+            socket.write(JSON.stringify({id: null, ok: false, error: 'CONTROL_PAYLOAD_TOO_LARGE', statusCode: 413}) + '\n');
+          }
+          buf = '';
+          socket.destroy();
+          return;
+        }
+        let nl = buf.indexOf('\n');
+        while (nl >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) {
+            Promise.resolve()
+              .then(() => JSON.parse(line))
+              .then(req => handleControlCommand(req))
+              .catch(err => ({id: null, ok: false, error: `BAD_CONTROL_REQUEST:${sanitize(err?.message || err)}`, statusCode: 400}))
+              .then(resp => {
+                if (!socket.destroyed) {
+                  socket.write(JSON.stringify(resp) + '\n');
+                }
+              });
+          }
+          nl = buf.indexOf('\n');
+        }
+      });
+      socket.on('error', () => {});
+    });
+
+    await new Promise((resolvePromise, rejectPromise) => {
+      controlServer.once('error', rejectPromise);
+      controlServer.listen(resolvedControlSocketPath, () => {
+        controlServer.off('error', rejectPromise);
+        resolvePromise();
+      });
+    });
+    if (process.platform !== 'win32') {
+      await chmod(resolvedControlSocketPath, 0o600).catch(() => {});
+    }
+    return resolvedControlSocketPath;
+  }
+
+  async function stopControlServer() {
+    if (!controlServer) return;
+    const srv = controlServer;
+    controlServer = null;
+    await new Promise(resolvePromise => {
+      try {
+        srv.close(() => resolvePromise());
+      } catch {
+        resolvePromise();
+      }
+    });
+    await unlink(resolvedControlSocketPath).catch(() => {});
   }
 
   async function start() {
@@ -2336,9 +3378,21 @@ export function createLiveDaemon({
     stopping = false;
     await initEntryMeta();
     await guard.init();
-    const modeTag = effectiveDryRun ? '[DRY-RUN]' : '[LIVE]';
+    if (!quotaLoaded) {
+      quotaLoaded = true;
+      await quotaTracker.load();
+    }
+    try { cachedWithdrawLock = await readWithdrawLock(resolvedDataDir); } catch {}
+    if (enableControlSocket !== false) {
+      try {
+        await startControlServer();
+      } catch (err) {
+        safeLog('WARN', `Control socket failed to start: ${err?.message || err}`);
+      }
+    }
+    const modeTag = `[${getMode()}]`;
     await tg.send(
-      `${modeTag} Live Pure-SOL Positive-EV Daemon STARTED\nWallet: ${resolvedWallet}\nHeartbeat: ${heartbeatMs}ms | Caps: ${guard.config.maxSolPerPosition} SOL/pos, ${guard.config.maxTotalDeploySol} SOL total, ${guard.config.maxConcurrentPositions} pos, ${guard.config.maxDailyDrawdownPct}% max DD`
+      `${modeTag} Live Pure-SOL Positive-EV Daemon STARTED\nWallet: ${activeWallet || 'UNCONFIGURED'}\nHeartbeat: ${heartbeatMs}ms | Caps: ${guard.config.maxSolPerPosition} SOL/pos, ${guard.config.maxTotalDeploySol} SOL total, ${guard.config.maxConcurrentPositions} pos, ${guard.config.maxDailyDrawdownPct}% max DD`
     );
 
     await runHeartbeatCycle();
@@ -2375,21 +3429,27 @@ export function createLiveDaemon({
       ]);
       if (timer) clearTimeout(timer);
     }
+    await stopControlServer();
     if (wsInstance && typeof wsInstance.close === 'function') {
       await wsInstance.close();
     }
     wsSubscriptions.clear();
+    await quotaTracker.flush().catch(() => {});
   }
 
   return {
-    wallet: resolvedWallet,
-    dryRun: effectiveDryRun,
-    liveTradingArmed: effectiveArmed,
+    get wallet() { return activeWallet; },
+    get dryRun() { return effectiveDryRun; },
+    get liveTradingArmed() { return effectiveArmed; },
+    get mode() { return getMode(); },
     ledgerPath: resolvedLedgerPath,
     entryMetaPath: resolvedEntryMetaPath,
-    riskGuard: guard,
+    statusPath: resolvedStatusPath,
+    controlSocketPath: resolvedControlSocketPath,
+    get riskGuard() { return guard; },
     policyEngine: policy,
-    telegram: tg,
+    get telegram() { return tg; },
+    rpcQuotaTracker: quotaTracker,
     inFlightPools,
     inFlightMints,
     quarantinedResidualMints,
@@ -2402,12 +3462,18 @@ export function createLiveDaemon({
     runHeartbeatCycle,
     handleWsLbPairUpdate,
     syncWsSubscriptions,
+    handleControlCommand,
+    startControlServer,
+    stopControlServer,
+    buildLiveStatusSnapshot,
+    writeLiveStatus,
     start,
     stop,
     getState: () => ({
       running,
+      mode: getMode(),
       cycleCount,
-      wallet: resolvedWallet,
+      wallet: activeWallet,
       dryRun: effectiveDryRun,
       liveTradingArmed: effectiveArmed,
       lastSlot: lastSnapshot?.slot ?? 0,
@@ -2417,6 +3483,9 @@ export function createLiveDaemon({
       inFlightPools: [...inFlightPools],
       inFlightMints: [...inFlightMints],
       riskStatus: guard.getStatus(),
+      rpcQuota: quotaTracker.getSnapshot(),
+      dryRunHealth: buildDryRunHealth(),
+      candidateFunnel: lastCandidateFunnel,
       telegramStats: tg.getStats()
     })
   };
@@ -2454,32 +3523,63 @@ async function main() {
     throw new Error('CANNOT_SPECIFY_BOTH_DRY_RUN_AND_LIVE');
   }
 
+  const dataDir = values['data-dir'] || process.env.EXECUTOR_DATA_DIR || DEFAULT_RISK_DATA_DIR;
+  const runtimeCfg = await loadRuntimeConfig(dataDir).catch(() => null);
+
   const liveMode = Boolean(values.live);
-  const dryRun = liveMode ? false : (values['dry-run'] ? true : process.env.DRY_RUN !== 'false');
-  const liveTradingArmed = !dryRun && process.env.LIVE_TRADING_ARMED === 'true';
+  const dryRun = liveMode
+    ? false
+    : (values['dry-run']
+      ? true
+      : (runtimeCfg?.updatedAt ? runtimeCfg.dryRun !== false : process.env.DRY_RUN !== 'false'));
+  const liveTradingArmed = !dryRun && (
+    liveMode
+      ? process.env.LIVE_TRADING_ARMED === 'true'
+      : Boolean(runtimeCfg?.liveTradingArmed || process.env.LIVE_TRADING_ARMED === 'true')
+  );
 
   if (!dryRun && !liveTradingArmed) {
     throw new Error('LIVE_MODE_BLOCKED: set LIVE_TRADING_ARMED=true to allow --live');
   }
 
   let walletKeypair = null;
-  let walletPubkey = values.wallet || process.env.EXECUTOR_WALLET_PUBKEY || null;
+  let walletPubkey = values.wallet || runtimeCfg?.walletPubkey || process.env.EXECUTOR_WALLET_PUBKEY || null;
+  const keypairPath = values.keypair || runtimeCfg?.keypairPath || process.env.EXECUTOR_KEYPAIR_PATH || null;
 
-  if (!dryRun || values.keypair || process.env.EXECUTOR_KEYPAIR_PATH || process.env.EXECUTOR_KEYPAIR_JSON) {
-    walletKeypair = await loadWalletKeypair({keypairPath: values.keypair || process.env.EXECUTOR_KEYPAIR_PATH || null});
-    walletPubkey = walletKeypair.publicKey.toBase58();
-  } else if (!walletPubkey && dryRun) {
+  if (!dryRun || keypairPath || process.env.EXECUTOR_KEYPAIR_JSON) {
+    try {
+      walletKeypair = await loadWalletKeypair({keypairPath});
+      walletPubkey = walletKeypair.publicKey.toBase58();
+    } catch (err) {
+      if (!dryRun || values.keypair) throw err;
+    }
+  }
+  if (!walletPubkey && dryRun && values.once) {
     walletPubkey = SIM_WALLET_PUBKEY;
   }
+
+  const rpcUrl = values.rpc || runtimeCfg?.rpcUrl || process.env.SOLANA_RPC_URL || (values.once ? 'https://api.mainnet-beta.solana.com' : '');
+  const wsUrl = values.ws || runtimeCfg?.wsUrl || process.env.SOLANA_WS_URL || null;
 
   const daemon = createLiveDaemon({
     walletPubkey,
     walletKeypair,
-    rpcUrl: values.rpc || process.env.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com',
-    wsUrl: values.ws || process.env.SOLANA_WS_URL || null,
-    dataDir: values['data-dir'] || process.env.EXECUTOR_DATA_DIR || DEFAULT_RISK_DATA_DIR,
+    rpcUrl,
+    wsUrl,
+    jupiterApiBase: runtimeCfg?.jupiterApiBase || process.env.JUPITER_API_BASE || undefined,
+    jupiterApiKey: runtimeCfg?.jupiterApiKey || process.env.JUPITER_API_KEY || undefined,
+    telegramBotToken: runtimeCfg?.telegramBotToken || process.env.TELEGRAM_BOT_TOKEN || '',
+    telegramChatId: runtimeCfg?.telegramChatId || process.env.TELEGRAM_CHAT_ID || '',
+    dataDir,
     dryRun,
     liveTradingArmed,
+    paused: Boolean(runtimeCfg?.paused),
+    riskConfig: runtimeCfg?.updatedAt ? runtimeCfg.riskCaps : {},
+    zanMonthlyCreditLimit: runtimeCfg?.zanMonthlyCreditLimit ?? 50_000_000,
+    zanDailyCreditBudget: runtimeCfg?.zanDailyCreditBudget ?? null,
+    pauseShadowArenaWhenLiveRunning: runtimeCfg?.pauseShadowArenaWhenLiveRunning !== false,
+    maxCandidatesWhenIdle: runtimeCfg?.maxCandidatesWhenIdle ?? 6,
+    enableControlSocket: !values.once,
     enableDefaultCandidateScanner: !values.once || Boolean(values.scan),
     heartbeatMs: Number(values['heartbeat-ms']) || DEFAULT_HEARTBEAT_MS,
     onLog: (level, msg) => console.error(`[live-daemon][${level}] ${msg}`)
@@ -2492,7 +3592,7 @@ async function main() {
       console.log(JSON.stringify(res, null, 2));
     } else {
       console.log(
-        `[live-daemon] mode=${daemon.dryRun ? 'DRY_RUN' : 'LIVE'} wallet=${daemon.wallet} ok=${res.ok} slot=${res.slot ?? 0} nav=${res.totalNavSol != null ? res.totalNavSol.toFixed(6) : 'N/A'} SOL activePositions=${res.activePositionsCount ?? 0}`
+        `[live-daemon] mode=${daemon.mode} wallet=${daemon.wallet || 'UNCONFIGURED'} ok=${res.ok} slot=${res.slot ?? 0} nav=${res.totalNavSol != null ? res.totalNavSol.toFixed(6) : 'N/A'} SOL activePositions=${res.activePositionsCount ?? 0}`
       );
       if (res.error) console.error(`[live-daemon] cycle note: ${res.error}`);
     }
@@ -2508,7 +3608,7 @@ async function main() {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
   await daemon.start();
-  console.log(`[live-daemon] running mode=${daemon.dryRun ? 'DRY_RUN' : 'LIVE'} wallet=${daemon.wallet}`);
+  console.log(`[live-daemon] running mode=${daemon.mode} wallet=${daemon.wallet || 'UNCONFIGURED'}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
