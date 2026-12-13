@@ -29,7 +29,7 @@ function encodeBase58(input) {
 }
 
 const liveState = {
-  isLiveView: false,
+  isLiveView: true,
   authorized: false,
   authModalOpen: false,
   onboardingCollapsed: false,
@@ -230,38 +230,22 @@ function drawDepositCard(canvas, pubkey) {
     ctx.fillText('NO WALLET', w / 2, h / 2 + 3);
     return;
   }
-  // Deterministic 11x11 symmetric local visual matrix with finder corners
-  const cells = 11;
-  const pad = 6;
-  const cellSize = (w - pad * 2) / cells;
-  let hash = 2166136261;
-  for (let i = 0; i < pubkey.length; i++) {
-    hash ^= pubkey.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  const drawFinder = (gx, gy) => {
-    ctx.fillStyle = '#00ffd1';
-    ctx.fillRect(pad + gx * cellSize, pad + gy * cellSize, cellSize * 3, cellSize * 3);
-    ctx.fillStyle = '#040814';
-    ctx.fillRect(pad + (gx + 0.6) * cellSize, pad + (gy + 0.6) * cellSize, cellSize * 1.8, cellSize * 1.8);
-    ctx.fillStyle = '#c084fc';
-    ctx.fillRect(pad + (gx + 1.1) * cellSize, pad + (gy + 1.1) * cellSize, cellSize * 0.8, cellSize * 0.8);
-  };
-  drawFinder(0, 0);
-  drawFinder(cells - 3, 0);
-  drawFinder(0, cells - 3);
-  for (let y = 0; y < cells; y++) {
-    for (let x = 0; x < cells; x++) {
-      const inFinder = (x < 3 && y < 3) || (x >= cells - 3 && y < 3) || (x < 3 && y >= cells - 3);
-      if (inFinder) continue;
-      const idx = (y * cells + x) % pubkey.length;
-      const bit = ((pubkey.charCodeAt(idx) ^ (hash >>> ((x + y) % 24))) & 1) === 1;
-      if (bit) {
-        ctx.fillStyle = (x + y) % 3 === 0 ? '#00ffd1' : '#e2e8f0';
-        ctx.fillRect(pad + x * cellSize + 0.5, pad + y * cellSize + 0.5, cellSize - 1, cellSize - 1);
-      }
-    }
-  }
+  // Honest 0600 hot-wallet vault emblem (no decorative fake QR pattern)
+  ctx.strokeStyle = '#00ffd1';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(4, 4, w - 8, h - 8);
+  ctx.fillStyle = 'rgba(0,255,209,0.12)';
+  ctx.fillRect(6, 6, w - 12, 18);
+  ctx.fillStyle = '#00ffd1';
+  ctx.font = '700 9px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('0600 HOT', w / 2, 18);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '700 11px monospace';
+  ctx.fillText(pubkey.slice(0, 4), w / 2, 41);
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '600 9px monospace';
+  ctx.fillText('…' + pubkey.slice(-4), w / 2, 56);
 }
 
 async function copyText(text, label = '地址') {
@@ -863,9 +847,10 @@ async function testZanRpc() {
     const res = await liveReq('./api/live/test-rpc', { method: 'POST', body: JSON.stringify(body) });
     const allOk = Boolean(res.httpOk && res.gpaOk && res.wsOk);
     liveState.lastRpcTestOk = allOk;
+    const probeLabel = res.gpaMode === 'TRACKED_MULTIGET' ? '链上直读' : 'gPA';
     if (out) {
       out.className = `cfg-test-result mono ${allOk ? 'ok' : 'fail'}`;
-      out.textContent = `HTTP ${res.httpOk ? '✓' : '✕'} ${res.httpLatencyMs ?? '—'}ms (Slot ${res.slot ?? '—'}) · gPA ${res.gpaOk ? '✓' : '✕'} ${res.gpaLatencyMs ?? '—'}ms · WS ${res.wsOk ? '✓' : '✕'} ${res.wsLatencyMs ?? '—'}ms${res.errors?.length ? ' · ' + res.errors.join('; ') : ''}`;
+      out.textContent = `HTTP ${res.httpOk ? '✓' : '✕'} ${res.httpLatencyMs ?? '—'}ms (Slot ${res.slot ?? '—'}) · ${probeLabel} ${res.gpaOk ? '✓' : '✕'} ${res.gpaLatencyMs ?? '—'}ms · WS ${res.wsOk ? '✓' : '✕'} ${res.wsLatencyMs ?? '—'}ms${res.errors?.length ? ' · ' + res.errors.join('; ') : ''}`;
     }
     showToast(allOk ? 'ZAN HTTP + gPA + WS 三项实测全部通过' : 'ZAN RPC 实测存在异常，请查看详情', allOk ? 'success' : 'warn');
   } catch (err) {
@@ -1374,9 +1359,13 @@ async function bootLiveConsole() {
   scrubAndReadToken();
   bindEvents();
   drawDepositCard($('depositQrCanvas'), '');
-  await checkAuth({ promptOnFail: false });
-  if (liveState.authorized) {
-    await Promise.all([fetchStatus({ silentAuth: true }), fetchConfig({ silentAuth: true }).catch(() => {})]);
+  const authed = await checkAuth({ promptOnFail: true });
+  if (authed) {
+    await Promise.all([
+      fetchStatus({ silentAuth: true }),
+      fetchConfig({ silentAuth: true }).catch(() => {}),
+      fetchLedger()
+    ]);
   }
   liveState.pollTimer = setInterval(() => {
     if (liveState.isLiveView || liveState.authorized) {

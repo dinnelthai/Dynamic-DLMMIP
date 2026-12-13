@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AutoResearch · 五策略全自动托管做市舰队舱</title>
+  <title>Dynamic-DLMMIP · 纯 SOL 正期望 Meteora DLMM 实盘控制台</title>
   <link rel="stylesheet" href="./assets/cockpit.css">
 </head>
 <body>
@@ -16,25 +16,25 @@
         <i class="core-spark"></i>
       </div>
       <div class="brand-copy">
-        <strong>AutoResearch <span class="badge-os">HOLO ARENA</span></strong>
-        <small>Solana Meteora DLMM · 五策略全自动并行托管 · 100%主网真实深度与计费 · 仅拦截最终下单</small>
+        <strong>Dynamic-DLMMIP <span class="badge-os">LIVE EXECUTOR</span></strong>
+        <small>Solana Meteora DLMM · 纯 SOL 单边正期望实盘执行台 · 0 合约 · 链上唯一事实源</small>
       </div>
     </div>
     <nav class="view-nav" aria-label="视图层级">
-      <button type="button" id="navLiveBtn" class="nav-live-btn">
+      <button type="button" id="navLiveBtn" class="nav-live-btn active">
         <span class="nav-icon">⚡</span> 实盘执行台 <span id="liveTopModeBadge" class="live-mode-badge standby mono">STANDBY</span>
       </button>
-      <button type="button" id="navOverviewBtn" class="active">
-        <span class="nav-icon">◈</span> 多池舰队全景大屏 <span class="paper-sim-tag mono">PAPER SIM</span>
+      <button type="button" id="navOverviewBtn">
+        <span class="nav-icon">◈</span> 影子研究舱 <span class="paper-sim-tag mono">PAPER SIM</span>
       </button>
       <button type="button" id="navDetailBtn">
-        <span class="nav-icon">◎</span> 单池量子光谱详情 <b id="navDetailPair" class="mono"></b>
+        <span class="nav-icon">◎</span> 单池光谱 <b id="navDetailPair" class="mono"></b>
       </button>
     </nav>
     <div class="master-controls">
       <button type="button" id="btnShadowToggle" class="btn-tool shadow-toggle-pill" title="切换五策略影子研究舱运行/暂停以节省 ZAN RPC 额度">
-        <span id="shadowToggleDot" class="shadow-dot running"></span>
-        <span id="shadowToggleLabel">影子舱: 运行中</span>
+        <span id="shadowToggleDot" class="shadow-dot paused"></span>
+        <span id="shadowToggleLabel">影子舱: 已暂停省流</span>
       </button>
       <button type="button" id="btnAuthUnlock" class="btn-tool btn-auth-pill" title="解锁实盘控制权限 (X-Cockpit-Token)">
         <span id="authUnlockIcon">🔒</span> <span id="authUnlockText">解锁控制台</span>
@@ -42,21 +42,21 @@
       <button type="button" id="btnOpenLiveConfig" class="btn-tool btn-config-pill" title="打开实盘全量配置抽屉">
         <span>⚙️ 实盘全量配置</span>
       </button>
-      <div class="autopilot-seal" title="旗舰核心卫星组合母基金 + 4套单策略基准对照 (0合约/≤1x纯现货全自动托管)">
+      <div class="autopilot-seal paper-only-ctrl" hidden title="仅用于影子研究舱对照 (PAPER SIM)">
         <span class="live-beacon"></span>
-        <span>100% 全自动托管 · 旗舰组合 + 4基准 (100 SOL)</span>
+        <span>影子对照舱 (PAPER SIM)</span>
       </div>
-      <a href="./api/cockpit/dump" id="btnDumpJson" class="btn-dump" download>
+      <a href="./api/cockpit/dump" id="btnDumpJson" class="btn-dump paper-only-ctrl" hidden download>
         <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v8m-3-3 3 3 3-3M2.5 11.5v2h11v-2"/></svg>
-        <span>Dump 全策略诊断日志</span>
+        <span>Dump 影子诊断日志</span>
       </a>
-      <div class="intercept-shield" title="只读 RPC 物理移除 sendTransaction，所有 AI 交易均生成真实未签名报文并在签名门前硬拦截">
+      <div class="intercept-shield paper-only-ctrl" hidden title="仅影子研究舱生效">
         <span class="shield-dot"></span>
         <span>PAPER SIM · 0 广播 · 拦截 <b id="hdrInterceptCount" class="mono">0</b> 笔</span>
       </div>
     </div>
   </header>
-  <main id="overviewScreen" class="screen-overview view-enter">
+  <main id="overviewScreen" class="screen-overview" hidden>
     <section class="command-hero-deck">
       <div class="holo-radar-card">
         <canvas id="radarSweepCanvas" class="radar-sweep-canvas"></canvas>
@@ -301,7 +301,7 @@
       </aside>
     </div>
   </main>
-  <main id="liveScreen" class="screen-live" hidden>
+  <main id="liveScreen" class="screen-live view-enter">
     <section id="liveKillSwitchBanner" class="live-killswitch-banner" hidden>
       <div class="ks-banner-copy">
         <strong>🚨 KILL-SWITCH 熔断保护已触发 · 所有新开仓已冻结</strong>
@@ -322,7 +322,7 @@
         <div class="onboard-step" id="onboardStep1">
           <div class="step-head"><span class="step-num mono">STEP 01</span><span id="step1Status" class="step-pill pending mono">待配置</span></div>
           <strong>ZAN RPC &amp; WS 连通</strong>
-          <p>配置 ZAN 主网 HTTP + WebSocket 节点并通过 HTTP / gPA / WS 三项实测。</p>
+          <p>配置 ZAN 主网 HTTP + WebSocket 节点并通过 HTTP / 链上账户直读 / WS 三项实测。</p>
           <button type="button" id="btnStep1Config" class="btn-live-sm">⚙️ 配置并测试 ZAN</button>
         </div>
         <div class="onboard-step" id="onboardStep2">

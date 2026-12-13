@@ -603,7 +603,14 @@ export function createLiveDaemon({
   function buildChainReconciler() {
     if (reconciler) return reconciler;
     if (!activeRpcUrl) return null;
-    return createChainReconciler({idlPath, rpcUrl: activeRpcUrl, rpcCall, fetcher, onRpcCall: onRpcCallMetric});
+    return createChainReconciler({
+      idlPath,
+      rpcUrl: activeRpcUrl,
+      rpcCall,
+      fetcher,
+      positionsDir: resolvedPositionsDir,
+      onRpcCall: onRpcCallMetric
+    });
   }
 
   function buildExecutor() {

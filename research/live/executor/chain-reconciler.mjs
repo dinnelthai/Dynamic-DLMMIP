@@ -1,4 +1,4 @@
-import {readFile} from 'node:fs/promises';
+import {readFile, readdir} from 'node:fs/promises';
 import anchor from '@coral-xyz/anchor';
 import bs58 from 'bs58';
 import {PublicKey} from '@solana/web3.js';
@@ -325,6 +325,36 @@ export function createJsonRpcCaller({
   };
 }
 
+export function isZanRpcUrl(urlStr) {
+  try {
+    const u = new URL(String(urlStr || '').trim());
+    return /(^|\.)zan\.top$/i.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export async function loadTrackedPositionPubkeys(positionsDir) {
+  if (!positionsDir) return [];
+  try {
+    const entries = await readdir(positionsDir);
+    const out = [];
+    for (const name of entries) {
+      if (!name.endsWith('.json')) continue;
+      const base = name.slice(0, -5);
+      try {
+        out.push(new PublicKey(base).toBase58());
+      } catch {
+        // Ignore non-pubkey json files
+      }
+    }
+    return [...new Set(out)];
+  } catch (err) {
+    if (err?.code === 'ENOENT') return [];
+    throw err;
+  }
+}
+
 /**
  * Create a Truth-from-Chain wallet & Meteora DLMM position reconciler.
  * Never trusts in-memory shadow state; reconstructs exact SOL/WSOL, Position/PositionV2,
@@ -339,10 +369,15 @@ export function createChainReconciler({
   timeoutMs = 10000,
   rateLimitRetryMs = 350,
   onRpcCall = null,
+  positionsDir = null,
+  useGpa = 'auto',
   sleep = ms => new Promise(r => setTimeout(r, ms))
 } = {}) {
   let coder = null;
   let totalRpcCalls = 0;
+  let gpaDisabledUntilMs = 0;
+  const defaultPositionsDir = positionsDir;
+  const defaultUseGpa = useGpa;
   const mintMetaCache = new Map(CANONICAL_MINT_DECIMALS);
   const callRpc = rpcCall ?? createJsonRpcCaller({rpcUrl, fetcher, timeoutMs, rateLimitRetryMs, onRpcCall, sleep});
 
@@ -458,7 +493,10 @@ export function createChainReconciler({
     expectedAbsentPositions = null,
     maxLagRetries = 3,
     lagRetryMs = 400,
-    includeV1Positions = true
+    includeV1Positions = true,
+    positionsDir = defaultPositionsDir,
+    knownPositionPubkeys = [],
+    useGpa = defaultUseGpa
   } = {}) {
     const minSlot = Math.max(0, Math.trunc(Number(minContextSlot) || 0));
     const absentSet = new Set(Array.isArray(expectedAbsentPositions) ? expectedAbsentPositions.filter(Boolean).map(String) : []);
@@ -474,7 +512,10 @@ export function createChainReconciler({
           priceByMintSol,
           minContextSlot: useMinSlotParam ? minSlot : 0,
           allowMinContextSlotParam: useMinSlotParam,
-          includeV1Positions
+          includeV1Positions,
+          positionsDir,
+          knownPositionPubkeys,
+          useGpa
         });
         lastSnap = snap;
         const slotLagged = minSlot > 0 && snap.slot > 0 && snap.slot < minSlot;
@@ -537,7 +578,10 @@ export function createChainReconciler({
     priceByMintSol = null,
     minContextSlot = 0,
     allowMinContextSlotParam = true,
-    includeV1Positions = true
+    includeV1Positions = true,
+    positionsDir = defaultPositionsDir,
+    knownPositionPubkeys = [],
+    useGpa = defaultUseGpa
   } = {}) {
     const walletKey = walletInput instanceof PublicKey ? walletInput : new PublicKey(walletInput);
     const wallet = walletKey.toBase58();
@@ -557,16 +601,71 @@ export function createChainReconciler({
       ? {encoding: 'base64', commitment, withContext: true, minContextSlot: effMinSlot, filters: [positionV1Filter(), positionOwnerFilter(walletKey)]}
       : {encoding: 'base64', commitment, withContext: true, filters: [positionV1Filter(), positionOwnerFilter(walletKey)]};
 
+    const shouldTryGpa = useGpa === true || (useGpa === 'auto' && !isZanRpcUrl(rpcUrl) && Date.now() >= gpaDisabledUntilMs);
+
+    const fetchTrackedPositionsAsGpaShape = async () => {
+      const diskKeys = await loadTrackedPositionPubkeys(positionsDir);
+      const memKeys = Array.isArray(knownPositionPubkeys) ? knownPositionPubkeys.filter(Boolean).map(String) : [];
+      const uniqKeys = [...new Set([...diskKeys, ...memKeys])];
+      if (!uniqKeys.length) return {context: {slot: 0}, value: []};
+      const tracked = await fetchMultipleAccountsBatched(uniqKeys, {minContextSlot: effMinSlot});
+      const items = [];
+      for (const [addr, acc] of tracked.map.entries()) {
+        if (!acc || !acc.owner.equals(PROGRAM) || acc.executable) continue;
+        items.push({
+          pubkey: addr,
+          account: {
+            data: [acc.data.toString('base64'), 'base64'],
+            owner: acc.owner.toBase58(),
+            lamports: Number(acc.lamports),
+            executable: acc.executable,
+            rentEpoch: acc.rentEpoch
+          }
+        });
+      }
+      return {context: {slot: tracked.slot}, value: items};
+    };
+
+    const isGpaTimeoutOrDisabled = err => {
+      const msg = String(err?.message || '');
+      return err?.name === 'AbortError' || err?.name === 'TimeoutError' ||
+        /timeout|aborted|getProgramAccounts|disabled|excluded from account secondary indexes/i.test(msg);
+    };
+
     // Pass 1: Parallel RPC discovery of native SOL, SPL/Token-2022 token accounts, and PositionV2 (+ optional Position V1) accounts
-    const [walletBatchRes, splTokensRes, t22TokensRes, posV2Res, posV1Res] = await Promise.all([
-      invokeRpc('getMultipleAccounts', [[wallet, wsolAta], baseRpcCfg]),
-      invokeRpc('getTokenAccountsByOwner', [wallet, {programId: CLASSIC_TOKEN_STR}, baseRpcCfg]),
-      invokeRpc('getTokenAccountsByOwner', [wallet, {programId: TOKEN_2022_STR}, baseRpcCfg]),
-      invokeRpc('getProgramAccounts', [PROGRAM.toBase58(), gpaV2Cfg]),
-      includeV1Positions
-        ? invokeRpc('getProgramAccounts', [PROGRAM.toBase58(), gpaV1Cfg])
-        : Promise.resolve({value: []})
-    ]);
+    const walletBatchP = invokeRpc('getMultipleAccounts', [[wallet, wsolAta], baseRpcCfg]);
+    const splTokensP = invokeRpc('getTokenAccountsByOwner', [wallet, {programId: CLASSIC_TOKEN_STR}, baseRpcCfg]);
+    const t22TokensP = invokeRpc('getTokenAccountsByOwner', [wallet, {programId: TOKEN_2022_STR}, baseRpcCfg]);
+    let posV2Res = {value: []};
+    let posV1Res = {value: []};
+    let walletBatchRes;
+    let splTokensRes;
+    let t22TokensRes;
+
+    if (shouldTryGpa) {
+      const gpaPairP = Promise.all([
+        invokeRpc('getProgramAccounts', [PROGRAM.toBase58(), gpaV2Cfg]),
+        includeV1Positions
+          ? invokeRpc('getProgramAccounts', [PROGRAM.toBase58(), gpaV1Cfg])
+          : Promise.resolve({value: []})
+      ]).catch(async err => {
+        if (useGpa === 'auto' && isGpaTimeoutOrDisabled(err)) {
+          gpaDisabledUntilMs = Date.now() + 10 * 60_000;
+          const fallbackRes = await fetchTrackedPositionsAsGpaShape();
+          return [fallbackRes, {value: []}];
+        }
+        throw err;
+      });
+      let gpaPair;
+      [walletBatchRes, splTokensRes, t22TokensRes, gpaPair] = await Promise.all([
+        walletBatchP, splTokensP, t22TokensP, gpaPairP
+      ]);
+      [posV2Res, posV1Res] = gpaPair;
+    } else {
+      [walletBatchRes, splTokensRes, t22TokensRes, posV2Res] = await Promise.all([
+        walletBatchP, splTokensP, t22TokensP, fetchTrackedPositionsAsGpaShape()
+      ]);
+    }
 
     for (const r of [walletBatchRes, splTokensRes, t22TokensRes, posV2Res, posV1Res]) {
       const s = Number(r?.context?.slot) || 0;

@@ -781,6 +781,9 @@ test('Live Control-Plane: GET/PUT /api/live/config secret masking, write-only pr
       if (body.method === 'getProgramAccounts') {
         return new Response(JSON.stringify({jsonrpc: '2.0', id: body.id, result: []}), {status: 200});
       }
+      if (body.method === 'getMultipleAccounts') {
+        return new Response(JSON.stringify({jsonrpc: '2.0', id: body.id, result: {context: {slot: 333444555}, value: [null, null]}}), {status: 200});
+      }
       return new Response(JSON.stringify({}), {status: 404});
     }
   });
@@ -1114,6 +1117,19 @@ test('Audit Regression & UI<->Backend Contract: status/config/ledger/flatten/wit
         return new Response(JSON.stringify({jsonrpc: '2.0', id: body.id, result: mockGpaPositions}), {status: 200});
       }
       if (body.method === 'getMultipleAccounts') {
+        const reqKeys = Array.isArray(body.params?.[0]) ? body.params[0] : [];
+        if (mockGpaPositions.length > 0 && reqKeys.some(k => mockGpaPositions.some(p => p.pubkey === k))) {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              context: {slot: 400_000_000},
+              value: reqKeys.map(k => mockGpaPositions.some(p => p.pubkey === k)
+                ? {lamports: 21_238_600, data: ['', 'base64'], owner: 'LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo', executable: false}
+                : null)
+            }
+          }), {status: 200});
+        }
         return new Response(JSON.stringify({
           jsonrpc: '2.0',
           id: body.id,
@@ -1227,7 +1243,10 @@ test('Audit Regression & UI<->Backend Contract: status/config/ledger/flatten/wit
     }
 
     // 4. P0-1 & P0-2: /api/live/wallet/withdraw returns 409 when on-chain position exists & 422 when simulation fails (NEVER HTTP 200!)
-    mockGpaPositions = [{pubkey: new PublicKey(Buffer.alloc(32, 7)).toBase58(), account: {data: ['', 'base64']}}];
+    const trackedPosPk = new PublicKey(Buffer.alloc(32, 7)).toBase58();
+    await mkdir(join(liveDir, 'positions'), {recursive: true});
+    await writeFile(join(liveDir, 'positions', `${trackedPosPk}.json`), '[]', {mode: 0o600});
+    mockGpaPositions = [{pubkey: trackedPosPk, account: {data: ['', 'base64']}}];
     const rWOpenPos = makeMockReqRes('POST', '/api/live/wallet/withdraw', {
       headers: {'x-cockpit-token': tok},
       body: {destinationPubkey: owner.pubkeyBase58, amountSol: 'MAX', execute: false}

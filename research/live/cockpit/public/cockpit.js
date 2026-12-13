@@ -1,7 +1,7 @@
 const $=id=>document.getElementById(id),SUBS=['₀','₁','₂','₃','₄','₅','₆','₇','₈','₉'];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const ACCENT_HEX={emerald:'#34d399',cyan:'#00ffd1',violet:'#c084fc',rose:'#ff2e93',gold:'#ffc83b'}; const state={
-  view:'overview',strategyFilter:'all',radarFilter:'all',detailPool:null,detailTimeframe:'5m',detailCandles:[],
+  view:'live',strategyFilter:'all',radarFilter:'all',detailPool:null,detailTimeframe:'5m',detailCandles:[],
   selectedReceiptId:null,data:null,sse:null,tweens:{nav:{cur:100,target:100},deployed:{cur:0,target:0},fees:{cur:0,target:0}},
   stratRegistry:new Map(),podRegistry:new Map(),candleHoverX:null,sonarHoverX:null,sonarBarsLerp:[],sonarParticles:[] };
 const rawPoolOf=ref=>ref?(ref.includes(':')?ref.split(':')[1]:ref):null;
@@ -173,8 +173,12 @@ function renderOverviewFeed(feed){
     item.innerHTML=`<div class="feed-top mono"><span><b>[${esc(f.tag)}]</b> ${esc(f.poolSymbol||'')}</span><span>${new Date(f.timestamp).toLocaleTimeString()}</span></div><div>${esc(f.message)}</div>`;
     host.append(item); }
 }
+function setPaperControlsVisible(show){
+  for(const el of document.querySelectorAll('.paper-only-ctrl'))el.hidden=!show;
+}
 async function openPoolDetail(poolAddr){
   if(!poolAddr)return; state.detailPool=poolAddr;state.view='detail';state.selectedReceiptId=null;state.sonarBarsLerp=[];state.detailCandles=[];
+  setPaperControlsVisible(true);
   const ls=$('liveScreen');if(ls)ls.hidden=true;
   $('overviewScreen').hidden=true;const dt=$('detailScreen');dt.hidden=false;dt.classList.remove('view-enter');void dt.offsetWidth;dt.classList.add('view-enter');
   $('navLiveBtn')?.classList.remove('active');$('navOverviewBtn').classList.remove('active');$('navDetailBtn').classList.add('active');window.scrollTo({top:0,behavior:'smooth'});
@@ -187,7 +191,7 @@ async function openPoolDetail(poolAddr){
   }catch{}
 }
 function backToOverview(){
-  state.view='overview';const ls=$('liveScreen');if(ls)ls.hidden=true;$('detailScreen').hidden=true;const ov=$('overviewScreen');ov.hidden=false;ov.classList.remove('view-enter');void ov.offsetWidth;ov.classList.add('view-enter');
+  state.view='overview';setPaperControlsVisible(true);const ls=$('liveScreen');if(ls)ls.hidden=true;$('detailScreen').hidden=true;const ov=$('overviewScreen');ov.hidden=false;ov.classList.remove('view-enter');void ov.offsetWidth;ov.classList.add('view-enter');
   $('navLiveBtn')?.classList.remove('active');$('navDetailBtn').classList.remove('active');$('navOverviewBtn').classList.add('active');if(state.data)updateOverviewDom(state.data); }
 async function loadDetailCandles(){
   const poolAddr=rawPoolOf(state.detailPool);if(!poolAddr)return;
@@ -448,7 +452,7 @@ $('btnDumpJson')?.addEventListener('click',async ev=>{
   }catch(err){console.error('dump failed',err);}
 });
 window.addEventListener('cockpit:view-live',()=>{
-  state.view='live';$('overviewScreen').hidden=true;$('detailScreen').hidden=true;
+  state.view='live';setPaperControlsVisible(false);$('overviewScreen').hidden=true;$('detailScreen').hidden=true;
   const ls=$('liveScreen');if(ls){ls.hidden=false;ls.classList.remove('view-enter');void ls.offsetWidth;ls.classList.add('view-enter');}
   $('navOverviewBtn')?.classList.remove('active');$('navDetailBtn')?.classList.remove('active');$('navLiveBtn')?.classList.add('active');
 });

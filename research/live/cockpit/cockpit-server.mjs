@@ -652,35 +652,53 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idl
             httpLatencyMs=Date.now()-tHttp;
             const j=await r.json();
             if(r.ok&&!j?.error&&typeof j?.result==='number'){httpOk=true;slot=j.result;}
-            else errors.push(`HTTP_GET_SLOT:${safeErr(j?.error?.message||`HTTP_${r.status}`)}`);
+            else errors.push(`HTTP_GET_SLOT:${safeErr(j?.error?.message||j?.message||j?.msg||`HTTP_${r.status}`)}`);
           }catch(e){
             httpLatencyMs=Date.now()-tHttp;
             errors.push(`HTTP_GET_SLOT:${safeErr(e)}`);
           }
-          let gpaOk=false,gpaLatencyMs=null;
+          let gpaOk=false,gpaLatencyMs=null,gpaMode='GPA';
+          const isZanHost=(()=>{try{return /(^|\.)zan\.top$/i.test(new URL(testRpcUrl).hostname);}catch{return false;}})();
           const tGpa=Date.now();
           try{
             const probeOwner=cfg.walletPubkey||'11111111111111111111111111111111';
-            const r=await optionsFetcher(testRpcUrl,{
-              method:'POST',
-              headers:{'content-type':'application/json'},
-              body:JSON.stringify({
-                jsonrpc:'2.0',id:2,method:'getProgramAccounts',
-                params:[DLMM_PROGRAM_ID,{
-                  commitment:'confirmed',encoding:'base64',
-                  dataSlice:{offset:0,length:0},
-                  filters:[{dataSize:8120},{memcmp:{offset:40,bytes:probeOwner}}]
-                }]
-              }),
-              signal:AbortSignal.timeout(5000)
-            });
-            gpaLatencyMs=Date.now()-tGpa;
-            const j=await r.json();
-            if(r.ok&&!j?.error&&Array.isArray(j?.result)){gpaOk=true;}
-            else errors.push(`GPA_PROBE:${safeErr(j?.error?.message||`HTTP_${r.status}`)}`);
+            if(isZanHost){
+              gpaMode='TRACKED_MULTIGET';
+              const r=await optionsFetcher(testRpcUrl,{
+                method:'POST',
+                headers:{'content-type':'application/json'},
+                body:JSON.stringify({
+                  jsonrpc:'2.0',id:2,method:'getMultipleAccounts',
+                  params:[['BVRbyLjjfSBcoyiYFuxbgKYnWuiFaF9CSXEa5vdSZ9Hh','So11111111111111111111111111111111111111112'],{commitment:'confirmed',encoding:'base64'}]
+                }),
+                signal:AbortSignal.timeout(5000)
+              });
+              gpaLatencyMs=Date.now()-tGpa;
+              const j=await r.json();
+              if(r.ok&&!j?.error&&Array.isArray(j?.result?.value)){gpaOk=true;}
+              else errors.push(`MULTIGET_PROBE:${safeErr(j?.error?.message||j?.message||`HTTP_${r.status}`)}`);
+            }else{
+              const r=await optionsFetcher(testRpcUrl,{
+                method:'POST',
+                headers:{'content-type':'application/json'},
+                body:JSON.stringify({
+                  jsonrpc:'2.0',id:2,method:'getProgramAccounts',
+                  params:[DLMM_PROGRAM_ID,{
+                    commitment:'confirmed',encoding:'base64',
+                    dataSlice:{offset:0,length:0},
+                    filters:[{dataSize:8120},{memcmp:{offset:40,bytes:probeOwner}}]
+                  }]
+                }),
+                signal:AbortSignal.timeout(8000)
+              });
+              gpaLatencyMs=Date.now()-tGpa;
+              const j=await r.json();
+              if(r.ok&&!j?.error&&Array.isArray(j?.result)){gpaOk=true;}
+              else errors.push(`GPA_PROBE:${safeErr(j?.error?.message||j?.message||`HTTP_${r.status}`)}`);
+            }
           }catch(e){
             gpaLatencyMs=Date.now()-tGpa;
-            errors.push(`GPA_PROBE:${safeErr(e)}`);
+            errors.push(`${isZanHost?'MULTIGET_PROBE':'GPA_PROBE'}:${safeErr(e)}`);
           }
           let wsOk=false,wsLatencyMs=null;
           const tWs=Date.now();
@@ -727,7 +745,7 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idl
           sendJson(res,200,{
             ok:httpOk&&wsOk,
             httpOk,httpLatencyMs,slot,
-            gpaOk,gpaLatencyMs,
+            gpaOk,gpaLatencyMs,gpaMode,
             wsOk,wsLatencyMs,
             rpcUrlMasked:maskRpcUrlForDisplay(testRpcUrl),
             derivedWsUrlMasked:maskRpcUrlForDisplay(testWsUrl),
@@ -881,7 +899,7 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idl
                   :0;
                 if(cfg.rpcUrl&&cfg.walletPubkey){
                   try{
-                    const rec=createChainReconciler({rpcUrl:cfg.rpcUrl,idlPath,fetcher:optionsFetcher});
+                    const rec=createChainReconciler({rpcUrl:cfg.rpcUrl,idlPath,positionsDir:join(resolvedLiveDataDir,'positions'),fetcher:optionsFetcher});
                     const postSnap=await rec.reconcileWallet(cfg.walletPubkey,{minContextSlot:Number(result.slot)||0,includeV1Positions:false});
                     if(Number.isFinite(Number(postSnap?.totalNavSol))){
                       const slotFresh=Number(result.slot)>0&&Number(postSnap?.slot)>=Number(result.slot);
@@ -998,7 +1016,7 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idl
           let reanchorDailyNavSol=null;
           if(clearKillSwitch&&cfg.rpcUrl&&cfg.walletPubkey){
             try{
-              const reconciler=createChainReconciler({rpcUrl:cfg.rpcUrl,idlPath,fetcher:optionsFetcher});
+              const reconciler=createChainReconciler({rpcUrl:cfg.rpcUrl,idlPath,positionsDir:join(resolvedLiveDataDir,'positions'),fetcher:optionsFetcher});
               const snap=await reconciler.reconcileWallet(cfg.walletPubkey,{includeV1Positions:true});
               if(Array.isArray(snap?.positions)&&snap.positions.length>0){
                 sendJson(res,409,{ok:false,error:'RESET_KILLSWITCH_REQUIRES_ZERO_POSITIONS',activePositionsCount:snap.positions.length});return;
@@ -1152,11 +1170,15 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idl
       logger.recordError(`HTTP_${errCode}`,null,err?.message?.slice(0,120)||null);
       sendJson(res,500,{error:'INTERNAL_SERVER_ERROR'}); }
   }
-  return {handler,startWatcher,stopWatcher,shutdown,stitchLiveCandle,hunter,liveDataDir:resolvedLiveDataDir,getLiveAuthToken,getShadowArenaPaused:()=>shadowArenaPaused}; }
+  return {handler,startWatcher,stopWatcher,shutdown,stitchLiveCandle,hunter,liveDataDir:resolvedLiveDataDir,getLiveAuthToken,setShadowArenaPaused,getShadowArenaPaused:()=>shadowArenaPaused}; }
 const isMain=process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]; if(isMain){
   const {values}=parseArgs({options:{port:{type:'string',default:process.env.COCKPIT_PORT||'8791'},host:{type:'string',default:process.env.COCKPIT_HOST||'127.0.0.1'}}});
   const port=Number(values.port),host=values.host,app=createCockpitApp();
   await app.getLiveAuthToken();
+  try{
+    const bootCfg=await loadRuntimeConfig(app.liveDataDir);
+    if(bootCfg?.pauseShadowArenaWhenLiveRunning!==false){app.setShadowArenaPaused(true);}
+  }catch{}
   app.startWatcher();
   const server=applyCockpitServerLimits(createServer((req,res)=>{void app.handler(req,res);}));
   server.listen(port,host,()=>console.log(`AutoResearch Pure-SOL Autonomous LP Arena: http://${host}:${port}`));

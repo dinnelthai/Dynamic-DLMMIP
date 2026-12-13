@@ -18,7 +18,13 @@ import {
 } from '@solana/spl-token';
 import {WSOL_MINT} from './positive-ev-policy.mjs';
 import {PROGRAM} from '../inspect-pool.mjs';
-import {positionOwnerFilter, positionV1Filter, positionV2Filter} from './chain-reconciler.mjs';
+import {
+  isZanRpcUrl,
+  loadTrackedPositionPubkeys,
+  positionOwnerFilter,
+  positionV1Filter,
+  positionV2Filter
+} from './chain-reconciler.mjs';
 import {
   DEFAULT_RISK_DATA_DIR,
   extractUrlPathSecrets,
@@ -662,37 +668,62 @@ export async function executePureSolWithdrawal({
   const rpc = callRpc ?? createJsonRpcCaller({rpcUrl, fetcher, onRpcCall});
 
   // Live on-chain zero-position gate: verify 0 open Meteora DLMM PositionV2/PositionV1 accounts BEFORE unwrapping or transferring
+  const verifyTrackedPositionsViaMultiGet = async () => {
+    const trackedKeys = await loadTrackedPositionPubkeys(join(resolve(dataDir), 'positions'));
+    if (!trackedKeys.length) return 0;
+    let alive = 0;
+    for (let i = 0; i < trackedKeys.length; i += 100) {
+      const chunk = trackedKeys.slice(i, i + 100);
+      const res = await rpc('getMultipleAccounts', [chunk, {encoding: 'base64', commitment: 'confirmed'}]);
+      const vals = Array.isArray(res?.value) ? res.value : [];
+      for (const acc of vals) {
+        if (acc && String(acc.owner || '') === PROGRAM.toBase58() && !acc.executable) alive++;
+      }
+    }
+    return alive;
+  };
   const verifyZeroPositions = typeof checkZeroPositionsOnChain === 'function'
     ? checkZeroPositionsOnChain
     : async (ownerPk) => {
-        const [v2Res, v1Res] = await Promise.all([
-          rpc('getProgramAccounts', [
-            PROGRAM.toBase58(),
-            {
-              commitment: 'confirmed',
-              encoding: 'base64',
-              dataSlice: {offset: 0, length: 0},
-              filters: [positionV2Filter(), positionOwnerFilter(ownerPk)]
-            }
-          ]),
-          rpc('getProgramAccounts', [
-            PROGRAM.toBase58(),
-            {
-              commitment: 'confirmed',
-              encoding: 'base64',
-              dataSlice: {offset: 0, length: 0},
-              filters: [positionV1Filter(), positionOwnerFilter(ownerPk)]
-            }
-          ])
-        ]);
-        const v2List = Array.isArray(v2Res) ? v2Res : (Array.isArray(v2Res?.value) ? v2Res.value : []);
-        const v1List = Array.isArray(v1Res) ? v1Res : (Array.isArray(v1Res?.value) ? v1Res.value : []);
-        const seen = new Set();
-        for (const item of [...v2List, ...v1List]) {
-          const pk = item?.pubkey;
-          if (pk) seen.add(String(pk));
+        if (isZanRpcUrl(rpcUrl)) {
+          return verifyTrackedPositionsViaMultiGet();
         }
-        return seen.size;
+        try {
+          const [v2Res, v1Res] = await Promise.all([
+            rpc('getProgramAccounts', [
+              PROGRAM.toBase58(),
+              {
+                commitment: 'confirmed',
+                encoding: 'base64',
+                dataSlice: {offset: 0, length: 0},
+                filters: [positionV2Filter(), positionOwnerFilter(ownerPk)]
+              }
+            ]),
+            rpc('getProgramAccounts', [
+              PROGRAM.toBase58(),
+              {
+                commitment: 'confirmed',
+                encoding: 'base64',
+                dataSlice: {offset: 0, length: 0},
+                filters: [positionV1Filter(), positionOwnerFilter(ownerPk)]
+              }
+            ])
+          ]);
+          const v2List = Array.isArray(v2Res) ? v2Res : (Array.isArray(v2Res?.value) ? v2Res.value : []);
+          const v1List = Array.isArray(v1Res) ? v1Res : (Array.isArray(v1Res?.value) ? v1Res.value : []);
+          const seen = new Set();
+          for (const item of [...v2List, ...v1List]) {
+            const pk = item?.pubkey;
+            if (pk) seen.add(String(pk));
+          }
+          return seen.size;
+        } catch (err) {
+          const msg = String(err?.message || '');
+          if (err?.name === 'AbortError' || err?.name === 'TimeoutError' || /timeout|aborted|getProgramAccounts/i.test(msg)) {
+            return verifyTrackedPositionsViaMultiGet();
+          }
+          throw err;
+        }
       };
   const activePositionsCount = Number(await verifyZeroPositions(walletPk));
   if (!Number.isFinite(activePositionsCount) || activePositionsCount > 0) {
