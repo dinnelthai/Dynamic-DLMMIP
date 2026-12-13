@@ -17,7 +17,7 @@ function fitCanvas(canvas){
   if(!canvas)return null; const dpr=Math.min(2,window.devicePixelRatio||1),w=canvas.clientWidth,h=canvas.clientHeight; if(w<=0||h<=0)return null;
   const pw=Math.round(w*dpr),ph=Math.round(h*dpr); if(canvas.width!==pw||canvas.height!==ph){canvas.width=pw;canvas.height=ph;}
   const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);return {ctx,w,h}; }
-const getCockpitToken=(()=>{try{const rawHash=String(location.hash||'').replace(/^#/,''),hp=new URLSearchParams(rawHash),u=hp.get('token');if(u){sessionStorage.setItem('cockpitAuthToken',u);hp.delete('token');const nh=hp.toString();history.replaceState(null,'',location.pathname+location.search+(nh?'#'+nh:''));}}catch{}return ()=>{try{return sessionStorage.getItem('cockpitAuthToken')||'';}catch{return '';}};})();
+const getCockpitToken=(()=>{try{const rawHash=String(location.hash||'').replace(/^#/,''),hp=new URLSearchParams(rawHash),u=hp.get('token');if(u){sessionStorage.setItem('cockpitAuthToken',u);hp.delete('token');const nh=hp.toString();history.replaceState(null,'',location.pathname+location.search+(nh?'#'+nh:''));}}catch{}return ()=>{try{return sessionStorage.getItem('cockpitAuthToken')||localStorage.getItem('cockpitAuthToken')||'';}catch{return '';}};})();
 async function apiReq(url,opts={}){
   const hdrs={...(opts.headers||{})},tok=getCockpitToken();
   if(tok)hdrs['X-Cockpit-Token']=tok;

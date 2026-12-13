@@ -43,6 +43,14 @@ const liveState = {
   drawnDepositKey: ''
 };
 
+function hasRememberedToken() {
+  try {
+    return Boolean(localStorage.getItem('cockpitAuthToken'));
+  } catch {
+    return false;
+  }
+}
+
 function scrubAndReadToken() {
   try {
     const rawHash = String(location.hash || '').replace(/^#/, '');
@@ -50,12 +58,15 @@ function scrubAndReadToken() {
     const u = hp.get('token');
     if (u) {
       sessionStorage.setItem('cockpitAuthToken', u);
+      if (hasRememberedToken()) {
+        try { localStorage.setItem('cockpitAuthToken', u); } catch {}
+      }
       hp.delete('token');
       const nh = hp.toString();
       history.replaceState(null, '', location.pathname + location.search + (nh ? '#' + nh : ''));
       return u;
     }
-    return sessionStorage.getItem('cockpitAuthToken') || '';
+    return sessionStorage.getItem('cockpitAuthToken') || localStorage.getItem('cockpitAuthToken') || '';
   } catch {
     return '';
   }
@@ -63,16 +74,22 @@ function scrubAndReadToken() {
 
 function getToken() {
   try {
-    return sessionStorage.getItem('cockpitAuthToken') || '';
+    return sessionStorage.getItem('cockpitAuthToken') || localStorage.getItem('cockpitAuthToken') || '';
   } catch {
     return '';
   }
 }
 
-function setToken(tok) {
+function setToken(tok, { remember = false } = {}) {
   try {
-    if (tok) sessionStorage.setItem('cockpitAuthToken', tok);
-    else sessionStorage.removeItem('cockpitAuthToken');
+    if (tok) {
+      sessionStorage.setItem('cockpitAuthToken', tok);
+      if (remember) localStorage.setItem('cockpitAuthToken', tok);
+      else localStorage.removeItem('cockpitAuthToken');
+    } else {
+      sessionStorage.removeItem('cockpitAuthToken');
+      localStorage.removeItem('cockpitAuthToken');
+    }
   } catch {}
 }
 
@@ -109,10 +126,19 @@ function openAuthModal(reason = '') {
     errEl.hidden = !reason;
     errEl.textContent = reason || '';
   }
+  const curTok = getToken();
   const inp = $('authTokenInput');
   if (inp) {
-    inp.value = getToken();
+    inp.value = curTok;
     setTimeout(() => inp.focus(), 30);
+  }
+  const remEl = $('authRememberDevice');
+  if (remEl) {
+    remEl.checked = curTok ? hasRememberedToken() : true;
+  }
+  const clrBtn = $('btnClearAuthToken');
+  if (clrBtn) {
+    clrBtn.hidden = !curTok;
   }
 }
 
@@ -1301,23 +1327,43 @@ function bindEvents() {
   // Auth Modal
   $('btnCloseAuthModal')?.addEventListener('click', closeAuthModal);
   $('btnCancelAuthModal')?.addEventListener('click', closeAuthModal);
+  $('btnClearAuthToken')?.addEventListener('click', () => {
+    setToken('');
+    liveState.authorized = false;
+    updateAuthButton();
+    if ($('authTokenInput')) $('authTokenInput').value = '';
+    if ($('btnClearAuthToken')) $('btnClearAuthToken').hidden = true;
+    showToast('已清除本机保存的控制台令牌', 'info');
+  });
   $('btnSubmitAuthToken')?.addEventListener('click', async () => {
     const val = String($('authTokenInput')?.value || '').trim();
+    const remember = Boolean($('authRememberDevice')?.checked);
     const errEl = $('authModalError');
     if (!val) {
       if (errEl) { errEl.hidden = false; errEl.textContent = '请输入 Token'; }
       return;
     }
-    setToken(val);
+    const prevTok = getToken();
+    const prevRemember = hasRememberedToken();
+    const wasAuthorized = liveState.authorized;
+    try { sessionStorage.setItem('cockpitAuthToken', val); } catch {}
     const ok = await checkAuth({ promptOnFail: false });
     if (ok) {
+      setToken(val, { remember });
       closeAuthModal();
-      showToast('控制台已解锁', 'success');
+      showToast(remember ? '控制台已解锁（已在本机记住登录）' : '控制台已解锁（仅当前标签页有效）', 'success');
       window.dispatchEvent(new CustomEvent('cockpit:auth-updated'));
       await Promise.all([fetchStatus({ silentAuth: true }), fetchConfig({ silentAuth: true }).catch(() => {}), fetchLedger()]);
-    } else if (errEl) {
-      errEl.hidden = false;
-      errEl.textContent = 'Token 验证失败 (401)，请核对 COCKPIT_AUTH_TOKEN';
+    } else {
+      setToken(prevTok, { remember: prevRemember });
+      if (wasAuthorized && prevTok) {
+        liveState.authorized = true;
+        updateAuthButton();
+      }
+      if (errEl) {
+        errEl.hidden = false;
+        errEl.textContent = 'Token 验证失败 (401)，请核对 COCKPIT_AUTH_TOKEN';
+      }
     }
   });
   $('authTokenInput')?.addEventListener('keydown', ev => {

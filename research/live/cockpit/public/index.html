@@ -661,13 +661,18 @@
         <h3 id="authModalTitle">🔒 解锁实盘控制台权限</h3>
         <button type="button" id="btnCloseAuthModal" class="btn-xs">✕</button>
       </div>
-      <p class="modal-desc">请输入启动服务时配置的 <code>COCKPIT_AUTH_TOKEN</code>。Token 仅保存在当前浏览器标签页的 <code>sessionStorage</code> 中。</p>
+      <p class="modal-desc">请输入启动服务时配置的 <code>COCKPIT_AUTH_TOKEN</code>。托管热钱包私钥始终隔离保存在 VPS <code>0600</code> 文件中，浏览器<strong>绝不存储私钥</strong>，且提款目标已锁死为您签名绑定的唯一 Phantom 地址。</p>
       <label class="cfg-field">
         <span>X-Cockpit-Token</span>
         <input type="password" id="authTokenInput" autocomplete="off" placeholder="输入访问令牌…">
       </label>
+      <label class="cfg-checkbox">
+        <input type="checkbox" id="authRememberDevice" checked>
+        <span>在本机浏览器记住登录状态（多台个人 Mac 看盘免重复输入，可随时一键清除）</span>
+      </label>
       <div id="authModalError" class="modal-error mono" hidden></div>
       <div class="modal-actions">
+        <button type="button" id="btnClearAuthToken" class="btn-tool" hidden>清除本机令牌</button>
         <button type="button" id="btnCancelAuthModal" class="btn-tool">取消</button>
         <button type="button" id="btnSubmitAuthToken" class="btn-live-action cyan">验证并解锁</button>
       </div>
