@@ -39,8 +39,12 @@ export const DEFAULT_POLICY_CONFIG = Object.freeze({
   stressStepDrop: -0.10,
   stressNetTrend: -0.06,
   minPriceSamples: 9,
-  maxPriceSamples: 64,
+  maxPriceSamples: 240,
+  downtrendMinSamples: 9,
+  downtrendNetTrend: -0.025,
+  downtrendDrawdownFromHigh: -0.03,
   minSampleIntervalMs: 5000,
+  maxSampleGapMs: 600_000,
   defaultSampleDtSec: 300,
   markoutHorizonMs: 30000,
   markoutRetentionMs: 240000,
@@ -285,6 +289,17 @@ export function computeSlotSeriesFeatures(samples, config = {}) {
     lastSlot = slot;
   }
 
+  const maxGapMs = Number(cfg.maxSampleGapMs);
+  if (Number.isFinite(maxGapMs) && maxGapMs > 0 && clean.length > 1) {
+    let startIdx = 0;
+    for (let i = 1; i < clean.length; i++) {
+      if (clean[i].tsMs != null && clean[i - 1].tsMs != null && (clean[i].tsMs - clean[i - 1].tsMs) > maxGapMs) {
+        startIdx = i;
+      }
+    }
+    if (startIdx > 0) clean.splice(0, startIdx);
+  }
+
   const trimmed = clean.slice(-Math.max(cfg.maxPriceSamples, 37));
   const sampleCount = trimmed.length;
   const ready = sampleCount >= cfg.minPriceSamples;
@@ -301,6 +316,9 @@ export function computeSlotSeriesFeatures(samples, config = {}) {
       netTrend: 0,
       absSum: 0,
       stepDrop: 0,
+      windowNetTrend: 0,
+      windowDrawdownFromHigh: 0,
+      downtrendBlocked: false,
       sigma1h: 0.02,
       volatilityPct: (0.02 / Math.sqrt(12)) * 100,
       kappa1h: 0,
@@ -396,8 +414,25 @@ export function computeSlotSeriesFeatures(samples, config = {}) {
     ? Math.max(0, Math.min(8.0, Math.max((1 - vr4) * 4.8, rho1 < 0 ? -rho1 * 8.0 : 0)))
     : 0;
 
+  const firstPrice = trimmed[0].price;
+  const lastPrice = trimmed[trimmed.length - 1].price;
+  const windowNetTrend = firstPrice > 0 ? Math.log(lastPrice / firstPrice) : 0;
+  let windowPeakPrice = firstPrice;
+  let windowTroughPrice = firstPrice;
+  for (let i = 1; i < trimmed.length; i++) {
+    const p = trimmed[i].price;
+    if (p > windowPeakPrice) windowPeakPrice = p;
+    if (p < windowTroughPrice) windowTroughPrice = p;
+  }
+  const windowDrawdownFromHigh = windowPeakPrice > 0 ? (lastPrice - windowPeakPrice) / windowPeakPrice : 0;
+  const effDowntrendMinSamples = Math.min(cfg.minPriceSamples, cfg.downtrendMinSamples);
+  const downtrendBlocked = trimmed.length >= effDowntrendMinSamples && (
+    (windowNetTrend <= cfg.downtrendNetTrend && windowDrawdownFromHigh <= cfg.downtrendNetTrend) ||
+    (windowDrawdownFromHigh <= cfg.downtrendDrawdownFromHigh && lastPrice <= windowTroughPrice * 1.005)
+  );
+
   const stressDump = stepDrop <= cfg.stressStepDrop || (netTrend <= cfg.stressNetTrend && efficiency > 0.55);
-  const isConsolidating = ready && !flatQuantized && vr4 <= cfg.maxVr4 && efficiency <= cfg.maxEfficiency && !stressDump;
+  const isConsolidating = ready && !flatQuantized && vr4 <= cfg.maxVr4 && efficiency <= cfg.maxEfficiency && !stressDump && !downtrendBlocked;
 
   return {
     ready,
@@ -410,6 +445,9 @@ export function computeSlotSeriesFeatures(samples, config = {}) {
     netTrend,
     absSum,
     stepDrop,
+    windowNetTrend,
+    windowDrawdownFromHigh,
+    downtrendBlocked,
     sigma1h,
     volatilityPct,
     kappa1h,
@@ -589,9 +627,9 @@ export function computePureSolBidEvDaily({
     : Math.max(0.5, extBand.totalSol, poolTvlSol * rangeLiqShare);
 
   const C = Math.max(0.1, Number(allocSol) || 1.0);
-  const visitedSpanBins = Math.max(12, Math.round((2.4 * Math.max(0.01, effSigma1h)) / s));
-  const spanUtilization = Math.min(1.0, visitedSpanBins / Math.max(1, nBins));
-  const activeCaptureFrac = Math.min(0.85, 0.55 + 0.10 * Math.min(3, nBins / 6)) * spanUtilization;
+  const visitedSpanBins = Math.max(12, Math.round((2.4 * effSigma1h) / s));
+  const binCoverageFrac = Math.min(1.0, nBins / visitedSpanBins);
+  const activeCaptureFrac = Math.min(0.85, (0.55 + 0.10 * Math.min(3, nBins / 6)) * binCoverageFrac);
   const occRatio = stop.eTauInBid / stop.eTau;
   const feeHourlyFrac = ((poolLpFeeSolPerH * activeCaptureFrac) / (LextRange + C)) * occRatio;
   const feeDaily = feeHourlyFrac * 24;
@@ -811,6 +849,20 @@ export function evaluateEntryDecision({
       admitted: false,
       rejectCode: 'STRESS_DUMP',
       reason: `Stress dump detected (stepDrop=${(feat.stepDrop * 100).toFixed(2)}%, netTrend=${(feat.netTrend * 100).toFixed(2)}%)`,
+      assetTier: screen.assetTier,
+      plan: null,
+      features: feat,
+      ev: null,
+      toxicFlow: toxicFlow ?? null
+    };
+  }
+
+  if (feat.downtrendBlocked) {
+    return {
+      signal: DECISION_SIGNALS.NO_LP,
+      admitted: false,
+      rejectCode: 'DOWNTREND_BLOCKED',
+      reason: `Sustained medium-horizon downtrend detected (windowNetTrend=${(feat.windowNetTrend * 100).toFixed(2)}%, drawdownFromHigh=${(feat.windowDrawdownFromHigh * 100).toFixed(2)}% over ${feat.sampleCount} samples)`,
       assetTier: screen.assetTier,
       plan: null,
       features: feat,
@@ -1192,8 +1244,15 @@ export function createPositiveEvPolicyEngine(config = {}) {
     }
 
     // Record causal slot price observation with minSampleIntervalMs bucketing so 400ms WS ticks
-    // cannot collapse the 16-sample regime window into 6 seconds.
+    // cannot collapse the 16-sample regime window into 6 seconds, and reset stale series after > maxSampleGapMs gaps.
     const minIntervalMs = Math.max(0, Number(cfg.minSampleIntervalMs) || 0);
+    const maxGapMs = Number(cfg.maxSampleGapMs);
+    const prevLastPt = st.priceSamples[st.priceSamples.length - 1];
+    if (Number.isFinite(maxGapMs) && maxGapMs > 0 && prevLastPt?.tsMs != null && (nowMs - prevLastPt.tsMs) > maxGapMs) {
+      st.priceSamples = [];
+      st.prevMarket = null;
+      st.pendingMarkouts = [];
+    }
     const lastPt = st.priceSamples[st.priceSamples.length - 1];
     if (!lastPt) {
       st.priceSamples.push({slot, price: Number(market.activePrice), tsMs: nowMs});

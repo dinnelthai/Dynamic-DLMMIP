@@ -901,3 +901,106 @@ test('P2-2 & P2-3: decodes Token-2022 TransferFeeAmount withheldAmountRaw and in
   assert.equal(snap.closableEmptyAtas.length, 1);
   assert.equal(snap.closableEmptyAtas[0].withheldAmountRaw, 77_777n, 'P2-2: Token-2022 withheldAmountRaw must decode as BigInt 77777n');
 });
+
+test('P1-3: idle token-scan caching skips getTokenAccountsByOwner within tokenScanIntervalMs and invalidates immediately on balance change or forceFullTokenScan', async () => {
+  const wallet = Keypair.generate().publicKey;
+  const wsolAta = getAssociatedTokenAddressSync(new PublicKey(WSOL_MINT), wallet, false, TOKEN_PROGRAM_ID);
+  let nowMs = 1_750_000_000_000;
+  let nativeLamports = 2_000_000_000n;
+  let tokenAccountCalls = 0;
+
+  const rpcCall = async (method, params) => {
+    if (method === 'getMultipleAccounts') {
+      return {
+        context: {slot: 1000},
+        value: params[0].map(a => {
+          if (a === wallet.toBase58()) return toRpcAccount(SystemProgram.programId, nativeLamports, Buffer.alloc(0));
+          if (a === wsolAta.toBase58()) return null;
+          return null;
+        })
+      };
+    }
+    if (method === 'getTokenAccountsByOwner') {
+      tokenAccountCalls++;
+      return {context: {slot: 1000}, value: []};
+    }
+    throw new Error(`Unexpected RPC: ${method}`);
+  };
+
+  const reconciler = createChainReconciler({
+    idlPath: IDL_PATH,
+    rpcCall,
+    useGpa: false,
+    tokenScanIntervalMs: 90_000,
+    nowFn: () => nowMs
+  });
+
+  // 1st call: cold cache -> runs both SPL + Token-2022 getTokenAccountsByOwner (2 calls)
+  const s1 = await reconciler.reconcileWallet(wallet);
+  assert.equal(s1.tokenScanCached, false);
+  assert.equal(tokenAccountCalls, 2);
+
+  // 2nd call 10s later, idle & balance unchanged -> cache HIT (0 new getTokenAccountsByOwner calls)
+  nowMs += 10_000;
+  const s2 = await reconciler.reconcileWallet(wallet);
+  assert.equal(s2.tokenScanCached, true);
+  assert.equal(tokenAccountCalls, 2);
+
+  // 3rd call 10s later, native SOL changed -> immediate invalidation (2 new calls)
+  nowMs += 10_000;
+  nativeLamports = 1_999_995_000n;
+  const s3 = await reconciler.reconcileWallet(wallet);
+  assert.equal(s3.tokenScanCached, false);
+  assert.equal(tokenAccountCalls, 4);
+
+  // 4th call 10s later, forceFullTokenScan: true -> bypasses cache (2 new calls)
+  nowMs += 10_000;
+  const s4 = await reconciler.reconcileWallet(wallet, {forceFullTokenScan: true});
+  assert.equal(s4.tokenScanCached, false);
+  assert.equal(tokenAccountCalls, 6);
+
+  // 5th call 95s later -> interval expired, runs full scan (2 new calls)
+  nowMs += 95_000;
+  const s5 = await reconciler.reconcileWallet(wallet);
+  assert.equal(s5.tokenScanCached, false);
+  assert.equal(tokenAccountCalls, 8);
+
+  // 6th call: verify non-ATA WSOL account disables cache so auxiliary WSOL accounts are never hidden
+  const nonAtaWsol = Keypair.generate().publicKey;
+  let nonAtaCalls = 0;
+  const nonAtaReconciler = createChainReconciler({
+    idlPath: IDL_PATH,
+    useGpa: false,
+    tokenScanIntervalMs: 90_000,
+    nowFn: () => nowMs,
+    rpcCall: async (method, params) => {
+      if (method === 'getMultipleAccounts') {
+        return {
+          context: {slot: 1005},
+          value: params[0].map(a => a === wallet.toBase58() ? toRpcAccount(SystemProgram.programId, nativeLamports, Buffer.alloc(0)) : null)
+        };
+      }
+      if (method === 'getTokenAccountsByOwner') {
+        nonAtaCalls++;
+        if (params[1]?.programId === TOKEN_PROGRAM_ID.toBase58()) {
+          return {
+            context: {slot: 1005},
+            value: [{
+              pubkey: nonAtaWsol.toBase58(),
+              account: toRpcAccount(TOKEN_PROGRAM_ID, 102_039_280n, encodeTokenAccountBuffer({mint: WSOL_MINT, owner: wallet, amount: 100_000_000n, isNative: true}))
+            }]
+          };
+        }
+        return {context: {slot: 1005}, value: []};
+      }
+      throw new Error(`Unexpected RPC: ${method}`);
+    }
+  });
+  const na1 = await nonAtaReconciler.reconcileWallet(wallet);
+  assert.equal(na1.tokenScanCached, false);
+  assert.equal(nonAtaCalls, 2);
+  nowMs += 10_000;
+  const na2 = await nonAtaReconciler.reconcileWallet(wallet);
+  assert.equal(na2.tokenScanCached, false, 'non-ATA WSOL account must disable idle token-scan cache');
+  assert.equal(nonAtaCalls, 4);
+});

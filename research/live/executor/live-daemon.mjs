@@ -127,6 +127,7 @@ const REJECT_REASON_ZH = Object.freeze({
   VR4_NON_CONSOLIDATING: 'VR(4) 过高，行情非震荡区间',
   EFFICIENCY_TRENDING: '路径效率过高，处于单边趋势中',
   STRESS_DUMP: '检测到急跌/砸盘风险，禁止入场',
+  DOWNTREND_BLOCKED: '中期持续下跌趋势（接飞刀拦截），暂避入场',
   TOXIC_FLOW_30S_BLOCKED: '30秒有毒流 Markout 超标，暂避入场',
   FLAT_QUANTIZED_PRICE_SERIES: '价格无实质跳动，等待真实波动',
   NEGATIVE_EV_NO_LP: 'Feynman-Kac 净期望收益为负，持纯 SOL 观望',
@@ -500,6 +501,7 @@ export function createLiveDaemon({
   pauseShadowArenaWhenLiveRunning = true,
   riskConfig = {},
   policyConfig = {},
+  initialRuntimeConfig = null,
   reconciler = null,
   txExecutor = null,
   liquidator = null,
@@ -576,7 +578,7 @@ export function createLiveDaemon({
   const onRpcCallMetric = evt => quotaTracker.record(evt);
   let quotaLoaded = false;
   let cachedWithdrawLock = null;
-  let activeRuntimeConfig = null;
+  let activeRuntimeConfig = initialRuntimeConfig ? {...initialRuntimeConfig} : null;
 
   function isStandbyUnconfigured() {
     if (!activeWallet) return true;
@@ -609,6 +611,8 @@ export function createLiveDaemon({
       rpcCall,
       fetcher,
       positionsDir: resolvedPositionsDir,
+      tokenScanIntervalMs: 90_000,
+      nowFn,
       onRpcCall: onRpcCallMetric
     });
   }
@@ -658,6 +662,7 @@ export function createLiveDaemon({
   const defaultMinSampleIntervalMs = Math.max(1000, Math.floor((Number(heartbeatMs) || DEFAULT_HEARTBEAT_MS) * 0.8));
   const policy = policyEngine ?? createPositiveEvPolicyEngine({
     minSampleIntervalMs: defaultMinSampleIntervalMs,
+    maxSampleGapMs: 120_000,
     requireFreshSnapshot: true,
     maxSnapshotAgeMs: effMaxSnapshotAgeMs,
     ...policyConfig
@@ -764,6 +769,7 @@ export function createLiveDaemon({
       },
       onAlert: async alert => {
         const modeTag = effectiveDryRun ? '[DRY-RUN]' : '[LIVE]';
+        safeLog('WARN', `${modeTag} Risk alert ${alert.event}: ${alert.reason || alert.error || alert.operatorReason || 'triggered'}`);
         if (alert.event === 'KILLSWITCH_TRIGGERED' || alert.event === 'KILLSWITCH_FLATTEN_RETRY') {
           await tg.send(
             `${modeTag} ${alert.event === 'KILLSWITCH_FLATTEN_RETRY' ? 'KILL-SWITCH FLATTEN RETRY' : 'KILL-SWITCH TRIGGERED!'}\nReason: ${alert.reason}\nRef NAV: ${Number(alert.referenceNavSol || 0).toFixed(4)} SOL -> Current: ${Number(alert.currentNavSol || 0).toFixed(4)} SOL\nFlatten: ${alert.flattenStatus}${alert.flattenError ? ` (${alert.flattenError})` : ''}\nLockfile: ${alert.killSwitchPath}`
@@ -809,8 +815,11 @@ export function createLiveDaemon({
     startedAtMs: nowFn(),
     simTxPassCount: 0,
     simTxFailCount: 0,
-    wsReconnects: 0
+    wsReconnects: 0,
+    wsVerifiedAtMs: null,
+    wsMessageCount: 0
   };
+  let dryRunWsProbePools = [];
 
   let lastCandidateFunnel = {
     updatedAtMs: 0,
@@ -1657,6 +1666,10 @@ export function createLiveDaemon({
 
     const modeTag = effectiveDryRun ? '[DRY-RUN]' : '[LIVE]';
     const label = isBreakdown ? 'STOP-LOSS BREAKDOWN' : 'HARVEST BOUNCE PURE SOL';
+    safeLog(
+      'INFO',
+      `${modeTag} CLOSE ${label} (${source}) pool=${position.pool} pos=${position.address} trigger=${decision.trigger} activeId=${market.activeId} out=${realizedSolOut.toFixed(6)}SOL rent=+${rentRecoveredSol.toFixed(5)}SOL status=${closeReceipt.status}`
+    );
     await tg.send(
       `${modeTag} ${label} (${source})\nPool: ${position.pool}\nPosition: ${position.address}\nTrigger: ${decision.trigger} (activeId=${market.activeId}, range=[${position.lowerBinId}..${position.upperBinId}])\nOut: ${realizedSolOut.toFixed(6)} SOL | Rent: +${rentRecoveredSol.toFixed(5)} SOL | Gas: ${gasSol.toFixed(6)} SOL${liquidationReceipt ? `\nJupiter: ${liquidationReceipt.status} (${solFromJup.toFixed(6)} SOL)` : ''}`
     );
@@ -1691,6 +1704,8 @@ export function createLiveDaemon({
 
     const activeCoder = await ensureCoder();
     const decoded = decodeLbPairWsBytes(data, activeCoder, Math.floor(receivedAt / 1000));
+    dryRunHealthState.wsVerifiedAtMs = receivedAt;
+    dryRunHealthState.wsMessageCount++;
     const refPos = currentPositions[0];
     const decimalsX = refPos.decimalsX ?? 6;
     const decimalsY = refPos.decimalsY ?? 9;
@@ -1781,6 +1796,23 @@ export function createLiveDaemon({
     }
     const positions = activePositionsByPool.get(pool);
     if (!positions || positions.length === 0) {
+      const sub = wsSubscriptions.get(pool);
+      if (effectiveDryRun && sub?.isDryRunProbe) {
+        try {
+          const activeCoder = await ensureCoder();
+          const decoded = decodeLbPairWsBytes(data, activeCoder, Math.floor(receivedAt / 1000));
+          const firstVerify = dryRunHealthState.wsVerifiedAtMs === null;
+          dryRunHealthState.wsVerifiedAtMs = receivedAt;
+          dryRunHealthState.wsMessageCount++;
+          if (firstVerify) {
+            safeLog('INFO', `[DRY-RUN] WS verified on probe pool ${pool} (slot=${slot}, activeId=${decoded.activeId})`);
+          }
+          return {handled: true, dryRunProbe: true, pool, slot, activeId: decoded.activeId};
+        } catch (err) {
+          safeLog('WARN', `[DRY-RUN] WS probe decode failed for ${pool}: ${err?.message || err}`);
+          return {handled: false, dryRunProbe: true, reason: 'WS_PROBE_DECODE_ERROR', pool};
+        }
+      }
       return {handled: false, reason: 'NO_ACTIVE_POSITION_FOR_POOL', pool};
     }
 
@@ -1807,6 +1839,15 @@ export function createLiveDaemon({
    */
   async function syncWsSubscriptions() {
     const desiredPools = new Set(activePositionsByPool.keys());
+    const probePoolsSet = new Set();
+    if (effectiveDryRun && !isPaused && !isStandbyUnconfigured() && !guard.isKillSwitchActive() && desiredPools.size === 0) {
+      for (const p of dryRunWsProbePools) {
+        if (p) {
+          desiredPools.add(p);
+          probePoolsSet.add(p);
+        }
+      }
+    }
     const ws = desiredPools.size > 0 || wsSubscriptions.size > 0 ? ensureWsSubscriber() : null;
     if (!ws) return {subscribed: 0, unsubscribed: 0, reconnected: 0, activeCount: 0};
 
@@ -1814,12 +1855,14 @@ export function createLiveDaemon({
     let unsubscribed = 0;
     let reconnected = 0;
 
-    // Unsubscribe pools we no longer hold
+    // Unsubscribe pools we no longer hold (or probe pools that changed)
     for (const [pool, sub] of [...wsSubscriptions.entries()]) {
       if (!desiredPools.has(pool)) {
         await ws.unsubscribe(sub.subId);
         wsSubscriptions.delete(pool);
         unsubscribed++;
+      } else {
+        sub.isDryRunProbe = probePoolsSet.has(pool);
       }
     }
 
@@ -1827,6 +1870,7 @@ export function createLiveDaemon({
     const connecting = typeof ws.isConnecting === 'function' ? ws.isConnecting() : false;
     const connected = typeof ws.isConnected === 'function' ? ws.isConnected() : true;
     if (!connected && !connecting && desiredPools.size > 0) {
+      safeLog('WARN', `WS disconnected with ${desiredPools.size} desired pool(s); reconnecting...`);
       for (const [pool, sub] of [...wsSubscriptions.entries()]) {
         await ws.unsubscribe(sub.subId);
         wsSubscriptions.delete(pool);
@@ -1834,11 +1878,14 @@ export function createLiveDaemon({
       if (typeof ws.reconnect === 'function') {
         await ws.reconnect();
       }
+      dryRunHealthState.wsVerifiedAtMs = null;
       reconnected = desiredPools.size;
+      safeLog('INFO', `WS reconnected; re-subscribing ${reconnected} pool(s)`);
     }
 
     for (const pool of desiredPools) {
       if (wsSubscriptions.has(pool)) continue;
+      const isDryRunProbe = probePoolsSet.has(pool);
       const subId = await ws.subscribe(pool, update => {
         if (!update?.data || update.data.length === 0) return;
         handleWsLbPairUpdate({
@@ -1850,8 +1897,9 @@ export function createLiveDaemon({
           safeLog('ERROR', `WS handler error for ${pool}: ${err?.message || err}`);
         });
       });
-      wsSubscriptions.set(pool, {subId, subscribedAt: nowFn()});
+      wsSubscriptions.set(pool, {subId, subscribedAt: nowFn(), isDryRunProbe});
       subscribed++;
+      safeLog('INFO', `WS subscribed pool=${pool}${isDryRunProbe ? ' (dry-run probe)' : ''}`);
     }
 
     return {subscribed, unsubscribed, reconnected, activeCount: wsSubscriptions.size};
@@ -1918,6 +1966,7 @@ export function createLiveDaemon({
       lastCycleError = null;
     } catch (err) {
       lastCycleError = sanitize(err?.message || String(err));
+      safeLog('WARN', `Heartbeat #${cycleCount} RPC reconcile error: ${lastCycleError}`);
       await guard.recordRpcFailure(err, nowFn());
       await writeLiveStatus();
       return {
@@ -1940,6 +1989,7 @@ export function createLiveDaemon({
       typeof wsInstance.isConnected !== 'function' ||
       wsInstance.isConnected();
     if (!wsHealthy) {
+      safeLog('WARN', `Heartbeat #${cycleCount} WS unhealthy (subscribed=${wsSubscriptions.size})`);
       await guard.recordRpcFailure(new Error('WS_DISCONNECTED'), nowFn());
     } else {
       await guard.recordRpcHealthy(nowFn());
@@ -2383,26 +2433,8 @@ export function createLiveDaemon({
           continue;
         }
 
-        if (effectiveDryRun) {
-          const lastSimAt = dryRunSimulatedOpens.get(pool) ?? 0;
-          if (lastSimAt > 0 && nowFn() - lastSimAt < dryRunSimCooldownMs) {
-            funnelRows.push({
-              pool,
-              pair: pairLabel,
-              tier: candTier,
-              samples: minSamplesCfg,
-              minSamples: minSamplesCfg,
-              vr4: null,
-              efficiency: null,
-              toxicMarkoutBps: null,
-              netEvDailyPct: null,
-              status: 'COOLDOWN',
-              rejectCode: 'DRY_RUN_COOLDOWN',
-              rejectReasonZh: translateRejectReasonZh('DRY_RUN_COOLDOWN')
-            });
-            continue;
-          }
-        }
+        const lastSimAt = effectiveDryRun ? (dryRunSimulatedOpens.get(pool) ?? 0) : 0;
+        const inDryRunCooldown = effectiveDryRun && lastSimAt > 0 && (nowFn() - lastSimAt < dryRunSimCooldownMs);
 
         const existingWsolSol = Number(remainingWsolLamports) / 1e9;
         const allocSol = guard.computeSafeAllocSol({
@@ -2412,21 +2444,48 @@ export function createLiveDaemon({
           nativeSol: remainingNativeSol,
           existingWsolSol
         });
-        const budget = await guard.canOpenPosition({
-          requestedSol: allocSol,
-          activePositionsCount: activeCount,
-          currentDeployedSol: deployedSol,
-          spendableLiquidSol: spendableSol,
-          nativeSol: remainingNativeSol,
-          existingWsolSol,
-          nowMs: nowFn()
-        });
-        if (!budget.allowed) break;
+        let budget = null;
+        if (!inDryRunCooldown) {
+          budget = await guard.canOpenPosition({
+            requestedSol: allocSol,
+            activePositionsCount: activeCount,
+            currentDeployedSol: deployedSol,
+            spendableLiquidSol: spendableSol,
+            nativeSol: remainingNativeSol,
+            existingWsolSol,
+            nowMs: nowFn()
+          });
+          if (!budget.allowed) break;
+        }
 
         const openRes = await withPoolLock(pool, async () => {
           const market = await resolveMarketSnapshot(pool, cand);
           if (!market) return null;
           funnelOnchainProbed++;
+          if (inDryRunCooldown) {
+            // Keep sampling on-chain price series during DRY_RUN cooldown so there are no blind gaps
+            const obs = policy.observeMarket(market);
+            const feat = obs?.features ?? null;
+            const samples = Number(feat?.sampleCount ?? 0);
+            if (feat?.ready) funnelSeriesReady++;
+            funnelRows.push({
+              pool,
+              pair: pairLabel,
+              tier: candTier,
+              samples,
+              minSamples: minSamplesCfg,
+              vr4: feat?.vr4 != null ? Number(feat.vr4.toFixed(3)) : null,
+              efficiency: feat?.efficiency != null ? Number(feat.efficiency.toFixed(3)) : null,
+              toxicMarkoutBps: Number.isFinite(Number(obs?.toxicFlow?.bidMarkoutBps))
+                ? Number(Number(obs.toxicFlow.bidMarkoutBps).toFixed(1))
+                : null,
+              netEvDailyPct: null,
+              status: 'COOLDOWN',
+              rejectCode: 'DRY_RUN_COOLDOWN',
+              rejectReasonZh: translateRejectReasonZh('DRY_RUN_COOLDOWN')
+            });
+            return {status: 'DRY_RUN_COOLDOWN', pool};
+          }
           if (market.mintX && (activeMintXs.has(market.mintX) || inFlightMints.has(market.mintX) || openedMintsThisCycle.has(market.mintX))) {
             funnelRows.push({
               pool,
@@ -2600,16 +2659,22 @@ export function createLiveDaemon({
               });
 
               const modeTag = effectiveDryRun ? '[DRY-RUN]' : '[LIVE]';
+              safeLog(
+                'INFO',
+                `${modeTag} OPEN ${cand.symbolX || pool}/SOL pool=${pool} pos=${receipt.positionPubkey} bins=[${decision.plan.lowerBinId}..${decision.plan.upperBinId}](${decision.plan.binCount}) size=${decision.plan.amountYSol.toFixed(4)}SOL ev=+${Number(decision.ev?.netEvDailyPct || 0).toFixed(2)}%/d status=${receipt.status}`
+              );
               await tg.send(
                 `${modeTag} OPEN PURE SOL BID\nPool: ${cand.symbolX || pool} (${pool})\nPosition: ${receipt.positionPubkey}\nRange: [${decision.plan.lowerBinId}..${decision.plan.upperBinId}] (${decision.plan.binCount} bins)\nSize: ${decision.plan.amountYSol.toFixed(4)} SOL | Model EV: +${Number(decision.ev?.netEvDailyPct || 0).toFixed(2)}%/d`
               );
             } else {
+              safeLog('WARN', `${effectiveDryRun ? '[DRY-RUN]' : '[LIVE]'} OPEN FAILED pool=${pool} status=${receipt.status}`);
               if (effectiveDryRun) dryRunHealthState.simTxFailCount++;
               await guard.recordTxFailure(new Error(`OPEN_STATUS_${receipt.status}`), {pool});
             }
 
             return receipt;
           } catch (err) {
+            safeLog('WARN', `${effectiveDryRun ? '[DRY-RUN]' : '[LIVE]'} OPEN ERROR pool=${pool}: ${err?.message || err}`);
             if (effectiveDryRun) dryRunHealthState.simTxFailCount++;
             await guard.recordTxFailure(err, {action: 'OPEN_PURE_SOL_BID', pool});
             return {status: 'ERROR', pool, error: sanitize(err?.message || String(err))};
@@ -2646,11 +2711,28 @@ export function createLiveDaemon({
         candidates: topRows,
         topCandidates: topRows
       };
+
+      // In DRY_RUN with 0 active positions, keep 1 active candidate pool subscribed on WS to verify WS health
+      if (effectiveDryRun && activePositionsByPool.size === 0) {
+        const probePool = topRows.find(r => r?.pool)?.pool ||
+          candList.map(c => String(c?.pool || c?.address || '').trim()).find(Boolean) ||
+          null;
+        dryRunWsProbePools = probePool ? [probePool] : [];
+      } else {
+        dryRunWsProbePools = [];
+      }
+    } else if (!effectiveDryRun || activePositionsByPool.size > 0 || isPaused) {
+      dryRunWsProbePools = [];
     }
 
-    // Ensure any newly opened positions are subscribed on WS
+    // Ensure any newly opened positions (or DRY_RUN probe pool) are subscribed on WS
     await syncWsSubscriptions();
     await writeLiveStatus();
+
+    const elapsedMs = nowFn() - cycleStartMs;
+    if (elapsedMs > 1500) {
+      safeLog('WARN', `Heartbeat #${cycleCount} high latency: ${elapsedMs}ms (mode=${getMode()}, positions=${[...activePositionsByPool.values()].reduce((s, l) => s + l.length, 0)})`);
+    }
 
     return {
       cycle: cycleCount,
@@ -2671,7 +2753,7 @@ export function createLiveDaemon({
       openActions,
       candidateFunnel: lastCandidateFunnel,
       rpcQuota: quotaTracker.getSnapshot(),
-      elapsedMs: nowFn() - cycleStartMs,
+      elapsedMs,
       riskStatus: guard.getStatus()
     };
   }
@@ -2681,6 +2763,13 @@ export function createLiveDaemon({
     const curMode = getMode();
     const activeTimer = curMode !== 'STANDBY_UNCONFIGURED' && curMode !== 'PAUSED';
     const continuousUptimeMs = activeTimer ? Math.max(0, nowMs - dryRunHealthState.startedAtMs) : 0;
+    const wsConnected = !wsInstance
+      ? false
+      : (typeof wsInstance.isConnected === 'function' ? Boolean(wsInstance.isConnected()) : true);
+    const wsRequired = Boolean(activeWsUrl || activeRpcUrl);
+    const wsVerified = !wsRequired || Boolean(
+      wsConnected && dryRunHealthState.wsVerifiedAtMs !== null
+    );
     const qualifiedForLiveArm = Boolean(
       activeTimer &&
       activeWallet &&
@@ -2688,6 +2777,7 @@ export function createLiveDaemon({
       activeRpcUrl &&
       !guard.isKillSwitchActive() &&
       dryRunHealthState.simTxFailCount === 0 &&
+      wsVerified &&
       continuousUptimeMs >= 2 * 3600 * 1000
     );
     return {
@@ -2696,6 +2786,9 @@ export function createLiveDaemon({
       simTxPassCount: dryRunHealthState.simTxPassCount,
       simTxFailCount: dryRunHealthState.simTxFailCount,
       wsReconnects: dryRunHealthState.wsReconnects,
+      wsVerified,
+      wsVerifiedAtMs: dryRunHealthState.wsVerifiedAtMs,
+      wsMessageCount: dryRunHealthState.wsMessageCount,
       qualifiedForLiveArm
     };
   }
@@ -2738,11 +2831,12 @@ export function createLiveDaemon({
     const positionsRentSol = activePosFlat.reduce((s, p) => s + p.rentSol, 0);
     const residualTokensSol = (lastSnapshot?.residualTokens ?? []).reduce((s, t) => s + Number(t.valueSol || 0), 0);
 
-    const effectiveCfg = activeRuntimeConfig ?? {
+    const effectiveCfg = {
+      ...(activeRuntimeConfig || {}),
       rpcUrl: activeRpcUrl,
       wsUrl: activeWsUrl || '',
       walletPubkey: activeWallet || '',
-      keypairPath: activeKeypair ? join(resolvedDataDir, 'wallet-keypair.json') : '',
+      keypairPath: activeRuntimeConfig?.keypairPath || (activeKeypair ? join(resolvedDataDir, 'wallet-keypair.json') : ''),
       jupiterApiBase: activeJupiterApiBase,
       jupiterApiKey: activeJupiterApiKey || '',
       telegramBotToken: activeTelegramBotToken || '',
@@ -2759,7 +2853,8 @@ export function createLiveDaemon({
       zanMonthlyCreditLimit: quotaTracker.getSnapshot(nowMs).monthlyCreditLimit,
       zanDailyCreditBudget: quotaTracker.getSnapshot(nowMs).dailyCreditBudget,
       pauseShadowArenaWhenLiveRunning: activePauseShadowArena,
-      maxCandidatesWhenIdle: activeMaxCandidatesWhenIdle
+      maxCandidatesWhenIdle: activeMaxCandidatesWhenIdle,
+      updatedAt: activeRuntimeConfig?.updatedAt ?? null
     };
 
     const wsConnected = !wsInstance
@@ -2788,7 +2883,11 @@ export function createLiveDaemon({
         residualTokensSol: Number(residualTokensSol.toFixed(8))
       },
       activePositions: activePosFlat,
-      candidateFunnel: lastCandidateFunnel,
+      candidateFunnel: {
+        updatedAtMs: lastCandidateFunnel.updatedAtMs,
+        stages: lastCandidateFunnel.stages,
+        topCandidates: lastCandidateFunnel.topCandidates
+      },
       riskStatus: guard.getStatus(),
       dryRunHealth: buildDryRunHealth(),
       rpcQuota: quotaTracker.getSnapshot(nowMs),
@@ -2855,9 +2954,12 @@ export function createLiveDaemon({
       try { await wsInstance.close(); } catch {}
       wsInstance = null;
       wsSubscriptions.clear();
-      if (activeRpcUrl && activePositionsByPool.size > 0) {
+      dryRunHealthState.wsVerifiedAtMs = null;
+      if (activeRpcUrl && (activePositionsByPool.size > 0 || (effectiveDryRun && dryRunWsProbePools.length > 0))) {
         await syncWsSubscriptions().catch(() => {});
       }
+    } else if (recreateWs) {
+      dryRunHealthState.wsVerifiedAtMs = null;
     }
   }
 
@@ -2964,6 +3066,8 @@ export function createLiveDaemon({
           dryRunHealthState.simTxPassCount = 0;
           dryRunHealthState.simTxFailCount = 0;
           dryRunHealthState.wsReconnects = 0;
+          dryRunHealthState.wsVerifiedAtMs = null;
+          dryRunHealthState.wsMessageCount = 0;
         }
         const status = await writeLiveStatus();
         return {id, ok: true, cmd, mode: getMode(), configSummary: status?.configSummary ?? null};
@@ -2980,7 +3084,9 @@ export function createLiveDaemon({
           isPaused = true;
           effectiveDryRun = true;
           effectiveArmed = false;
+          dryRunWsProbePools = [];
           await rebuildLiveClients();
+          await syncWsSubscriptions().catch(() => {});
           activeRuntimeConfig = await saveRuntimeConfig(resolvedDataDir, {paused: true, dryRun: true, liveTradingArmed: false}).catch(() => activeRuntimeConfig);
           const status = await writeLiveStatus();
           return {id, ok: true, cmd, mode: getMode(), status};
@@ -2993,6 +3099,8 @@ export function createLiveDaemon({
           effectiveArmed = false;
           if (prevMode !== 'DRY_RUN') {
             dryRunHealthState.startedAtMs = nowFn();
+            dryRunHealthState.wsVerifiedAtMs = null;
+            dryRunHealthState.wsMessageCount = 0;
           }
           await rebuildLiveClients();
           activeRuntimeConfig = await saveRuntimeConfig(resolvedDataDir, {paused: false, dryRun: true, liveTradingArmed: false}).catch(() => activeRuntimeConfig);
@@ -3027,7 +3135,8 @@ export function createLiveDaemon({
           try {
             const freshSnap = await chainReconciler.reconcileWallet(activeWallet, {
               knownPoolByMint: buildKnownPoolByMint(),
-              includeV1Positions: false
+              includeV1Positions: false,
+              forceFullTokenScan: true
             });
             if (freshSnap) {
               lastSnapshot = freshSnap;
@@ -3052,7 +3161,9 @@ export function createLiveDaemon({
         isPaused = false;
         effectiveDryRun = false;
         effectiveArmed = true;
+        dryRunWsProbePools = [];
         await rebuildLiveClients();
+        await syncWsSubscriptions().catch(() => {});
         activeRuntimeConfig = await saveRuntimeConfig(resolvedDataDir, {paused: false, dryRun: false, liveTradingArmed: true}).catch(() => activeRuntimeConfig);
         await tg.send(`[LIVE] Operator ARMED LIVE SOL execution mode.\nWallet: ${activeWallet}\nNative SOL: ${nativeSolCheck.toFixed(4)} SOL`);
         const status = await writeLiveStatus();
@@ -3083,7 +3194,8 @@ export function createLiveDaemon({
             try {
               const postSnap = await chainReconciler.reconcileWallet(activeWallet, {
                 knownPoolByMint: buildKnownPoolByMint(),
-                includeV1Positions: true
+                includeV1Positions: true,
+                forceFullTokenScan: true
               });
               if (postSnap) {
                 lastSnapshot = postSnap;
@@ -3128,7 +3240,8 @@ export function createLiveDaemon({
           try {
             const freshSnap = await chainReconciler.reconcileWallet(activeWallet, {
               knownPoolByMint: buildKnownPoolByMint(),
-              includeV1Positions: true
+              includeV1Positions: true,
+              forceFullTokenScan: true
             });
             if (freshSnap) {
               lastSnapshot = freshSnap;
@@ -3200,6 +3313,8 @@ export function createLiveDaemon({
           dryRunHealthState.simTxPassCount = 0;
           dryRunHealthState.simTxFailCount = 0;
           dryRunHealthState.wsReconnects = 0;
+          dryRunHealthState.wsVerifiedAtMs = null;
+          dryRunHealthState.wsMessageCount = 0;
         }
         await writeLiveStatus();
         return {id, ok: true, cmd, walletPubkey: initRes.walletPubkey, keypairPath: initRes.keypairPath};
@@ -3214,7 +3329,8 @@ export function createLiveDaemon({
           try {
             const freshSnap = await chainReconciler.reconcileWallet(activeWallet, {
               knownPoolByMint: buildKnownPoolByMint(),
-              includeV1Positions: true
+              includeV1Positions: true,
+              forceFullTokenScan: true
             });
             if (freshSnap) {
               lastSnapshot = freshSnap;
@@ -3582,6 +3698,7 @@ async function main() {
     liveTradingArmed,
     paused: Boolean(runtimeCfg?.paused),
     riskConfig: runtimeCfg?.updatedAt ? runtimeCfg.riskCaps : {},
+    initialRuntimeConfig: runtimeCfg,
     zanMonthlyCreditLimit: runtimeCfg?.zanMonthlyCreditLimit ?? 50_000_000,
     zanDailyCreditBudget: runtimeCfg?.zanDailyCreditBudget ?? null,
     pauseShadowArenaWhenLiveRunning: runtimeCfg?.pauseShadowArenaWhenLiveRunning !== false,

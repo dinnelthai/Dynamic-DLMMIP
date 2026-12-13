@@ -2694,3 +2694,249 @@ test('Wave 1: STANDBY_UNCONFIGURED boot, live-status.json candidate funnel, and 
     await rm(dir, {recursive: true, force: true});
   }
 });
+
+test('P0-2 & P2-5/P2-6: DRY_RUN WS probe verifies WS for qualifiedForLiveArm, DRY_RUN_COOLDOWN keeps sampling, configSummary.updatedAt & deduplicated live-status.json', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dlmm-daemon-p02-'));
+  try {
+    const kp = Keypair.generate();
+    const wallet = kp.publicKey.toBase58();
+    const candPool = makePubkey(0x91).toBase58();
+    const candMint = makePubkey(0x92).toBase58();
+    const lbPairBuf = await encodeLbPairBytes({
+      mintX: makePubkey(0x92),
+      vaultX: makePubkey(0x93),
+      vaultY: makePubkey(0x94),
+      activeId: -500,
+      binStep: 20
+    });
+
+    let nowMs = 1_750_000_000_000;
+    const logs = [];
+    const wsCallbacks = new Map();
+    const mockWs = {
+      connected: true,
+      isConnected: () => mockWs.connected,
+      isConnecting: () => false,
+      subscribe: async (pool, cb) => {
+        wsCallbacks.set(pool, cb);
+        return `sub-${pool}`;
+      },
+      unsubscribe: async () => {},
+      reconnect: async () => { mockWs.connected = true; },
+      close: async () => {}
+    };
+
+    let openCalls = 0;
+    let slotCounter = 320_000_000;
+    const reconcileCalls = [];
+    const runtimeUpdatedAt = '2026-12-13T08:00:00.000Z';
+
+    const daemon = createLiveDaemon({
+      walletPubkey: wallet,
+      walletKeypair: kp,
+      rpcUrl: 'https://api.mainnet-beta.solana.com',
+      dataDir: dir,
+      dryRun: true,
+      dryRunSimCooldownMs: 300_000,
+      initialRuntimeConfig: {
+        rpcUrl: 'https://api.mainnet-beta.solana.com',
+        walletPubkey: wallet,
+        dryRun: true,
+        updatedAt: runtimeUpdatedAt
+      },
+      policyConfig: {minPriceSamples: 2, minSampleIntervalMs: 0},
+      nowFn: () => nowMs,
+      onLog: (level, msg) => logs.push(`[${level}] ${msg}`),
+      wsSubscriber: mockWs,
+      reconciler: {
+        reconcileWallet: async (_w, opts = {}) => {
+          reconcileCalls.push(opts);
+          return makeSnapshot({wallet, totalNavSol: 5.0, spendableLiquidSol: 5.0, positions: []});
+        }
+      },
+      txExecutor: {
+        executeOpenPureSolBid: async () => {
+          openCalls++;
+          return {status: 'DRY_RUN_SIMULATED', broadcasted: false, positionPubkey: makePubkey(0x99).toBase58()};
+        }
+      },
+      fetchCandidates: async () => [{
+        pool: candPool,
+        mintX: candMint,
+        mintY: WSOL_MINT,
+        symbolX: 'STONK',
+        assetTier: 'MEME_VETERAN',
+        decimalsX: 6,
+        decimalsY: 9,
+        tvl: 200_000,
+        vol24h: 1_500_000,
+        fees24h: 3500,
+        binStep: 20,
+        baseFeePct: 0.2,
+        dynFeePct: 0.2,
+        holders: 25_000,
+        marketCap: 25_000_000,
+        solUsd: 180
+      }],
+      fetchMarket: async () => {
+        slotCounter += 25;
+        return {
+          pool: candPool,
+          slot: slotCounter,
+          receivedAt: nowMs,
+          activeId: -500,
+          binStep: 20,
+          activePrice: 0.001 * (slotCounter % 50 === 0 ? 1.001 : 0.999),
+          mintX: candMint,
+          mintY: WSOL_MINT,
+          vaultX: makePubkey(0x93).toBase58(),
+          vaultY: makePubkey(0x94).toBase58(),
+          exitDepthQuote: 20,
+          totalPoolY: 40,
+          binMap: new Map()
+        };
+      },
+      telegram: {enabled: false, send: async () => ({sent: false}), getStats: () => ({enabled: false, sentCount: 0, errorCount: 0})}
+    });
+
+    // Heartbeat 1: subscribes top candidate pool on WS as dry-run probe
+    const hb1 = await daemon.runHeartbeatCycle();
+    assert.equal(hb1.ok, true);
+    assert.equal(wsCallbacks.has(candPool), true, 'DRY_RUN must subscribe top candidate pool on WS');
+
+    // Even after 2h uptime, qualifiedForLiveArm MUST be false before WS delivers a verified message
+    nowMs += 2 * 3600 * 1000 + 5000;
+    const stBeforeWs = daemon.buildLiveStatusSnapshot();
+    assert.equal(stBeforeWs.dryRunHealth.wsVerified, false);
+    assert.equal(stBeforeWs.dryRunHealth.qualifiedForLiveArm, false);
+
+    // Check P2-6: configSummary.updatedAt preserved & live-status.json candidateFunnel deduplicated
+    assert.equal(stBeforeWs.configSummary.updatedAt, runtimeUpdatedAt);
+    assert.ok(Array.isArray(stBeforeWs.candidateFunnel.topCandidates));
+    assert.equal('candidates' in stBeforeWs.candidateFunnel, false, 'live-status.json should not duplicate candidates alongside topCandidates');
+
+    // Malformed WS bytes on probe pool must NOT verify WS or increment wsMessageCount
+    const badRes = await daemon.handleWsLbPairUpdate({pool: candPool, data: Buffer.from([1, 2, 3, 4]), slot: slotCounter + 1, receivedAt: nowMs});
+    assert.equal(badRes.handled, false);
+    assert.equal(badRes.reason, 'WS_PROBE_DECODE_ERROR');
+    const stAfterBadWs = daemon.buildLiveStatusSnapshot();
+    assert.equal(stAfterBadWs.dryRunHealth.wsVerified, false);
+    assert.equal(stAfterBadWs.dryRunHealth.wsMessageCount, 0);
+    assert.equal(stAfterBadWs.dryRunHealth.qualifiedForLiveArm, false);
+
+    // Deliver a real LbPair WS update on the probe pool -> wsVerified becomes true -> qualifiedForLiveArm becomes true
+    const probeRes = await daemon.handleWsLbPairUpdate({pool: candPool, data: lbPairBuf, slot: slotCounter + 2, receivedAt: nowMs});
+    assert.equal(probeRes.handled, true);
+    assert.equal(probeRes.dryRunProbe, true);
+
+    const stAfterWs = daemon.buildLiveStatusSnapshot();
+    assert.equal(stAfterWs.dryRunHealth.wsVerified, true);
+    assert.equal(stAfterWs.dryRunHealth.wsMessageCount, 1);
+    assert.equal(stAfterWs.dryRunHealth.qualifiedForLiveArm, true);
+    assert.ok(logs.some(l => l.includes('WS subscribed pool=') && l.includes('dry-run probe')));
+    assert.ok(logs.some(l => l.includes('WS verified on probe pool')));
+
+    // WS disconnect + reconnect must invalidate wsVerified until a new valid WS message arrives
+    mockWs.connected = false;
+    await daemon.syncWsSubscriptions();
+    assert.equal(daemon.buildLiveStatusSnapshot().dryRunHealth.wsVerified, false);
+    assert.equal(daemon.buildLiveStatusSnapshot().dryRunHealth.qualifiedForLiveArm, false);
+
+    // SET_MODE PAUSED must immediately clear dryRunWsProbePools & unsubscribe WS
+    const pauseRes = await daemon.handleControlCommand({id: 'p1', cmd: 'SET_MODE', payload: {mode: 'PAUSED'}});
+    assert.equal(pauseRes.ok, true);
+    assert.equal(pauseRes.status.wsStatus.subscribedPools.length, 0);
+
+    // Control-plane RESET_BREAKERS must pass forceFullTokenScan: true
+    reconcileCalls.length = 0;
+    const resetRes = await daemon.handleControlCommand({id: 'p2', cmd: 'RESET_BREAKERS', payload: {clearKillSwitch: true}});
+    assert.equal(resetRes.ok, true);
+    assert.equal(reconcileCalls.at(-1)?.forceFullTokenScan, true);
+
+    // Verify DRY_RUN_COOLDOWN still probes & records samples without re-calling executeOpenPureSolBid
+    await daemon.stop();
+
+    const dirCool = await mkdtemp(join(tmpdir(), 'dlmm-daemon-cool-'));
+    try {
+      let coolNow = 1_750_100_000_000;
+      let coolSlot = 330_000_000;
+      let coolOpenCalls = 0;
+      let observedCount = 0;
+      const stubPolicy = {
+        config: {minPriceSamples: 9},
+        observeMarket: () => {
+          observedCount++;
+          return {features: {sampleCount: observedCount, ready: true, vr4: 0.62, efficiency: 0.18}, toxicFlow: null};
+        },
+        evaluatePool: () => {
+          observedCount++;
+          return {
+            signal: 'OPEN_PURE_SOL_BID',
+            admitted: true,
+            assetTier: 'MEME_VETERAN',
+            features: {sampleCount: observedCount, ready: true, vr4: 0.62, efficiency: 0.18},
+            ev: {netEvDailyPct: 2.5},
+            plan: {
+              pool: candPool,
+              mintX: candMint,
+              mintY: WSOL_MINT,
+              lowerBinId: -512,
+              upperBinId: -501,
+              binCount: 12,
+              amountYSol: 1.0,
+              amountYRaw: '1000000000'
+            }
+          };
+        }
+      };
+      const dCool = createLiveDaemon({
+        walletPubkey: wallet,
+        walletKeypair: kp,
+        rpcUrl: 'https://api.mainnet-beta.solana.com',
+        dataDir: dirCool,
+        dryRun: true,
+        dryRunSimCooldownMs: 300_000,
+        nowFn: () => coolNow,
+        wsSubscriber: mockWs,
+        policyEngine: stubPolicy,
+        reconciler: {
+          reconcileWallet: async () => makeSnapshot({wallet, totalNavSol: 5.0, spendableLiquidSol: 5.0, positions: []})
+        },
+        txExecutor: {
+          executeOpenPureSolBid: async () => {
+            coolOpenCalls++;
+            return {status: 'DRY_RUN_SIMULATED', broadcasted: false, positionPubkey: makePubkey(0x9a).toBase58()};
+          }
+        },
+        fetchCandidates: async () => [{pool: candPool, mintX: candMint, mintY: WSOL_MINT, symbolX: 'STONK', assetTier: 'MEME_VETERAN'}],
+        fetchMarket: async () => {
+          coolSlot += 25;
+          return {pool: candPool, slot: coolSlot, receivedAt: coolNow, activeId: -500, binStep: 20, activePrice: 0.001, mintX: candMint, mintY: WSOL_MINT, binMap: new Map()};
+        },
+        telegram: {enabled: false, send: async () => ({sent: false}), getStats: () => ({enabled: false, sentCount: 0, errorCount: 0})}
+      });
+
+      const c1 = await dCool.runHeartbeatCycle();
+      assert.equal(c1.ok, true);
+      assert.equal(coolOpenCalls, 1);
+      assert.equal(observedCount, 1);
+
+      // 10s later: inside DRY_RUN_COOLDOWN -> MUST still probe & observeMarket (observedCount=2), NOT call executeOpenPureSolBid
+      coolNow += 10_000;
+      const c2 = await dCool.runHeartbeatCycle();
+      assert.equal(c2.ok, true);
+      assert.equal(coolOpenCalls, 1, 'must not re-open during DRY_RUN_COOLDOWN');
+      assert.equal(observedCount, 2, 'must keep sampling price series during DRY_RUN_COOLDOWN');
+      assert.equal(c2.candidateFunnel.topCandidates[0].status, 'COOLDOWN');
+      assert.equal(c2.candidateFunnel.topCandidates[0].rejectCode, 'DRY_RUN_COOLDOWN');
+      assert.equal(c2.candidateFunnel.topCandidates[0].samples, 2, 'samples must reflect real count, not hardcoded minSamplesCfg');
+      assert.equal(c2.candidateFunnel.topCandidates[0].vr4, 0.62);
+
+      await dCool.stop();
+    } finally {
+      await rm(dirCool, {recursive: true, force: true});
+    }
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});

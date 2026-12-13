@@ -905,3 +905,114 @@ test('P2-3: rejects farmed pools (has_farm=true in screenLiveCandidate and activ
   const enabledSafety = checkMarketSafety({...baseMkt, poolStatus: 0}, {nowMs});
   assert.equal(enabledSafety.ok, true);
 });
+
+test('P0-1: narrow 4-bin wall does not inflate fee capture and medium-horizon noisy falling knife is blocked (DOWNTREND_BLOCKED)', () => {
+  // 1. Narrow 4-bin EV calibration: 4-bin fee capture must scale down with nBins / visitedSpanBins
+  //    so narrow 4-bin walls cannot claim 60%+ of whole-pool fees on sparse pools.
+  const stonkMkt = makeSyntheticMarket({
+    poolSeed: 71,
+    mintX: STONK_MINT,
+    binStep: 20,
+    baseFeeBps: 20,
+    activeId: -3414,
+    bidDepthPerBinSol: 5.5,
+    askDepthPerBinSol: 5.5
+  });
+  const stonkCand = {
+    pool: stonkMkt.pool,
+    mintX: STONK_MINT,
+    mintY: WSOL_MINT,
+    symbolX: 'STONK',
+    assetTier: 'MEME_VETERAN',
+    tvl: 165000,
+    vol24h: 1200000,
+    fees24h: 2400,
+    fees30m: 52,
+    binStep: 20,
+    baseFeePct: 0.20,
+    varFeePct: 0,
+    holders: 24000,
+    marketCap: 22000000
+  };
+  const ev4 = computePureSolBidEvDaily({
+    cand: stonkCand,
+    market: stonkMkt,
+    binCount: 4,
+    sigma1h: 0.02,
+    vr4: 0.65,
+    kappa1h: 1.5,
+    allocSol: 1.0
+  });
+  const ev12 = computePureSolBidEvDaily({
+    cand: stonkCand,
+    market: stonkMkt,
+    binCount: 12,
+    sigma1h: 0.02,
+    vr4: 0.65,
+    kappa1h: 1.5,
+    allocSol: 1.0
+  });
+  assert.ok(ev4.feeDailyPct < 10, `4-bin feeDailyPct (${ev4.feeDailyPct.toFixed(2)}%/d) must not inflate to 20-30%/d`);
+  assert.ok(ev12.netEvDailyPct > ev4.netEvDailyPct, '12-bin width should outperform overly narrow 4-bin wall under moderate vol');
+
+  // 2. Noisy falling knife over 30 samples (10s interval = 5 min) dropping ~4% with small zigzags
+  //    so the last 16 samples alone look choppy, yet the full retained window is a sustained downtrend.
+  const knifeSamples = [];
+  let px = stonkMkt.activePrice;
+  for (let i = 0; i < 30; i++) {
+    const zig = i % 2 === 0 ? -0.0038 : 0.0012;
+    px *= (1 + zig);
+    knifeSamples.push({
+      slot: 300000000 + i * 25,
+      price: px,
+      tsMs: 1700000000000 + i * 10000
+    });
+  }
+  const knifeFeat = computeSlotSeriesFeatures(knifeSamples);
+  assert.equal(knifeFeat.downtrendBlocked, true);
+  assert.ok(knifeFeat.windowNetTrend <= -0.025);
+  assert.equal(knifeFeat.isConsolidating, false);
+
+  const knifeDec = evaluateEntryDecision({
+    cand: stonkCand,
+    market: stonkMkt,
+    priceSamples: knifeSamples,
+    allocSol: 1.0
+  });
+  assert.equal(knifeDec.signal, DECISION_SIGNALS.NO_LP);
+  assert.equal(knifeDec.admitted, false);
+  assert.equal(knifeDec.rejectCode, 'DOWNTREND_BLOCKED');
+
+  // 3. Cold-start falling knife at sample 10 (9..23 range) must also be blocked immediately once ready
+  const earlyKnife = [];
+  let epx = stonkMkt.activePrice;
+  for (let i = 0; i < 10; i++) {
+    earlyKnife.push({slot: 300100000 + i * 25, price: epx, tsMs: 1700100000000 + i * 10000});
+    epx *= (1 + (i % 2 === 0 ? -0.012 : 0.004));
+  }
+  const earlyFeat = computeSlotSeriesFeatures(earlyKnife);
+  assert.equal(earlyFeat.ready, true);
+  assert.equal(earlyFeat.downtrendBlocked, true, 'DOWNTREND_BLOCKED must activate as soon as feat.ready at sample >= 9');
+
+  // 4. Stale sample gap (> maxSampleGapMs) resets priceSamples in observeMarket & slices in computeSlotSeriesFeatures
+  const gapEngine = createPositiveEvPolicyEngine({minPriceSamples: 4, minSampleIntervalMs: 0, maxSampleGapMs: 120_000});
+  let gTs = 1700200000000;
+  let gSlot = 300200000;
+  for (let i = 0; i < 6; i++) {
+    gapEngine.observeMarket(makeSyntheticMarket({poolSeed: 72, mintX: STONK_MINT, activeId: -500 + (i % 2), slot: (gSlot += 25), receivedAt: (gTs += 10_000)}));
+  }
+  assert.equal(gapEngine.getPoolState(makeSyntheticMarket({poolSeed: 72}).pool).sampleCount, 6);
+  // 25-minute gap -> must reset to 1 fresh sample (not ready)
+  const afterGap = gapEngine.observeMarket(makeSyntheticMarket({poolSeed: 72, mintX: STONK_MINT, activeId: -500, slot: (gSlot += 3750), receivedAt: (gTs += 25 * 60_000)}));
+  assert.equal(afterGap.features.sampleCount, 1);
+  assert.equal(afterGap.features.ready, false);
+
+  // Defensively slice inside computeSlotSeriesFeatures as well
+  const gappedSeries = [
+    ...earlyKnife.slice(0, 6),
+    {slot: 300500000, price: stonkMkt.activePrice, tsMs: 1700100000000 + 30 * 60_000}
+  ];
+  const gappedFeat = computeSlotSeriesFeatures(gappedSeries, {maxSampleGapMs: 120_000});
+  assert.equal(gappedFeat.sampleCount, 1);
+  assert.equal(gappedFeat.ready, false);
+});

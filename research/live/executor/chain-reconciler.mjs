@@ -371,6 +371,8 @@ export function createChainReconciler({
   onRpcCall = null,
   positionsDir = null,
   useGpa = 'auto',
+  tokenScanIntervalMs = 0,
+  nowFn = () => Date.now(),
   sleep = ms => new Promise(r => setTimeout(r, ms))
 } = {}) {
   let coder = null;
@@ -378,6 +380,8 @@ export function createChainReconciler({
   let gpaDisabledUntilMs = 0;
   const defaultPositionsDir = positionsDir;
   const defaultUseGpa = useGpa;
+  const defaultTokenScanIntervalMs = Math.max(0, Number(tokenScanIntervalMs) || 0);
+  const lastTokenScanCache = new Map();
   const mintMetaCache = new Map(CANONICAL_MINT_DECIMALS);
   const callRpc = rpcCall ?? createJsonRpcCaller({rpcUrl, fetcher, timeoutMs, rateLimitRetryMs, onRpcCall, sleep});
 
@@ -496,10 +500,12 @@ export function createChainReconciler({
     includeV1Positions = true,
     positionsDir = defaultPositionsDir,
     knownPositionPubkeys = [],
-    useGpa = defaultUseGpa
+    useGpa = defaultUseGpa,
+    forceFullTokenScan = false
   } = {}) {
     const minSlot = Math.max(0, Math.trunc(Number(minContextSlot) || 0));
     const absentSet = new Set(Array.isArray(expectedAbsentPositions) ? expectedAbsentPositions.filter(Boolean).map(String) : []);
+    const effForceFullTokenScan = Boolean(forceFullTokenScan || minSlot > 0 || absentSet.size > 0);
     const retries = Math.max(0, Math.trunc(Number(maxLagRetries) || 0));
     let useMinSlotParam = true;
     let lastSnap = null;
@@ -515,7 +521,8 @@ export function createChainReconciler({
           includeV1Positions,
           positionsDir,
           knownPositionPubkeys,
-          useGpa
+          useGpa,
+          forceFullTokenScan: effForceFullTokenScan
         });
         lastSnap = snap;
         const slotLagged = minSlot > 0 && snap.slot > 0 && snap.slot < minSlot;
@@ -581,7 +588,8 @@ export function createChainReconciler({
     includeV1Positions = true,
     positionsDir = defaultPositionsDir,
     knownPositionPubkeys = [],
-    useGpa = defaultUseGpa
+    useGpa = defaultUseGpa,
+    forceFullTokenScan = false
   } = {}) {
     const walletKey = walletInput instanceof PublicKey ? walletInput : new PublicKey(walletInput);
     const wallet = walletKey.toBase58();
@@ -632,15 +640,34 @@ export function createChainReconciler({
         /timeout|aborted|getProgramAccounts|disabled|excluded from account secondary indexes/i.test(msg);
     };
 
-    // Pass 1: Parallel RPC discovery of native SOL, SPL/Token-2022 token accounts, and PositionV2 (+ optional Position V1) accounts
+    // Pass 1: Parallel RPC discovery of native SOL, SPL/Token-2022 token accounts, and PositionV2 (+ optional Position V1) accounts.
+    // When idle (no positions, no residuals, no closable empty ATAs, and native/WSOL lamports unchanged within tokenScanIntervalMs),
+    // skip redundant getTokenAccountsByOwner calls to cut idle RPC credit burn by ~40%+.
+    const nowMs = nowFn();
+    const cachedScan = lastTokenScanCache.get(wallet);
+    const memKeysCount = Array.isArray(knownPositionPubkeys) ? knownPositionPubkeys.filter(Boolean).length : 0;
+    const canTryCachedTokenScan = Boolean(
+      defaultTokenScanIntervalMs > 0 &&
+      !forceFullTokenScan &&
+      effMinSlot === 0 &&
+      memKeysCount === 0 &&
+      cachedScan &&
+      (nowMs - cachedScan.scannedAtMs) < defaultTokenScanIntervalMs &&
+      !cachedScan.hadActivePositions &&
+      !cachedScan.hadResidualTokens &&
+      !cachedScan.hadClosableEmptyAtas &&
+      !cachedScan.hadNonAtaWsol
+    );
+
     const walletBatchP = invokeRpc('getMultipleAccounts', [[wallet, wsolAta], baseRpcCfg]);
-    const splTokensP = invokeRpc('getTokenAccountsByOwner', [wallet, {programId: CLASSIC_TOKEN_STR}, baseRpcCfg]);
-    const t22TokensP = invokeRpc('getTokenAccountsByOwner', [wallet, {programId: TOKEN_2022_STR}, baseRpcCfg]);
+    const splTokensP = canTryCachedTokenScan ? null : invokeRpc('getTokenAccountsByOwner', [wallet, {programId: CLASSIC_TOKEN_STR}, baseRpcCfg]);
+    const t22TokensP = canTryCachedTokenScan ? null : invokeRpc('getTokenAccountsByOwner', [wallet, {programId: TOKEN_2022_STR}, baseRpcCfg]);
     let posV2Res = {value: []};
     let posV1Res = {value: []};
     let walletBatchRes;
     let splTokensRes;
     let t22TokensRes;
+    let usedCachedTokenScan = false;
 
     if (shouldTryGpa) {
       const gpaPairP = Promise.all([
@@ -656,25 +683,58 @@ export function createChainReconciler({
         }
         throw err;
       });
-      let gpaPair;
-      [walletBatchRes, splTokensRes, t22TokensRes, gpaPair] = await Promise.all([
-        walletBatchP, splTokensP, t22TokensP, gpaPairP
-      ]);
-      [posV2Res, posV1Res] = gpaPair;
+      if (canTryCachedTokenScan) {
+        let gpaPair;
+        [walletBatchRes, gpaPair] = await Promise.all([walletBatchP, gpaPairP]);
+        [posV2Res, posV1Res] = gpaPair;
+      } else {
+        let gpaPair;
+        [walletBatchRes, splTokensRes, t22TokensRes, gpaPair] = await Promise.all([
+          walletBatchP, splTokensP, t22TokensP, gpaPairP
+        ]);
+        [posV2Res, posV1Res] = gpaPair;
+      }
     } else {
-      [walletBatchRes, splTokensRes, t22TokensRes, posV2Res] = await Promise.all([
-        walletBatchP, splTokensP, t22TokensP, fetchTrackedPositionsAsGpaShape()
-      ]);
-    }
-
-    for (const r of [walletBatchRes, splTokensRes, t22TokensRes, posV2Res, posV1Res]) {
-      const s = Number(r?.context?.slot) || 0;
-      if (s > maxSlot) maxSlot = s;
+      if (canTryCachedTokenScan) {
+        [walletBatchRes, posV2Res] = await Promise.all([
+          walletBatchP, fetchTrackedPositionsAsGpaShape()
+        ]);
+      } else {
+        [walletBatchRes, splTokensRes, t22TokensRes, posV2Res] = await Promise.all([
+          walletBatchP, splTokensP, t22TokensP, fetchTrackedPositionsAsGpaShape()
+        ]);
+      }
     }
 
     const walletRawAcc = decodeBase64Account(walletBatchRes?.value?.[0]);
     const wsolAtaRawAcc = decodeBase64Account(walletBatchRes?.value?.[1]);
     const nativeSolLamports = walletRawAcc ? walletRawAcc.lamports : 0n;
+    const wsolAtaLamports = wsolAtaRawAcc ? wsolAtaRawAcc.lamports : 0n;
+
+    if (canTryCachedTokenScan) {
+      const hasDiscoveredPos = (Array.isArray(posV2Res?.value) && posV2Res.value.length > 0) ||
+        (Array.isArray(posV1Res?.value) && posV1Res.value.length > 0);
+      const balancesUnchanged = nativeSolLamports === cachedScan.nativeSolLamports &&
+        wsolAtaLamports === cachedScan.wsolAtaLamports;
+      if (balancesUnchanged && !hasDiscoveredPos) {
+        splTokensRes = cachedScan.splTokensRes;
+        t22TokensRes = cachedScan.t22TokensRes;
+        usedCachedTokenScan = true;
+      } else {
+        [splTokensRes, t22TokensRes] = await Promise.all([
+          invokeRpc('getTokenAccountsByOwner', [wallet, {programId: CLASSIC_TOKEN_STR}, baseRpcCfg]),
+          invokeRpc('getTokenAccountsByOwner', [wallet, {programId: TOKEN_2022_STR}, baseRpcCfg])
+        ]);
+      }
+    }
+
+    const slotSources = usedCachedTokenScan
+      ? [walletBatchRes, posV2Res, posV1Res]
+      : [walletBatchRes, splTokensRes, t22TokensRes, posV2Res, posV1Res];
+    for (const r of slotSources) {
+      const s = Number(r?.context?.slot) || 0;
+      if (s > maxSlot) maxSlot = s;
+    }
 
     // Deduplicate all discovered token accounts (Classic SPL + Token-2022 + explicit WSOL ATA)
     const tokenAccountMap = new Map();
@@ -690,7 +750,7 @@ export function createChainReconciler({
     };
     ingestTokenList(splTokensRes, TOKEN_PROGRAM_ID);
     ingestTokenList(t22TokensRes, TOKEN_2022_PROGRAM_ID);
-    if (wsolAtaRawAcc && wsolAtaRawAcc.owner.equals(TOKEN_PROGRAM_ID) && !tokenAccountMap.has(wsolAta)) {
+    if (wsolAtaRawAcc && wsolAtaRawAcc.owner.equals(TOKEN_PROGRAM_ID)) {
       tokenAccountMap.set(wsolAta, {address: wsolAta, programId: TOKEN_PROGRAM_ID, raw: wsolAtaRawAcc});
     }
 
@@ -1150,6 +1210,20 @@ export function createChainReconciler({
     const tokenAccountsRentSol = rawToHuman(tokenAccountsRentLamports, 9);
     const totalNavSol = spendableLiquidSol + positionsTotalSol + residualTokensSol + tokenAccountsRentSol;
 
+    if (!usedCachedTokenScan && defaultTokenScanIntervalMs > 0) {
+      lastTokenScanCache.set(wallet, {
+        scannedAtMs: nowFn(),
+        nativeSolLamports,
+        wsolAtaLamports,
+        hadActivePositions: positions.length > 0,
+        hadResidualTokens: residualTokens.length > 0,
+        hadClosableEmptyAtas: closableEmptyAtas.length > 0,
+        hadNonAtaWsol: wsolAccounts.some(w => !w.isAta),
+        splTokensRes,
+        t22TokensRes
+      });
+    }
+
     return {
       schemaVersion: 1,
       truthSource: 'ONCHAIN_RPC',
@@ -1159,6 +1233,7 @@ export function createChainReconciler({
       slot: maxSlot,
       reconciledAt: Date.now(),
       rpcCallsUsed: totalRpcCalls - rpcBefore,
+      tokenScanCached: usedCachedTokenScan,
       nativeSolLamports: nativeSolLamports.toString(),
       nativeSol,
       wsolLamports: wsolLamports.toString(),
