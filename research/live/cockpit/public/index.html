@@ -24,15 +24,15 @@
       <button type="button" id="navLiveBtn" class="nav-live-btn active">
         <span class="nav-icon">⚡</span> 实盘执行台 <span id="liveTopModeBadge" class="live-mode-badge standby mono">STANDBY</span>
       </button>
-      <button type="button" id="navOverviewBtn">
+      <button type="button" id="navOverviewBtn" hidden>
         <span class="nav-icon">◈</span> 影子研究舱 <span class="paper-sim-tag mono">PAPER SIM</span>
       </button>
-      <button type="button" id="navDetailBtn">
+      <button type="button" id="navDetailBtn" hidden>
         <span class="nav-icon">◎</span> 单池光谱 <b id="navDetailPair" class="mono"></b>
       </button>
     </nav>
     <div class="master-controls">
-      <button type="button" id="btnShadowToggle" class="btn-tool shadow-toggle-pill" title="切换五策略影子研究舱运行/暂停以节省 ZAN RPC 额度">
+      <button type="button" id="btnShadowToggle" class="btn-tool shadow-toggle-pill" hidden title="切换五策略影子研究舱运行/暂停以节省 ZAN RPC 额度">
         <span id="shadowToggleDot" class="shadow-dot paused"></span>
         <span id="shadowToggleLabel">影子舱: 已暂停省流</span>
       </button>
@@ -416,7 +416,7 @@
       <article class="holo-kpi live-hero-card zan-quota-card">
         <div class="live-card-head">
           <span class="kpi-label">实时 ZAN RPC 额度看板 (REAL-TIME QUOTA)</span>
-          <button type="button" id="btnZanShadowToggle" class="btn-xs mono">影子盘: 检测中</button>
+          <button type="button" id="btnZanShadowToggle" class="btn-xs mono" hidden>影子盘: 检测中</button>
         </div>
         <div class="zan-rate-row mono">
           <div><span>实时速率</span><strong id="zanCallsPerMin" class="neon-cyan">0 /m</strong></div>
@@ -571,13 +571,13 @@
           </label>
           <small id="cfgWsDerivedHint" class="mono cfg-hint"></small>
           <div class="cfg-action-row">
-            <button type="button" id="btnTestRpc" class="btn-live-sm accent-cyan">🧪 测试 ZAN HTTP + gPA + WS</button>
+            <button type="button" id="btnTestRpc" class="btn-live-sm accent-cyan">🧪 测试 ZAN HTTP + 链上直读 + WS</button>
             <div id="cfgRpcTestResult" class="cfg-test-result mono"></div>
           </div>
         </section>
 
         <section class="cfg-group">
-          <h4>2. ZAN 额度预算 &amp; 影子盘省流</h4>
+          <h4>2. ZAN 额度预算与候选扫描</h4>
           <div class="cfg-grid-2">
             <label class="cfg-field">
               <span>月度 Credits 额度上限</span>
@@ -593,7 +593,7 @@
               <span>空仓期最大直采候选数</span>
               <input type="number" id="cfgMaxCandidatesIdle" min="1" max="12" step="1" value="6">
             </label>
-            <label class="cfg-checkbox">
+            <label class="cfg-checkbox" hidden>
               <input type="checkbox" id="cfgPauseShadowWhenLive" checked>
               <span>实盘/预演运行时自动暂停影子研究舱省流</span>
             </label>

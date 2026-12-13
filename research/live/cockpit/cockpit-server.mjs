@@ -1175,10 +1175,7 @@ const isMain=process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]; 
   const {values}=parseArgs({options:{port:{type:'string',default:process.env.COCKPIT_PORT||'8791'},host:{type:'string',default:process.env.COCKPIT_HOST||'127.0.0.1'}}});
   const port=Number(values.port),host=values.host,app=createCockpitApp();
   await app.getLiveAuthToken();
-  try{
-    const bootCfg=await loadRuntimeConfig(app.liveDataDir);
-    if(bootCfg?.pauseShadowArenaWhenLiveRunning!==false){app.setShadowArenaPaused(true);}
-  }catch{}
+  app.setShadowArenaPaused(true);
   app.startWatcher();
   const server=applyCockpitServerLimits(createServer((req,res)=>{void app.handler(req,res);}));
   server.listen(port,host,()=>console.log(`AutoResearch Pure-SOL Autonomous LP Arena: http://${host}:${port}`));

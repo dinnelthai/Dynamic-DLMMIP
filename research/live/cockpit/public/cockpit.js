@@ -456,8 +456,11 @@ window.addEventListener('cockpit:view-live',()=>{
   const ls=$('liveScreen');if(ls){ls.hidden=false;ls.classList.remove('view-enter');void ls.offsetWidth;ls.classList.add('view-enter');}
   $('navOverviewBtn')?.classList.remove('active');$('navDetailBtn')?.classList.remove('active');$('navLiveBtn')?.classList.add('active');
 });
-window.addEventListener('cockpit:auth-updated',()=>{connectStream();});
+window.addEventListener('cockpit:auth-updated',()=>{if(state.view!=='live')connectStream();});
 async function boot(){
-  try{applyWarRoomPayload(await apiGet('./api/cockpit/autopilot'));}catch{}
-  connectStream();requestAnimationFrame(masterLoop); setInterval(()=>{if(state.view==='detail')void loadDetailCandles();},15000); }
+  if(state.view!=='live'){
+    try{applyWarRoomPayload(await apiGet('./api/cockpit/autopilot'));}catch{}
+    connectStream();
+  }
+  requestAnimationFrame(masterLoop); setInterval(()=>{if(state.view==='detail')void loadDetailCandles();},15000); }
 void boot();
