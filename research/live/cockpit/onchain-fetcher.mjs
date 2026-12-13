@@ -52,7 +52,7 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
   function parseLbPair(pairRec,nowSec=Math.floor(Date.now()/1000)){
     if(!pairRec||!pairRec.owner.equals(PROGRAM))throw new Error('POOL_ACCOUNT_MISSING_OR_NOT_DLMM');
     const pair=coder.decode('LbPair',pairRec.data),p=pair.parameters??{},vp=pair.v_parameters??{};
-    const activeId=Number(pair.active_id),binStep=Number(pair.bin_step);
+    const activeId=Number(pair.active_id),binStep=Number(pair.bin_step),poolStatus=Number(pair.status??0);
     const mintX=new PublicKey(pair.token_x_mint).toBase58(),mintY=new PublicKey(pair.token_y_mint).toBase58();
     const vaultX=new PublicKey(pair.reserve_x).toBase58(),vaultY=new PublicKey(pair.reserve_y).toBase58();
     const oracle=pair.oracle?new PublicKey(pair.oracle).toBase58():null;
@@ -62,7 +62,8 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
     const {volatilityAccumulator,volatilityReference,indexReference}=computeEffectiveVolatilityState(p,vp,activeId,nowSec);
     const rate=K.feeRate({binStep:BigInt(binStep),baseFactor:BigInt(baseFactor),baseFeePowerFactor:BigInt(baseFeePowerFactor),variableFeeControl:BigInt(variableFeeControl),volatilityAccumulator:BigInt(volatilityAccumulator)});
     const totalFeeBps=Number(rate.total)/1e5,baseFeeBps=Math.min(totalFeeBps,Number(rate.base)/1e5),variableFeeBps=Math.max(0,totalFeeBps-baseFeeBps);
-    return {activeId,binStep,mintX,mintY,vaultX,vaultY,oracle,feeParams:{baseFactor,baseFeePowerFactor,variableFeeControl,volatilityAccumulator,rawVolatilityAccumulator,volatilityReference,indexReference,filterPeriod,decayPeriod,reductionFactor,maxVolatilityAccumulator,collectFeeMode,protocolShare,oracle,baseFeeBps,variableFeeBps,totalFeeBps,feeRateRaw:rate.total.toString()}};
+    const rewardInfos=Array.isArray(pair.reward_infos)?pair.reward_infos.map(r=>({mint:r?.mint?new PublicKey(r.mint).toBase58():PublicKey.default.toBase58(),rewardRate:toUintStr(r?.reward_rate),rewardDurationEnd:Number(r?.reward_duration_end?.toString?.()??0)})):[];
+    return {activeId,binStep,poolStatus,mintX,mintY,vaultX,vaultY,oracle,rewardInfos,feeParams:{baseFactor,baseFeePowerFactor,variableFeeControl,volatilityAccumulator,rawVolatilityAccumulator,volatilityReference,indexReference,filterPeriod,decayPeriod,reductionFactor,maxVolatilityAccumulator,collectFeeMode,protocolShare,oracle,baseFeeBps,variableFeeBps,totalFeeBps,feeRateRaw:rate.total.toString()}};
   }
   const isValidI32=v=>Number.isSafeInteger(v)&&v>=-2147483648&&v<=2147483647;
   function extractExtraArrayIndices(item){
@@ -168,26 +169,27 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
     const metaY=cacheMintAccount(parsed.mintY,accountMap.get(parsed.mintY),hint?.decimalsYHint??9);
     const decimalsX=metaX.decimals,decimalsY=metaY.decimals;
     const quoteSymbol=resolveQuoteSymbol(parsed.mintY,decimalsY);
-    const {activeId,binStep,feeParams}=parsed,binMap=new Map();
+    const {activeId,binStep,feeParams}=parsed,binMap=new Map(),initializedArrayIndices=[];
     let totalPoolXRaw=0n,totalPoolYRaw=0n;
     for(let i=0;i<arraySpecs.length;i++){
       const rec=accountMap.get(arraySpecs[i].address);
       if(!rec||!rec.owner.equals(PROGRAM))continue;
       let ba; try{ba=coder.decode('BinArray',rec.data);}catch{continue;}
+      initializedArrayIndices.push(arraySpecs[i].index);
       const [lo]=getBinArrayLowerUpperBinId(new BN(arraySpecs[i].index)).map(x=>Number(x.toString()));
       for(let j=0;j<(ba.bins?.length??0);j++){
         const b=ba.bins[j],bid=lo+j,amountXRaw=toUintStr(b.amount_x),amountYRaw=toUintStr(b.amount_y);
         const rawP=toUintStr(b.price),priceQ64Raw=rawP!=='0'?rawP:K.qPrice(bid,BigInt(binStep)).toString();
         totalPoolXRaw+=BigInt(amountXRaw); totalPoolYRaw+=BigInt(amountYRaw);
         const price=q64ToHumanPrice(priceQ64Raw,decimalsX,decimalsY),xHuman=rawToHuman(amountXRaw,decimalsX),yHuman=rawToHuman(amountYRaw,decimalsY);
-        binMap.set(bid,{binId:bid,priceQ64Raw,price,amountXRaw,amountYRaw,xHuman,yHuman,valueInQuote:yHuman+xHuman*price,liquiditySupplyRaw:toUintStr(b.liquidity_supply),feeXPerTokenRaw:toUintStr(b.fee_amount_x_per_token_stored),feeYPerTokenRaw:toUintStr(b.fee_amount_y_per_token_stored)});
+        binMap.set(bid,{binId:bid,priceQ64Raw,price,amountXRaw,amountYRaw,xHuman,yHuman,valueInQuote:yHuman+xHuman*price,liquiditySupplyRaw:toUintStr(b.liquidity_supply),feeXPerTokenRaw:toUintStr(b.fee_amount_x_per_token_stored),feeYPerTokenRaw:toUintStr(b.fee_amount_y_per_token_stored),synthetic:false});
       }
     }
     for(let off=-45;off<=45;off++){
       const bid=activeId+off;
       if(!binMap.has(bid)){
         const pq=K.qPrice(bid,BigInt(binStep)).toString();
-        binMap.set(bid,{binId:bid,priceQ64Raw:pq,price:q64ToHumanPrice(pq,decimalsX,decimalsY),amountXRaw:'0',amountYRaw:'0',xHuman:0,yHuman:0,valueInQuote:0,liquiditySupplyRaw:'0',feeXPerTokenRaw:'0',feeYPerTokenRaw:'0'});
+        binMap.set(bid,{binId:bid,priceQ64Raw:pq,price:q64ToHumanPrice(pq,decimalsX,decimalsY),amountXRaw:'0',amountYRaw:'0',xHuman:0,yHuman:0,valueInQuote:0,liquiditySupplyRaw:'0',feeXPerTokenRaw:'0',feeYPerTokenRaw:'0',synthetic:true});
       }
     }
     const activeBin=binMap.get(activeId),exitDepthBins=Math.max(1,Math.round(Math.max(200,Math.min(1000,8*binStep))/Math.max(1,binStep)));
@@ -203,8 +205,8 @@ export function createDirectOnChainFetcher({idlPath,rpcUrl=process.env.SOLANA_RP
       transferFeeBpsX:metaX.transferFeeBps||0,transferFeeBpsY:metaY.transferFeeBps||0,
       hasTransferHookX:Boolean(metaX.hasTransferHook),hasPermanentDelegateX:Boolean(metaX.hasPermanentDelegate),isNonTransferableX:Boolean(metaX.isNonTransferable),
       hasMintAuthorityX:Boolean(metaX.hasMintAuthority),hasFreezeAuthorityX:Boolean(metaX.hasFreezeAuthority),
-      bitmapExtensionAddress:bitmapExtAddr,bitmapExtensionExists,fetchedArrayIndices,
-      decimalsX,decimalsY,quoteSymbol,binStep,activeId,activePrice:activeBin.price,activePriceQ64Raw:activeBin.priceQ64Raw,oracle:parsed.oracle,feeParams,
+      bitmapExtensionAddress:bitmapExtAddr,bitmapExtensionExists,fetchedArrayIndices,initializedArrayIndices,
+      decimalsX,decimalsY,quoteSymbol,binStep,poolStatus:Number(parsed.poolStatus??0),activeId,activePrice:activeBin.price,activePriceQ64Raw:activeBin.priceQ64Raw,oracle:parsed.oracle,rewardInfos:parsed.rewardInfos??[],feeParams,
       totalPoolX:rawToHuman(totalPoolXRaw,decimalsX),totalPoolY:rawToHuman(totalPoolYRaw,decimalsY),exitDepthQuote,nearbyBins,binMap,recentChainTxs:[]
     };
     const centerIdx=binIdToBinArrayIndex(new BN(activeId)).toNumber();

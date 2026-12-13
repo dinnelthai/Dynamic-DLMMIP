@@ -76,7 +76,7 @@ function updateOverviewDom(d){
   const badge=$('ovPnlBadge');badge.textContent=`${sign}${(Number(s.netPnlPct)||0).toFixed(2)}%`;badge.classList.toggle('neg',pnlSol<0);
   const netFeeSol=(Number(s.totalFeesEarnedSol)||0)-(Number(s.totalGasSimulatedSol)||0)-(Number(s.totalSwapSlippageSol)||0);
   const feeSign=netFeeSol>=0?'+':'';
-  $('ovPnlSub').textContent=`${s.strategyVersion||'v3.0-meme'} · 纯 SOL 本位净损益 ${sign}${pnlSol.toFixed(4)} SOL（扣摩擦净费效 ${feeSign}${netFeeSol.toFixed(4)} SOL）· 领跑：${s.leaderStrategyLabel||'老狗零滑点偏斜'} · 巡航 ${(d.uptimeHours||0).toFixed(2)}h`;
+  $('ovPnlSub').textContent=`${s.strategyVersion||'v4.0-positive-ev'} · 0合约纯SOL本位净损益 ${sign}${pnlSol.toFixed(4)} SOL（扣摩擦净费效 ${feeSign}${netFeeSol.toFixed(4)} SOL）· 领跑：${s.leaderStrategyLabel||'★正EV组合'} · 巡航 ${(d.uptimeHours||0).toFixed(2)}h`;
   $('ovSlotUsage').textContent=`并行驻场 ${s.activeBotCount} / ${s.maxConcurrentBots} 仓 (${rs.distinctActivePools||0} 独立池) · 备用金 ${s.cashSol.toFixed(2)} SOL`;
   $('ovRebalanceStats').textContent=`动态移仓 ${s.totalRebalances||0} 次 · 真实滑点+Gas摩擦 ${((s.totalGasSimulatedSol||0)+(s.totalSwapSlippageSol||0)).toFixed(4)} SOL`;
   const probedCount=rs.rpcProbedCount||(d.radarPools||[]).filter(p=>p.onChainSlot!=null).length,scannedTotal=rs.totalScanned||d.radarPools?.length||0;
@@ -103,7 +103,7 @@ function reconcileStrategyArena(strategies,leaderId){
     el.querySelector('.js-st-crown').hidden=strat.id!==leaderId; const slBar=el.querySelector('.js-st-sleeves');
     if(strat.isPortfolioCombo&&strat.sleeveBreakdown){
       const sb=strat.sleeveBreakdown;slBar.hidden=false;
-      slBar.innerHTML=`<span class="sleeve-pill">老狗偏斜核 ${Number(sb.coreArb)||0}/2</span><span class="sleeve-pill">新狗波峰翼 ${Number(sb.pulseSniper)||0}/2</span><span class="sleeve-pill">动态波动费翼 ${Number(sb.alphaBoost)||0}/1</span><span class="sleeve-pill">全市场宽度: ${sb.breadthState==='RISK_ON'?'🟢 积极做市':'🛡️ 50% SOL护盾'}</span>`;
+      slBar.innerHTML=`<span class="sleeve-pill">盘整正EV核 ${Number(sb.coreArb)||0}/2</span><span class="sleeve-pill">新狗波峰翼 ${Number(sb.pulseSniper)||0}/2</span><span class="sleeve-pill">纯SOL波动/协整翼 ${Number(sb.alphaBoost)||0}/1</span><span class="sleeve-pill">全市场宽度: ${sb.breadthState==='RISK_ON'?'🟢 积极做市':'🛡️ 50% SOL护盾'}</span>`;
     }else slBar.hidden=true;
     const pnlSol=Number(strat.netPnlSol)||0,sign=pnlSol>=0?'+':'';
     const navEl=el.querySelector('.js-st-nav');

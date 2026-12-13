@@ -239,7 +239,7 @@ test('cockpit HTTP router serves Fleet Overview, AutoHunter, State, CSRF guard, 
     const autoRes = await invoke('POST', '/api/cockpit/autopilot-config', {forceRescan: true});
     assert.equal(autoRes.statusCode, 200);
     const autoData = autoRes.json();
-    assert.equal(autoData.strategyVersion, 'v3.0-meme');
+    assert.equal(autoData.strategyVersion, 'v4.0-positive-ev');
     assert.equal(autoData.strategies.length, 5);
     assert.deepEqual(
       autoData.strategies.map(s => s.id),
@@ -2318,28 +2318,48 @@ test('Audit Task 9: quoteLpDeposit empty-bin cap avoids Infinity/carryoverX, mar
   }
 });
 
-test('Audit Task 10: v3.0-meme Non-Meme exclusion, conservative frozen control, and alpha_portfolio DEFENSIVE_SHIELD', async () => {
-  // 1. Non-Meme exclusion: CBBTC, ETH, JLP, JITOSOL, USDC, USDT all hard-rejected across all 5 strategies
+test('Audit Task 10: v4.0-positive-ev Stablecoin exclusion, Cointegrated Major unlocking vs conservative frozen control, and alpha_portfolio DEFENSIVE_SHIELD', async () => {
+  // 1a. Stablecoins (USDC, USDT) and all non-WSOL quote pools are hard-rejected across ALL 5 strategies
   const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
   const USDT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
-  for (const sym of ['CBBTC', 'ETH', 'JLP', 'JITOSOL', 'USDC', 'USDT']) {
+  for (const sym of ['USDC', 'USDT']) {
     const rawSolPair = {
       address: new PublicKey(Buffer.alloc(32, 220)).toBase58(),
-      token_x: {address: new PublicKey(Buffer.alloc(32, 221)).toBase58(), symbol: sym, decimals: 6, holders: 80000, market_cap: 1500000000},
+      token_x: {address: sym === 'USDT' ? USDT : USDC, symbol: sym, decimals: 6, holders: 80000, market_cap: 1500000000},
       token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
-      tvl: 2500000, volume: {'24h': 12000000, '30m': 250000}, fees: {'24h': 12000, '30m': 250}, bin_step: 20, current_price: 1.18
+      tvl: 2500000, volume: {'24h': 12000000, '30m': 250000}, fees: {'24h': 12000, '30m': 250}, bin_step: 20, current_price: 0.017
     };
     const rawNonSolQuote = {
       ...rawSolPair,
-      token_y: {address: sym === 'USDT' ? USDT : USDC, symbol: sym === 'USDT' ? 'USDT' : 'USDC', decimals: 6}
+      token_x: {address: new PublicKey(Buffer.alloc(32, 221)).toBase58(), symbol: 'BONK', decimals: 6},
+      token_y: {address: sym === 'USDT' ? USDT : USDC, symbol: sym, decimals: 6}
     };
     for (const spec of STRATEGY_SPECS) {
       const r1 = scorePoolCandidate(rawSolPair, spec.id);
-      assert.equal(r1.stage, 'REJECTED', `${spec.id} must reject Non-Meme ${sym}/SOL`);
+      assert.equal(r1.stage, 'REJECTED', `${spec.id} must reject stablecoin ${sym}/SOL`);
       assert.ok(r1.rejectReason && r1.rejectReason.length > 0, `${spec.id} must supply non-null rejectReason for ${sym}`);
       assert.equal(scorePoolCandidate(rawNonSolQuote, spec.id), null, `${spec.id} must return null for non-SOL quote pool`);
     }
   }
+  // 1b. Verified Cointegrated Majors (CBBTC, ETH, JLP, JITOSOL) are unlocked as COINTEGRATED_MAJOR for positive-EV vaults,
+  //     while strictly rejected by conservative (controlGroupFrozen) and aggressive (fresh meme pulse wing),
+  //     and fake-ticker micro-cap memes (symbol='BTC', MC=$200K, TVL=$30K) cannot spoof COINTEGRATED_MAJOR.
+  for (const sym of ['CBBTC', 'ETH', 'JLP', 'JITOSOL']) {
+    const rawMajorPair = {
+      address: new PublicKey(Buffer.alloc(32, 222)).toBase58(),
+      token_x: {address: new PublicKey(Buffer.alloc(32, 225)).toBase58(), symbol: sym, decimals: 6, holders: 80000, market_cap: 1500000000},
+      token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+      tvl: 2500000, volume: {'24h': 12000000, '30m': 250000}, fees: {'24h': 12000, '30m': 250}, bin_step: 10, current_price: 1.18
+    };
+    assert.equal(scorePoolCandidate(rawMajorPair, 'conservative').stage, 'REJECTED', `conservative frozen control must reject ${sym}/SOL`);
+    assert.equal(scorePoolCandidate(rawMajorPair, 'aggressive').stage, 'REJECTED', `aggressive fresh-pulse wing must reject ${sym}/SOL`);
+    for (const sid of ['alpha_portfolio', 'balanced', 'sol_sniper']) {
+      const rMaj = scorePoolCandidate(rawMajorPair, sid);
+      assert.equal(rMaj.assetTier, 'COINTEGRATED_MAJOR', `${sid} must classify verified ${sym}/SOL as COINTEGRATED_MAJOR`);
+      assert.equal(rMaj.stage, 'QUALIFIED', `${sid} must qualify verified ${sym}/SOL for Feynman-Kac EV evaluation`);
+    }
+  }
+  assert.equal(classifyAssetTier({symbolX: 'BTC', mintX: new PublicKey(Buffer.alloc(32, 226)).toBase58(), tvl: 30000, binStep: 80, holders: 900, marketCap: 200000}), 'MEME_FRESH', 'spoof-ticker micro-cap meme must NOT classify as COINTEGRATED_MAJOR');
 
   // 2. aggressive must reject unrevoked freeze authority & disallow downtrend; conservative remains controlGroupFrozen
   assert.equal(STRATEGY_SPECS.find(s => s.id === 'aggressive').allowDowntrend, false, 'aggressive must NOT allowDowntrend');
@@ -4563,6 +4583,137 @@ test('M3 v4 P0-5: !askRecoveryMode pureSol upside breakout with estReopenSol < 0
     const closeRec = dEnd.closedBotHistory.find(c => c.strategyId === 'balanced' && c.pool === sPool && String(c.exitReason).includes('资金不足重挂'));
     assert.ok(closeRec, 'closedBotHistory must record clean close due to insufficient reopen capital');
     for (const s of dEnd.strategies) {
+      assert.ok(Math.abs((s.cashSol + s.deployedSol - s.initialVaultSol) - (s.realizedPnlSol + s.openUnrealizedPnlSol)) < 1e-8, `ledger conservation on ${s.id}`);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('v4.0-positive-ev: WBTC/SOL 5bps Cointegrated Major Pure-SOL Maker Bid, VR(4) LVR-trap NO_LP gate, and 45m !pureSol anti-churn guard', async () => {
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    const wbtcPool = new PublicKey(Buffer.alloc(32, 211)).toBase58();
+    const wbtcMint = '3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh';
+    const trapPool = new PublicKey(Buffer.alloc(32, 212)).toBase58();
+    const trapMint = new PublicKey(Buffer.alloc(32, 213)).toBase58();
+
+    const makeMkt = (pool, mintX, binStep, baseFeeBps, activeId, slot, ts, depthSol = 20) => {
+      const binMap = new Map(), nearbyBins = [];
+      for (let off = -35; off <= 35; off++) {
+        const bid = activeId + off, pq = K.qPrice(bid, BigInt(binStep)), price = (Number(pq) / Number(K.Q)) * 1e-3;
+        const yH = bid <= activeId ? depthSol : 0, xH = bid >= activeId ? depthSol / price : 0;
+        const ax = BigInt(Math.round(xH * 1e6)).toString(), ay = BigInt(Math.round(yH * 1e9)).toString();
+        const liq = (BigInt(ay) * K.Q + BigInt(ax) * pq).toString();
+        const row = {binId: bid, priceQ64Raw: pq.toString(), price, amountXRaw: ax, amountYRaw: ay, xHuman: xH, yHuman: yH, valueInQuote: yH + xH * price, liquiditySupplyRaw: liq, feeXPerTokenRaw: '0', feeYPerTokenRaw: '0'};
+        binMap.set(bid, row); nearbyBins.push(row);
+      }
+      const act = binMap.get(activeId);
+      return {
+        pool, sequence: slot, slot, rawHash: `v4-posev-${pool.slice(0, 4)}-${slot}`, receivedAt: ts, ageSeconds: 0,
+        mintX, mintY: WSOL_MINT, vaultX: mintX, vaultY: WSOL_MINT, decimalsX: 6, decimalsY: 9, quoteSymbol: 'SOL',
+        binStep, activeId, activePrice: act.price, activePriceQ64Raw: act.priceQ64Raw, oracle: null,
+        feeParams: {baseFactor: 6000, baseFeePowerFactor: 0, variableFeeControl: 0, volatilityAccumulator: 0, protocolShare: 500, oracle: null, baseFeeBps, variableFeeBps: 0, totalFeeBps: baseFeeBps, feeRateRaw: String(baseFeeBps * 100000)},
+        totalPoolX: (depthSol * 35) / act.price, totalPoolY: depthSol * 35, exitDepthQuote: depthSol * 12, nearbyBins, binMap, recentChainTxs: []
+      };
+    };
+
+    let wbtcMkt = makeMkt(wbtcPool, wbtcMint, 5, 3, 1200, 500, now, 20);
+    const zecPool = new PublicKey(Buffer.alloc(32, 214)).toBase58();
+    const zecMint = 'A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS';
+    let zecMkt = makeMkt(zecPool, zecMint, 10, 10, 800, 500, now, 18);
+    const jlpPool = new PublicKey(Buffer.alloc(32, 215)).toBase58();
+    const jlpMint = '27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4';
+    let jlpMkt = makeMkt(jlpPool, jlpMint, 10, 10, 400, 500, now, 22);
+    const jitoPool = new PublicKey(Buffer.alloc(32, 216)).toBase58();
+    const jitoMint = 'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn';
+    let jitoMkt = makeMkt(jitoPool, jitoMint, 5, 4, 200, 500, now, 25);
+    let trapMkt = makeMkt(trapPool, trapMint, 80, 15, -400, 500, now, 120);
+    const majorPools = new Set([wbtcPool, zecPool, jlpPool, jitoPool]);
+    const feed = [
+      {
+        address: wbtcPool,
+        token_x: {address: wbtcMint, symbol: 'WBTC', decimals: 8, holders: 120000, market_cap: 90000000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 230000, volume: {'24h': 2350000, '30m': 55000}, fees: {'24h': 705, '30m': 16.5},
+        pool_config: {bin_step: 5, base_fee_pct: 0.03}, dynamic_fee_pct: 0, current_price: wbtcMkt.activePrice
+      },
+      {
+        address: zecPool,
+        token_x: {address: zecMint, symbol: 'ZEC', decimals: 8, holders: 45000, market_cap: 800000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 210000, volume: {'24h': 650000, '30m': 16000}, fees: {'24h': 650, '30m': 16},
+        pool_config: {bin_step: 10, base_fee_pct: 0.10}, dynamic_fee_pct: 0, current_price: zecMkt.activePrice
+      },
+      {
+        address: jlpPool,
+        token_x: {address: jlpMint, symbol: 'JLP', decimals: 6, holders: 95000, market_cap: 1200000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 320000, volume: {'24h': 980000, '30m': 24000}, fees: {'24h': 980, '30m': 24},
+        pool_config: {bin_step: 10, base_fee_pct: 0.10}, dynamic_fee_pct: 0, current_price: jlpMkt.activePrice
+      },
+      {
+        address: jitoPool,
+        token_x: {address: jitoMint, symbol: 'JITOSOL', decimals: 6, holders: 150000, market_cap: 2000000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 310000, volume: {'24h': 1600000, '30m': 40000}, fees: {'24h': 1450, '30m': 35},
+        pool_config: {bin_step: 5, base_fee_pct: 0.04}, dynamic_fee_pct: 0, current_price: jitoMkt.activePrice
+      },
+      {
+        address: trapPool,
+        token_x: {address: trapMint, symbol: 'SLEEPY', decimals: 6, holders: 20000, market_cap: 30000000},
+        token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+        tvl: 800000, volume: {'24h': 120000, '30m': 2000}, fees: {'24h': 180, '30m': 3},
+        pool_config: {bin_step: 80, base_fee_pct: 0.15}, dynamic_fee_pct: 0, current_price: trapMkt.activePrice
+      }
+    ];
+
+    // Mean-reverting consolidation candles for COINTEGRATED_MAJOR pools (VR(4) < 0.75) vs high-vol random-walk trap for SLEEPY/SOL
+    const wbtcConsCandles = [1.0, 1.0012, 0.9994, 1.0009, 0.9996, 1.0008, 0.9995, 1.0006, 0.9998, 1.0004].map(close => ({close}));
+    const trapVolCandles = [1.0, 1.035, 0.985, 1.042, 0.978, 1.038, 0.972, 1.045, 0.968, 1.03].map(close => ({close}));
+
+    const h = createAutoHunterEngine({
+      enableNetworkRpc: true,
+      fetcher: async () => new Response(JSON.stringify({data: feed}), {status: 200}),
+      fetchCandles: async pool => ({candles: pool === trapPool ? trapVolCandles : wbtcConsCandles}),
+      listLocalPools: async () => [],
+      loadPoolMarket: async pool => (pool === wbtcPool ? wbtcMkt : pool === zecPool ? zecMkt : pool === jlpPool ? jlpMkt : pool === jitoPool ? jitoMkt : trapMkt)
+    });
+
+    await h.autonomousTick();
+    await h.autonomousTick();
+    const d1 = await h.getDashboardPayload();
+
+    // 1. COINTEGRATED_MAJOR pools admitted into positive-EV vaults, ZERO bots on SLEEPY negative-EV trap, ZERO conservative bots on majors
+    const snpMajor = d1.activeBots.find(b => b.strategyId === 'sol_sniper' && majorPools.has(b.pool));
+    const coreMajor = d1.activeBots.find(b => b.strategyId === 'alpha_portfolio' && majorPools.has(b.pool));
+    assert.ok(snpMajor, 'sol_sniper must deploy 0-tax Pure-SOL Maker Bid on consolidating COINTEGRATED_MAJOR');
+    assert.equal(snpMajor.singleSidedSol, true);
+    assert.equal(snpMajor.currentX, 0, 'sol_sniper Pure-SOL Maker Bid must hold 0 Token X at entry');
+    assert.equal(d1.strategies.find(s => s.id === 'sol_sniper').totalSwapSlippageSol, 0, 'Pure-SOL Maker Bid must incur 0 entry swap slippage');
+    assert.ok(coreMajor, 'alpha_portfolio must admit consolidating COINTEGRATED_MAJOR');
+    assert.equal(d1.activeBots.some(b => b.strategyId === 'conservative' && majorPools.has(b.pool)), false, 'conservative frozen control must never deploy on COINTEGRATED_MAJOR');
+    assert.equal(d1.activeBots.some(b => b.pool === trapPool && !STRATEGY_SPECS.find(s => s.id === b.strategyId).controlGroupFrozen), false, 'non-frozen positive-EV vaults must reject negative-EV trap pool and hold SOL');
+
+    // 2. Advance 50 minutes (> 45m) with 0 accrued fees while CORE_ARB holds Token X (!pureSol):
+    //    must NOT force-dump Token X into taker swap slippage via deadRotate!
+    if (coreMajor && !coreMajor.singleSidedSol) {
+      now += 50 * 60000;
+      wbtcMkt = makeMkt(wbtcPool, wbtcMint, 5, 3, 1200, 505, now, 20);
+      zecMkt = makeMkt(zecPool, zecMint, 10, 10, 800, 505, now, 18);
+      jlpMkt = makeMkt(jlpPool, jlpMint, 10, 10, 400, 505, now, 22);
+      jitoMkt = makeMkt(jitoPool, jitoMint, 5, 4, 200, 505, now, 25);
+      trapMkt = makeMkt(trapPool, trapMint, 80, 15, -400, 505, now, 120);
+      await h.autonomousTick();
+      const d2 = await h.getDashboardPayload();
+      const stillOpen = d2.activeBots.find(b => b.strategyId === 'alpha_portfolio' && b.pool === coreMajor.pool);
+      assert.ok(stillOpen, 'alpha_portfolio two-sided CORE_ARB holding Token X must NOT force-liquidate into swap slippage at 45m');
+      assert.equal(d2.interceptedReceipts.some(r => r.strategyId === 'alpha_portfolio' && r.pool === coreMajor.pool && r.type === 'AUTO_SELL_SWEEP'), false);
+    }
+
+    for (const s of (await h.getDashboardPayload()).strategies) {
       assert.ok(Math.abs((s.cashSol + s.deployedSol - s.initialVaultSol) - (s.realizedPnlSol + s.openUnrealizedPnlSol)) < 1e-8, `ledger conservation on ${s.id}`);
     }
   } finally {
