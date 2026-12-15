@@ -3017,13 +3017,23 @@ test('Live-profitability hardening: stale pre-balance fallback prevents false -1
         return null;
       },
       reconciler: {
-        reconcileWallet: async () => makeSnapshot({
-          wallet,
-          slot: 500001,
-          totalNavSol: 5.0,
+        fetchWalletSpendableSol: async () => ({
+          slot: 500000,
+          nativeSolLamports: BigInt(Math.round(currentSpendableSol * 1e9)),
           nativeSol: currentSpendableSol,
-          spendableLiquidSol: currentSpendableSol,
-          positions: activeSnapPositions
+          wsolLamports: 0n,
+          wsolSol: 0,
+          spendableLiquidSol: currentSpendableSol
+        }),
+        reconcileWallet: async () => ({
+          ...makeSnapshot({
+            wallet,
+            slot: 500001,
+            totalNavSol: 5.0,
+            nativeSol: currentSpendableSol,
+            positions: activeSnapPositions
+          }),
+          spendableLiquidSol: currentSpendableSol
         })
       },
       txExecutor: {
@@ -3131,6 +3141,27 @@ test('Live-profitability hardening: stale pre-balance fallback prevents false -1
     const rowC2 = hb2.candidateFunnel.topCandidates.find(r => r.pool === poolC);
     assert.equal(rowC2?.rejectCode, 'GLOBAL_BREAKDOWN_PAUSE');
     assert.equal(openCalls, 1, 'no new opens permitted during GLOBAL_BREAKDOWN_PAUSE');
+
+    // 4. Observability assertions: ledger fields, live-status cooldownStatus, nav-history.jsonl, and cooldown-state.json persistence
+    const ledgerLines = (await readFile(join(dir, 'realized-ledger.jsonl'), 'utf8'))
+      .trim().split('\n').map(l => JSON.parse(l));
+    const bounceRec = ledgerLines.find(r => r.event === 'HARVEST_BOUNCE_PURE_SOL');
+    assert.equal(typeof bounceRec.exitElapsedMs, 'number');
+    assert.ok(bounceRec.estimatedFeeSol >= 0.002);
+    assert.equal(bounceRec.accountingFallback, 'ESTIMATED_STALE_PRE_BALANCE');
+
+    const statusJson = JSON.parse(await readFile(join(dir, 'live-status.json'), 'utf8'));
+    assert.equal(statusJson.cooldownStatus?.globalPauseActive, true);
+    assert.ok(statusJson.cooldownStatus?.poolCooldowns?.some(c => c.pool === poolA));
+
+    const navHistLines = (await readFile(join(dir, 'nav-history.jsonl'), 'utf8'))
+      .trim().split('\n').map(l => JSON.parse(l));
+    assert.ok(navHistLines.length >= 1, 'nav-history.jsonl should record periodic NAV snapshots');
+    assert.equal(navHistLines[0].totalNavSol, 5.0);
+
+    const cooldownPersisted = JSON.parse(await readFile(join(dir, 'cooldown-state.json'), 'utf8'));
+    assert.ok(cooldownPersisted.globalBreakdownPauseUntil > nowMs);
+    assert.ok(cooldownPersisted.poolStopLossState[poolA]?.cooldownUntil > nowMs);
 
     await daemon.stop();
   } finally {

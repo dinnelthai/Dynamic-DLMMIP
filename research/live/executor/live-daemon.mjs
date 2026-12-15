@@ -525,6 +525,8 @@ export function createLiveDaemon({
   globalBreakdownWindowMs = 90 * 60 * 1000,
   globalBreakdownDistinctPools = 2,
   globalBreakdownPauseMs = 3 * 3600 * 1000,
+  navHistoryIntervalMs = 15 * 60 * 1000,
+  heartbeatHighLatencyMs = 5000,
   txFetchRetryDelayMs = 350,
   sleep = ms => new Promise(r => setTimeout(r, ms)),
   nowFn = () => Date.now(),
@@ -559,6 +561,9 @@ export function createLiveDaemon({
   const resolvedEntryMetaPath = entryMetaPath ? resolve(entryMetaPath) : join(resolvedDataDir, DEFAULT_ENTRY_META_FILENAME);
   const resolvedStatusPath = statusPath ? resolve(statusPath) : join(resolvedDataDir, LIVE_STATUS_FILENAME);
   const resolvedControlSocketPath = controlSocketPath ? resolve(controlSocketPath) : join(resolvedDataDir, CONTROL_SOCKET_FILENAME);
+  const resolvedCooldownStatePath = join(resolvedDataDir, 'cooldown-state.json');
+  const resolvedNavHistoryPath = join(resolvedDataDir, 'nav-history.jsonl');
+  let lastNavHistoryWriteMs = 0;
 
   function collectExtraSecrets() {
     return [...new Set([
@@ -954,6 +959,59 @@ export function createLiveDaemon({
         safeLog('WARN', `Could not read entry-meta.json: ${err?.message || err}`);
       }
     }
+    try {
+      const rawCd = await readFile(resolvedCooldownStatePath, 'utf8');
+      const parsedCd = JSON.parse(rawCd);
+      const nowMs = nowFn();
+      if (Number(parsedCd?.globalBreakdownPauseUntil) > nowMs) {
+        globalBreakdownPauseUntil = Number(parsedCd.globalBreakdownPauseUntil);
+      }
+      const poolsObj = parsedCd?.poolStopLossState && typeof parsedCd.poolStopLossState === 'object' ? parsedCd.poolStopLossState : {};
+      for (const [pool, st] of Object.entries(poolsObj)) {
+        if (pool && Number(st?.cooldownUntil) > nowMs) {
+          poolStopLossState.set(pool, {
+            consecutiveLosses: Math.max(1, Number(st.consecutiveLosses) || 1),
+            cooldownUntil: Number(st.cooldownUntil)
+          });
+        }
+      }
+      const recentObj = parsedCd?.recentBreakdownByPool && typeof parsedCd.recentBreakdownByPool === 'object' ? parsedCd.recentBreakdownByPool : {};
+      for (const [pool, ts] of Object.entries(recentObj)) {
+        if (pool && Number(ts) > 0 && (nowMs - Number(ts)) <= globalBreakdownWindowMs) {
+          recentBreakdownByPool.set(pool, Number(ts));
+        }
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        safeLog('WARN', `Could not read cooldown-state.json: ${err?.message || err}`);
+      }
+    }
+  }
+
+  async function persistCooldownState() {
+    try {
+      const nowMs = nowFn();
+      const poolsObj = {};
+      for (const [pool, st] of poolStopLossState.entries()) {
+        if (st?.cooldownUntil > nowMs) poolsObj[pool] = st;
+      }
+      const recentObj = {};
+      for (const [pool, ts] of recentBreakdownByPool.entries()) {
+        if (nowMs - ts <= globalBreakdownWindowMs) recentObj[pool] = ts;
+      }
+      await writeFileAtomic0600(
+        resolvedCooldownStatePath,
+        JSON.stringify({
+          schemaVersion: 1,
+          updatedAt: new Date(nowMs).toISOString(),
+          globalBreakdownPauseUntil: globalBreakdownPauseUntil > nowMs ? globalBreakdownPauseUntil : 0,
+          poolStopLossState: poolsObj,
+          recentBreakdownByPool: recentObj
+        }, null, 2) + '\n'
+      );
+    } catch (err) {
+      safeLog('WARN', `Failed to persist cooldown-state.json: ${err?.message || err}`);
+    }
   }
 
   async function persistEntryMeta() {
@@ -1283,6 +1341,7 @@ export function createLiveDaemon({
    * log accurate realized PnL to realized-ledger, and alert Telegram.
    */
   async function executePositionExit({position, market, decision, source = 'HEARTBEAT'}) {
+    const exitStartMs = nowFn();
     const isBreakdown = decision.signal === DECISION_SIGNALS.STOP_LOSS_BREAKDOWN;
     const isBounceHarvest = decision.signal === DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL;
     const closeMarket = {
@@ -1697,16 +1756,27 @@ export function createLiveDaemon({
             `[LIVE] Global breakdown pause activated for ${Math.round((globalBreakdownPauseUntil - exitNowMs) / 60000)}m (${recentBreakdownByPool.size} distinct pools stopped out within ${Math.round(globalBreakdownWindowMs / 60000)}m)`
           );
         }
+        await persistCooldownState();
       } else if (realizedPnlSol > 0) {
-        poolStopLossState.delete(position.pool);
+        if (poolStopLossState.delete(position.pool)) {
+          await persistCooldownState();
+        }
       }
     }
+
+    const exitPair = entryMeta?.pair ?? (position.symbolX ? `${position.symbolX}/SOL` : null);
+    const holdDurationMs = Number.isFinite(Number(entryMeta?.openedAt))
+      ? Math.max(0, nowFn() - Number(entryMeta.openedAt))
+      : null;
+    const exitElapsedMs = Math.max(0, nowFn() - exitStartMs);
+    const estimatedFeeSol = Number((feeYHuman + Number(position.feeX || 0) * activePx).toFixed(8));
 
     await recordLedger({
       event: decision.signal,
       source,
       trigger: decision.trigger,
       pool: position.pool,
+      pair: exitPair,
       positionPubkey: position.address,
       lowerBinId: position.lowerBinId,
       upperBinId: position.upperBinId,
@@ -1717,6 +1787,9 @@ export function createLiveDaemon({
       realizedSolOut,
       realizedPnlSol,
       realizedPnlPct,
+      estimatedFeeSol,
+      holdDurationMs,
+      exitElapsedMs,
       accountingFallback,
       slippageBps,
       gasSol,
@@ -1731,7 +1804,7 @@ export function createLiveDaemon({
     const label = isBreakdown ? 'STOP-LOSS BREAKDOWN' : 'HARVEST BOUNCE PURE SOL';
     safeLog(
       'INFO',
-      `${modeTag} CLOSE ${label} (${source}) pool=${position.pool} pos=${position.address} trigger=${decision.trigger} activeId=${market.activeId} out=${realizedSolOut.toFixed(6)}SOL rent=+${rentRecoveredSol.toFixed(5)}SOL status=${closeReceipt.status}`
+      `${modeTag} CLOSE ${label} (${source}) pair=${exitPair || position.pool} pool=${position.pool} pos=${position.address} trigger=${decision.trigger} activeId=${market.activeId} out=${realizedSolOut.toFixed(6)}SOL pnl=${realizedPnlSol != null ? `${realizedPnlSol >= 0 ? '+' : ''}${realizedPnlSol.toFixed(6)}` : 'N/A'}SOL fee~=${estimatedFeeSol.toFixed(6)}SOL rent=+${rentRecoveredSol.toFixed(5)}SOL exitMs=${exitElapsedMs}ms status=${closeReceipt.status}`
     );
     await tg.send(
       `${modeTag} ${label} (${source})\nPool: ${position.pool}\nPosition: ${position.address}\nTrigger: ${decision.trigger} (activeId=${market.activeId}, range=[${position.lowerBinId}..${position.upperBinId}])\nOut: ${realizedSolOut.toFixed(6)} SOL | Rent: +${rentRecoveredSol.toFixed(5)} SOL | Gas: ${gasSol.toFixed(6)} SOL${liquidationReceipt ? `\nJupiter: ${liquidationReceipt.status} (${solFromJup.toFixed(6)} SOL)` : ''}`
@@ -2747,6 +2820,7 @@ export function createLiveDaemon({
                 event: 'OPEN_PURE_SOL_BID',
                 source: 'HEARTBEAT',
                 pool,
+                pair: cand?.symbolX ? `${cand.symbolX}/SOL` : (market?.symbolX ? `${market.symbolX}/SOL` : null),
                 positionPubkey: receipt.positionPubkey,
                 lowerBinId: decision.plan.lowerBinId,
                 upperBinId: decision.plan.upperBinId,
@@ -2831,7 +2905,7 @@ export function createLiveDaemon({
     await writeLiveStatus();
 
     const elapsedMs = nowFn() - cycleStartMs;
-    if (elapsedMs > 1500) {
+    if (elapsedMs > heartbeatHighLatencyMs) {
       safeLog('WARN', `Heartbeat #${cycleCount} high latency: ${elapsedMs}ms (mode=${getMode()}, positions=${[...activePositionsByPool.values()].reduce((s, l) => s + l.length, 0)})`);
     }
 
@@ -2966,6 +3040,22 @@ export function createLiveDaemon({
       : (typeof wsInstance.isConnecting === 'function' ? Boolean(wsInstance.isConnecting()) : false);
     const effWsUrl = activeWsUrl || (activeRpcUrl ? (() => { try { return deriveWsUrlFromRpc(activeRpcUrl); } catch { return ''; } })() : '');
 
+    const activePoolCooldowns = [];
+    for (const [pool, st] of poolStopLossState.entries()) {
+      if (st?.cooldownUntil > nowMs) {
+        activePoolCooldowns.push({
+          pool,
+          consecutiveLosses: st.consecutiveLosses,
+          cooldownUntilMs: st.cooldownUntil,
+          remainingMin: Math.ceil((st.cooldownUntil - nowMs) / 60000)
+        });
+      }
+    }
+    let recentActiveBreakdowns = 0;
+    for (const ts of recentBreakdownByPool.values()) {
+      if (nowMs - ts <= globalBreakdownWindowMs) recentActiveBreakdowns++;
+    }
+
     return {
       schemaVersion: 1,
       mode: getMode(),
@@ -2990,6 +3080,13 @@ export function createLiveDaemon({
         topCandidates: lastCandidateFunnel.topCandidates
       },
       riskStatus: guard.getStatus(),
+      cooldownStatus: {
+        globalPauseActive: globalBreakdownPauseUntil > nowMs,
+        globalPauseUntilMs: globalBreakdownPauseUntil > nowMs ? globalBreakdownPauseUntil : null,
+        globalPauseRemainingMin: globalBreakdownPauseUntil > nowMs ? Math.ceil((globalBreakdownPauseUntil - nowMs) / 60000) : 0,
+        recentBreakdownCount: recentActiveBreakdowns,
+        poolCooldowns: activePoolCooldowns
+      },
       dryRunHealth: buildDryRunHealth(),
       rpcQuota: quotaTracker.getSnapshot(nowMs),
       wsStatus: {
@@ -3010,6 +3107,24 @@ export function createLiveDaemon({
     try {
       const snap = buildLiveStatusSnapshot();
       await writeFileAtomic0600(resolvedStatusPath, JSON.stringify(snap, null, 2) + '\n');
+      const nowMs = nowFn();
+      if (
+        navHistoryIntervalMs > 0 &&
+        snap.navBreakdown?.totalNavSol != null &&
+        (lastNavHistoryWriteMs === 0 || (nowMs - lastNavHistoryWriteMs) >= navHistoryIntervalMs)
+      ) {
+        lastNavHistoryWriteMs = nowMs;
+        await appendRealizedLedgerRecord(resolvedNavHistoryPath, {
+          mode: snap.mode,
+          slot: snap.slot,
+          totalNavSol: snap.navBreakdown.totalNavSol,
+          spendableLiquidSol: snap.navBreakdown.spendableLiquidSol,
+          positionsPrincipalSol: snap.navBreakdown.positionsPrincipalSol,
+          positionsUnclaimedFeeSol: snap.navBreakdown.positionsUnclaimedFeeSol,
+          activePositions: snap.activePositions.length,
+          globalPauseActive: Boolean(snap.cooldownStatus?.globalPauseActive)
+        }).catch(() => {});
+      }
       return snap;
     } catch (err) {
       safeLog('WARN', `Failed to write live-status.json: ${err?.message || err}`);
