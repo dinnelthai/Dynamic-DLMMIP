@@ -149,6 +149,8 @@ const REJECT_REASON_ZH = Object.freeze({
   FEE_TOO_HIGH: '池子费率过高',
   SKIPPED_DUPLICATE_MINT_X: '同币种已有活跃仓位或冷却中',
   DRY_RUN_COOLDOWN: '模拟开仓冷却期内',
+  POOL_STOP_LOSS_COOLDOWN: '该池近期触发止损，实盘冷却保护中',
+  GLOBAL_BREAKDOWN_PAUSE: '多池共振止损，全局单边下跌休眠避险中',
   OPEN_PAUSED: '风控暂停开仓中'
 });
 
@@ -518,6 +520,11 @@ export function createLiveDaemon({
   spamMintQuarantineMs = DEFAULT_SPAM_MINT_QUARANTINE_MS,
   safetyRejectTtlMs = DEFAULT_SAFETY_REJECT_TTL_MS,
   maxSnapshotAgeMs = DEFAULT_MAX_SNAPSHOT_AGE_MS,
+  poolStopLossCooldownMs = 6 * 3600 * 1000,
+  poolConsecutiveStopLossCooldownMs = 18 * 3600 * 1000,
+  globalBreakdownWindowMs = 90 * 60 * 1000,
+  globalBreakdownDistinctPools = 2,
+  globalBreakdownPauseMs = 3 * 3600 * 1000,
   txFetchRetryDelayMs = 350,
   sleep = ms => new Promise(r => setTimeout(r, ms)),
   nowFn = () => Date.now(),
@@ -849,6 +856,9 @@ export function createLiveDaemon({
   const knownPoolByMint = new Map(); // mintX -> pool
   const dryRunSimulatedOpens = new Map(); // pool -> lastSimAtMs
   const quarantinedResidualMints = new Map(); // mint -> retryAfterMs
+  const poolStopLossState = new Map(); // pool -> {consecutiveLosses, cooldownUntil}
+  const recentBreakdownByPool = new Map(); // pool -> lastLossStopMs
+  let globalBreakdownPauseUntil = 0;
 
   let txDeltaRpcCall = rpcCall ?? (!reconciler && !txExecutor && activeRpcUrl ? createJsonRpcCaller({rpcUrl: activeRpcUrl, fetcher, onRpcCall: onRpcCallMetric}) : null);
   let cachedPositionRentExemptSol = null;
@@ -1152,7 +1162,7 @@ export function createLiveDaemon({
     let sawPositionAccount = false;
     let sawUserAtaXAccount = false;
 
-    const maxTxFetchAttempts = 3;
+    const maxTxFetchAttempts = 5;
     for (const sig of uniqSigs) {
       let tx = null;
       for (let attempt = 1; attempt <= maxTxFetchAttempts; attempt++) {
@@ -1166,7 +1176,7 @@ export function createLiveDaemon({
         }
         if (tx) break;
         if (attempt < maxTxFetchAttempts) {
-          await sleep(Math.max(1, Number(txFetchRetryDelayMs) || 350));
+          await sleep(Math.max(1, Number(txFetchRetryDelayMs) || 350) * attempt);
         }
       }
       const meta = tx?.meta;
@@ -1295,7 +1305,9 @@ export function createLiveDaemon({
     const derivedUserAtaX = position.mintX && position.mintX !== WSOL_MINT
       ? deriveUserAta(position.mintX, position.tokenProgramX)
       : null;
-    if (effectiveArmed) {
+    // Fast-path urgent stop-loss: skip pre-close accounting RPCs (~1.0-1.5s latency savings)
+    // and rely on post-confirmation getTransaction meta delta for exact realized SOL accounting.
+    if (effectiveArmed && !isBreakdown) {
       const freshPre = await fetchLiveSpendableSol(Number(lastSnapshot?.slot) || 0);
       if (freshPre) {
         preExitSpendableSol = Number(freshPre.spendableLiquidSol);
@@ -1625,17 +1637,30 @@ export function createLiveDaemon({
       (txDelta?.positionRentRefundedSol != null ? Math.max(0, txDelta.positionRentRefundedSol) : fallbackPosRentSol) +
       (txDelta?.userAtaXRentRefundedSol != null ? Math.max(0, txDelta.userAtaXRentRefundedSol) : ataRentActuallyRefunded)
     ).toFixed(8));
-    const usedChainDelta = usedTxMetaDelta || (
+    const hasWalletChainDelta =
       effectiveArmed &&
       preExitSpendableSol !== null &&
       finalPostExitSnap != null &&
-      Number.isFinite(Number(finalPostExitSnap.spendableLiquidSol))
-    );
-    const realizedSolOut = usedTxMetaDelta
-      ? Number(Math.max(0, txDelta.spendableDeltaSol - exactTxNetRentFlowSol).toFixed(8))
-      : (usedChainDelta
-        ? Number(Math.max(0, Number(finalPostExitSnap.spendableLiquidSol) - preExitSpendableSol - netRentFlowSol).toFixed(8))
-        : Number((solFromClose + solFromJup).toFixed(8)));
+      Number.isFinite(Number(finalPostExitSnap.spendableLiquidSol));
+    const estimatedSolOut = Number((solFromClose + solFromJup).toFixed(8));
+    let usedChainDelta = usedTxMetaDelta || hasWalletChainDelta;
+    let accountingFallback = null;
+    let realizedSolOut;
+    if (usedTxMetaDelta) {
+      realizedSolOut = Number(Math.max(0, txDelta.spendableDeltaSol - exactTxNetRentFlowSol).toFixed(8));
+    } else if (hasWalletChainDelta) {
+      const rawChainSolOut = Number(finalPostExitSnap.spendableLiquidSol) - preExitSpendableSol - netRentFlowSol;
+      // Guard against stale pre-exit RPC balance reads (e.g., closing within seconds of open) producing false 0 SOL / -100% PnL.
+      if (rawChainSolOut <= 0 && estimatedSolOut > 0) {
+        realizedSolOut = estimatedSolOut;
+        usedChainDelta = false;
+        accountingFallback = 'ESTIMATED_STALE_PRE_BALANCE';
+      } else {
+        realizedSolOut = Number(Math.max(0, rawChainSolOut).toFixed(8));
+      }
+    } else {
+      realizedSolOut = estimatedSolOut;
+    }
     const allocatedSol = entryMeta?.allocatedSol ?? Number(position.allocatedSol || position.principalValueSol || 0);
     const realizedPnlSol = allocatedSol > 0
       ? Number((usedChainDelta ? (realizedSolOut - allocatedSol) : (realizedSolOut - allocatedSol - gasSol)).toFixed(8))
@@ -1643,6 +1668,39 @@ export function createLiveDaemon({
     const realizedPnlPct = (allocatedSol > 0 && realizedPnlSol !== null)
       ? Number(((realizedPnlSol / allocatedSol) * 100).toFixed(4))
       : null;
+
+    // Live feedback cooldowns: penalize toxic pools that suffer loss-making stop-losses,
+    // and pause new opens globally when >=2 distinct pools break down within the regime window.
+    if (effectiveArmed && realizedPnlSol !== null) {
+      const exitNowMs = nowFn();
+      if (isBreakdown && realizedPnlSol < 0) {
+        const prev = poolStopLossState.get(position.pool) ?? {consecutiveLosses: 0, cooldownUntil: 0};
+        const consecutiveLosses = prev.consecutiveLosses + 1;
+        const cooldownMs = consecutiveLosses >= 2 ? poolConsecutiveStopLossCooldownMs : poolStopLossCooldownMs;
+        const cooldownUntil = exitNowMs + Math.max(0, Number(cooldownMs) || 0);
+        poolStopLossState.set(position.pool, {consecutiveLosses, cooldownUntil});
+        safeLog(
+          'WARN',
+          `[LIVE] Pool ${position.pool} entered stop-loss cooldown (${Math.round((cooldownUntil - exitNowMs) / 60000)}m, consecutiveLosses=${consecutiveLosses}, pnl=${realizedPnlSol.toFixed(6)}SOL)`
+        );
+
+        recentBreakdownByPool.set(position.pool, exitNowMs);
+        for (const [bp, ts] of recentBreakdownByPool.entries()) {
+          if (exitNowMs - ts > globalBreakdownWindowMs) {
+            recentBreakdownByPool.delete(bp);
+          }
+        }
+        if (recentBreakdownByPool.size >= globalBreakdownDistinctPools && globalBreakdownPauseMs > 0) {
+          globalBreakdownPauseUntil = Math.max(globalBreakdownPauseUntil, exitNowMs + globalBreakdownPauseMs);
+          safeLog(
+            'WARN',
+            `[LIVE] Global breakdown pause activated for ${Math.round((globalBreakdownPauseUntil - exitNowMs) / 60000)}m (${recentBreakdownByPool.size} distinct pools stopped out within ${Math.round(globalBreakdownWindowMs / 60000)}m)`
+          );
+        }
+      } else if (realizedPnlSol > 0) {
+        poolStopLossState.delete(position.pool);
+      }
+    }
 
     await recordLedger({
       event: decision.signal,
@@ -1659,6 +1717,7 @@ export function createLiveDaemon({
       realizedSolOut,
       realizedPnlSol,
       realizedPnlPct,
+      accountingFallback,
       slippageBps,
       gasSol,
       rentRecoveredSol,
@@ -2419,6 +2478,42 @@ export function createLiveDaemon({
         }
         const candMintX = String(cand?.mintX || cand?.token_x?.address || '').trim();
         if (isSafetyRejected({pool, mintX: candMintX})) {
+          continue;
+        }
+        const cycleNowMs = nowFn();
+        if (effectiveArmed && globalBreakdownPauseUntil > cycleNowMs) {
+          funnelRows.push({
+            pool,
+            pair: pairLabel,
+            tier: candTier,
+            samples: 0,
+            minSamples: minSamplesCfg,
+            vr4: null,
+            efficiency: null,
+            toxicMarkoutBps: null,
+            netEvDailyPct: null,
+            status: 'COOLDOWN',
+            rejectCode: 'GLOBAL_BREAKDOWN_PAUSE',
+            rejectReasonZh: translateRejectReasonZh('GLOBAL_BREAKDOWN_PAUSE')
+          });
+          continue;
+        }
+        const slState = effectiveArmed ? poolStopLossState.get(pool) : null;
+        if (slState && slState.cooldownUntil > cycleNowMs) {
+          funnelRows.push({
+            pool,
+            pair: pairLabel,
+            tier: candTier,
+            samples: 0,
+            minSamples: minSamplesCfg,
+            vr4: null,
+            efficiency: null,
+            toxicMarkoutBps: null,
+            netEvDailyPct: null,
+            status: 'COOLDOWN',
+            rejectCode: 'POOL_STOP_LOSS_COOLDOWN',
+            rejectReasonZh: translateRejectReasonZh('POOL_STOP_LOSS_COOLDOWN')
+          });
           continue;
         }
         if (candMintX && (activeMintXs.has(candMintX) || inFlightMints.has(candMintX) || openedMintsThisCycle.has(candMintX))) {

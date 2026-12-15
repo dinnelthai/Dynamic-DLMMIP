@@ -1016,3 +1016,42 @@ test('P0-1: narrow 4-bin wall does not inflate fee capture and medium-horizon no
   assert.equal(gappedFeat.sampleCount, 1);
   assert.equal(gappedFeat.ready, false);
 });
+
+test('Live-profitability hardening: anti-churn harvest gate, pct-based upward drift, and 30m fee spike cap', () => {
+  const mkt = makeSyntheticMarket({poolSeed: 81, mintX: WBTC_MINT, decimalsX: 8, binStep: 5, baseFeeBps: 5, activeId: 100});
+  const consSamples = makeConsolidationSeries(mkt.activePrice, {amplitude: 0.002, count: 14});
+
+  // 1. Zero/tiny fee bounce with touchedRange=true MUST HOLD_IN_RANGE (prevents 81% zero-fee churn)
+  const tinyFeePos = {
+    lowerBinId: 76,
+    upperBinId: 99,
+    amountX: 0,
+    amountY: 1.0,
+    feeX: 0,
+    feeY: 0.00001, // < 0.0003 SOL minHarvestFeeSol
+    allocatedSol: 1.0,
+    touchedRange: true,
+    hadFill: true
+  };
+  const dTiny = evaluatePositionDecision({position: tinyFeePos, market: mkt, priceSamples: consSamples});
+  assert.equal(dTiny.signal, DECISION_SIGNALS.HOLD_IN_RANGE, 'tiny fee < minHarvestFeeSol must not churn');
+
+  // 2. Narrow binStep=5 pool drifting +6 bins (0.30% < 1.2% maxUpwardDriftPct) MUST HOLD_IN_RANGE
+  const mktSmallDrift = makeSyntheticMarket({poolSeed: 81, mintX: WBTC_MINT, decimalsX: 8, binStep: 5, baseFeeBps: 5, activeId: 105});
+  const dSmallDrift = evaluatePositionDecision({position: tinyFeePos, market: mktSmallDrift, priceSamples: consSamples});
+  assert.equal(dSmallDrift.signal, DECISION_SIGNALS.HOLD_IN_RANGE, '0.30% drift on binStep=5 must not trigger upward drift reclaim');
+
+  // 3. Drifting +24 bins (1.20% >= maxUpwardDriftPct and >= max(10, 0.5*24)) triggers UPWARD_DRIFT_PURE_SOL_RECLAIM
+  const mktBigDrift = makeSyntheticMarket({poolSeed: 81, mintX: WBTC_MINT, decimalsX: 8, binStep: 5, baseFeeBps: 5, activeId: 123});
+  const dBigDrift = evaluatePositionDecision({position: tinyFeePos, market: mktBigDrift, priceSamples: consSamples});
+  assert.equal(dBigDrift.signal, DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
+  assert.equal(dBigDrift.trigger, 'UPWARD_DRIFT_PURE_SOL_RECLAIM');
+
+  // 4. 30m volume/fee spike (10x normal) MUST NOT inflate feeDailyPct above 24h baseline
+  const stonkMkt = makeSyntheticMarket({poolSeed: 82, mintX: STONK_MINT, binStep: 20, baseFeeBps: 20, activeId: -500, bidDepthPerBinSol: 5.5, askDepthPerBinSol: 5.5});
+  const baseCand = {pool: stonkMkt.pool, assetTier: 'MEME_VETERAN', tvl: 165000, fees24h: 2400, fees30m: 50, solUsd: 180};
+  const spikeCand = {...baseCand, fees30m: 500}; // 10x 30m spike -> 24000/day annualized
+  const evBase = computePureSolBidEvDaily({cand: baseCand, market: stonkMkt, binCount: 16, sigma1h: 0.01, vr4: 0.5, kappa1h: 2.0});
+  const evSpike = computePureSolBidEvDaily({cand: spikeCand, market: stonkMkt, binCount: 16, sigma1h: 0.01, vr4: 0.5, kappa1h: 2.0});
+  assert.equal(evSpike.feeDailyPct, evBase.feeDailyPct, '30m fee spike must be capped at 24h baseline');
+});

@@ -414,17 +414,22 @@ test('WS <1s bounce harvest closes pure-SOL position immediately with ZERO Jupit
       }
     });
 
-    // Manually seed activePositionsByPool (simulating open position before dip)
+    // Step 1: Manually seed activePositionsByPool with 0 fees -> dipping and bouncing with 0 fees MUST NOT churn!
     daemon.activePositionsByPool.set(pool, [{...pos, feeY: 0, feeYRaw: '0', unclaimedFeeValueSol: 0}]);
 
-    // Step 1: WS dip into range (-505) -> marks touchedRange, holds
+    // WS dip into range (-505) -> marks touchedRange, holds
     const dipBytes = await encodeLbPairBytes({activeId: -505, binStep: 25, mintX: new PublicKey(mintX)});
     const rDip = await daemon.handleWsLbPairUpdate({pool, data: dipBytes, slot: 310_000_010});
     assert.equal(rDip.actions.length, 0);
 
-    // Step 2: WS bounce above upperBinId (-500 > -501) -> instant HARVEST_BOUNCE_PURE_SOL!
+    // WS bounce above upperBinId with 0 earned fees -> MUST HOLD (prevents zero-fee churn!)
     const bounceBytes = await encodeLbPairBytes({activeId: -500, binStep: 25, mintX: new PublicKey(mintX)});
-    const rBounce = await daemon.handleWsLbPairUpdate({pool, data: bounceBytes, slot: 310_000_011});
+    const rZeroFeeBounce = await daemon.handleWsLbPairUpdate({pool, data: bounceBytes, slot: 310_000_011});
+    assert.equal(rZeroFeeBounce.actions.length, 0, 'zero-fee bounce must NOT churn position');
+
+    // Step 2: Once chain reconciler refreshes real earned fees (>= minHarvestFeeSol), bounce harvest fires with ZERO Jupiter swap!
+    daemon.activePositionsByPool.set(pool, [{...pos, touchedRange: true}]);
+    const rBounce = await daemon.handleWsLbPairUpdate({pool, data: bounceBytes, slot: 310_000_012});
     assert.equal(rBounce.actions.length, 1);
     assert.equal(rBounce.actions[0].signal, DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
     assert.equal(closeCalls.length, 1);
@@ -2936,6 +2941,198 @@ test('P0-2 & P2-5/P2-6: DRY_RUN WS probe verifies WS for qualifiedForLiveArm, DR
     } finally {
       await rm(dirCool, {recursive: true, force: true});
     }
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('Live-profitability hardening: stale pre-balance fallback prevents false -1 SOL, urgent SL skips pre-RPCs, and pool/global breakdown cooldowns block new opens', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dlmm-daemon-hardening-'));
+  try {
+    const kp = Keypair.generate();
+    const wallet = kp.publicKey.toBase58();
+    const poolA = makePubkey(0x91).toBase58();
+    const poolB = makePubkey(0x92).toBase58();
+    const poolC = makePubkey(0x93).toBase58();
+    const mintA = makePubkey(0x94).toBase58();
+    const mintB = makePubkey(0x95).toBase58();
+    const mintC = makePubkey(0x96).toBase58();
+
+    const posA = makeActivePosition({
+      pool: poolA,
+      mintX: mintA,
+      lowerBinId: 100,
+      upperBinId: 112,
+      activeId: 113,
+      amountX: 0,
+      amountXRaw: '0',
+      amountY: 1.0,
+      amountYRaw: '1000000000',
+      feeY: 0.002,
+      feeYRaw: '2000000',
+      allocatedSol: 1.0
+    });
+    const posB = {
+      ...makeActivePosition({
+        pool: poolB,
+        mintX: mintB,
+        lowerBinId: 200,
+        upperBinId: 212,
+        activeId: 199,
+        amountX: 100,
+        amountXRaw: '100000000',
+        amountY: 0,
+        amountYRaw: '0',
+        feeY: 0,
+        feeYRaw: '0'
+      }),
+      allocatedSol: 1.0,
+      principalValueSol: 1.0
+    };
+
+    let nowMs = 1797300000000;
+    let preAtaChecks = 0;
+    let openCalls = 0;
+    let activeSnapPositions = [posA];
+    let currentSpendableSol = 4.0;
+    let nextCloseSig = 'sig-bounce-stale';
+
+    const daemon = createLiveDaemon({
+      walletKeypair: kp,
+      dataDir: dir,
+      dryRun: false,
+      liveTradingArmed: true,
+      nowFn: () => nowMs,
+      sleep: async () => {},
+      txFetchRetryDelayMs: 1,
+      poolStopLossCooldownMs: 6 * 3600_000,
+      globalBreakdownWindowMs: 90 * 60_000,
+      globalBreakdownDistinctPools: 2,
+      globalBreakdownPauseMs: 3 * 3600_000,
+      wsSubscriber: createMockWsSubscriber(),
+      rpcCall: async (method) => {
+        if (method === 'getTransaction') return null;
+        if (method === 'getBalance') return {context: {slot: 500000}, value: Math.round(currentSpendableSol * 1e9)};
+        if (method === 'getTokenAccountsByOwner') return {context: {slot: 500000}, value: []};
+        return null;
+      },
+      reconciler: {
+        reconcileWallet: async () => makeSnapshot({
+          wallet,
+          slot: 500001,
+          totalNavSol: 5.0,
+          nativeSol: currentSpendableSol,
+          spendableLiquidSol: currentSpendableSol,
+          positions: activeSnapPositions
+        })
+      },
+      txExecutor: {
+        canBroadcast: true,
+        executeClosePosition: async () => ({
+          status: 'CONFIRMED',
+          broadcasted: true,
+          signature: nextCloseSig,
+          slot: 500001,
+          priorityMicroLamports: 50000
+        }),
+        executeOpenPureSolBid: async () => {
+          openCalls++;
+          return {status: 'CONFIRMED', broadcasted: true, positionPubkey: makePubkey(0x99).toBase58(), slot: 500005};
+        }
+      },
+      liquidator: {
+        getAtaBalanceRaw: async () => {
+          preAtaChecks++;
+          return {known: true, exists: true, amountRaw: 100000000n};
+        },
+        liquidateTokenToSol: async () => ({
+          status: 'CONFIRMED',
+          totalOutSol: 0.985,
+          maxConfirmedSlot: 500002,
+          chunks: [{status: 'CONFIRMED', broadcasted: true, signature: 'sig-jup-sl'}],
+          ataCloseResult: {status: 'NOOP', expectedRentRefundSol: 0}
+        }),
+        closeEmptyAtas: async () => ({status: 'NOOP', closedCount: 0, expectedRentRefundSol: 0})
+      },
+      policyEngine: {
+        observeMarket: () => ({features: {ready: true, sampleCount: 12, vr4: 0.5, efficiency: 0.2}}),
+        evaluatePool: ({position}) => {
+          if (position) {
+            if (position.pool === poolA && nextCloseSig === 'sig-bounce-stale') {
+              return {signal: DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL, trigger: 'BOUNCE_PURE_SOL_LOCK'};
+            }
+            return {signal: DECISION_SIGNALS.STOP_LOSS_BREAKDOWN, trigger: 'LOWER_BOUND_BREAKDOWN'};
+          }
+          return {
+            signal: DECISION_SIGNALS.OPEN_PURE_SOL_BID,
+            plan: {lowerBinId: 90, upperBinId: 101, binCount: 12, amountYSol: 1.0, amountYRaw: '1000000000'},
+            ev: {netEvDailyPct: 2.5},
+            features: {ready: true, sampleCount: 12, vr4: 0.5, efficiency: 0.2}
+          };
+        }
+      },
+      fetchCandidates: async () => [
+        {pool: poolA, mintX: mintA, mintY: WSOL_MINT, symbolX: 'AAA', assetTier: 'MEME_VETERAN'},
+        {pool: poolC, mintX: mintC, mintY: WSOL_MINT, symbolX: 'CCC', assetTier: 'MEME_VETERAN'}
+      ],
+      fetchMarket: async (p) => ({
+        pool: p,
+        slot: 500010,
+        receivedAt: nowMs,
+        activeId: 105,
+        binStep: 20,
+        activePrice: 0.01,
+        mintX: p === poolA ? mintA : mintC,
+        mintY: WSOL_MINT,
+        binMap: new Map()
+      }),
+      telegram: {enabled: false, send: async () => ({sent: false}), getStats: () => ({enabled: false, sentCount: 0, errorCount: 0})}
+    });
+
+    // 1. Stale pre-exit balance on BOUNCE_PURE_SOL_LOCK (preSpendable == postSpendable == 4.0 -> rawChainSolOut < 0):
+    //    MUST fall back to estimated ~1.002 SOL instead of false 0 SOL / -1.0 SOL PnL!
+    daemon.activePositionsByPool.set(poolA, [posA]);
+    const bounceBytes = await encodeLbPairBytes({activeId: 113, binStep: 20, mintX: new PublicKey(mintA)});
+    const rBounce = await daemon.handleWsLbPairUpdate({pool: poolA, data: bounceBytes, slot: 500002});
+    assert.equal(rBounce.actions.length, 1);
+    assert.ok(rBounce.actions[0].realizedSolOut > 1.0, `Expected fallback realizedSolOut > 1.0, got ${rBounce.actions[0].realizedSolOut}`);
+    assert.ok(rBounce.actions[0].realizedPnlSol > 0, `Expected positive PnL, got ${rBounce.actions[0].realizedPnlSol}`);
+
+    // 2. Urgent STOP_LOSS_BREAKDOWN on poolA (loss -0.015 SOL):
+    //    MUST skip pre-close ATA check and place poolA in POOL_STOP_LOSS_COOLDOWN.
+    nextCloseSig = 'sig-sl-a';
+    const preChecksBeforeSl = preAtaChecks;
+    const posASl = {...posA, amountX: 100, amountXRaw: '100000000', amountY: 0, amountYRaw: '0', feeY: 0, feeYRaw: '0'};
+    daemon.activePositionsByPool.set(poolA, [posASl]);
+    const slBytesA = await encodeLbPairBytes({activeId: 99, binStep: 20, mintX: new PublicKey(mintA)});
+    const rSlA = await daemon.handleWsLbPairUpdate({pool: poolA, data: slBytesA, slot: 500003});
+    assert.equal(rSlA.actions.length, 1);
+    assert.ok(rSlA.actions[0].realizedPnlSol < 0, 'SL on poolA should record a loss');
+    assert.equal(preAtaChecks - preChecksBeforeSl, 1, 'urgent SL must skip pre-close getAtaBalanceRaw RPC');
+
+    // Heartbeat right after poolA SL: poolA blocked by POOL_STOP_LOSS_COOLDOWN, poolC still opens
+    activeSnapPositions = [];
+    const hb1 = await daemon.runHeartbeatCycle();
+    const rowA1 = hb1.candidateFunnel.topCandidates.find(r => r.pool === poolA);
+    assert.equal(rowA1?.rejectCode, 'POOL_STOP_LOSS_COOLDOWN');
+    assert.equal(openCalls, 1, 'only poolC should open while poolA is in cooldown');
+
+    // 3. Second distinct pool (poolB) suffers loss-making SL within 90m -> triggers GLOBAL_BREAKDOWN_PAUSE
+    nextCloseSig = 'sig-sl-b';
+    daemon.activePositionsByPool.set(poolB, [posB]);
+    const slBytesB = await encodeLbPairBytes({activeId: 199, binStep: 20, mintX: new PublicKey(mintB)});
+    const rSlB = await daemon.handleWsLbPairUpdate({pool: poolB, data: slBytesB, slot: 500004});
+    assert.equal(rSlB.actions.length, 1);
+    assert.ok(rSlB.actions[0].realizedPnlSol < 0);
+
+    // Heartbeat after 2nd pool SL: ALL new opens (even clean poolC) blocked by GLOBAL_BREAKDOWN_PAUSE
+    daemon.activePositionsByPool.clear();
+    const hb2 = await daemon.runHeartbeatCycle();
+    const rowC2 = hb2.candidateFunnel.topCandidates.find(r => r.pool === poolC);
+    assert.equal(rowC2?.rejectCode, 'GLOBAL_BREAKDOWN_PAUSE');
+    assert.equal(openCalls, 1, 'no new opens permitted during GLOBAL_BREAKDOWN_PAUSE');
+
+    await daemon.stop();
   } finally {
     await rm(dir, {recursive: true, force: true});
   }

@@ -58,17 +58,20 @@ export const DEFAULT_POLICY_CONFIG = Object.freeze({
   maxTransferFeeBps: 100,
   maxBaseFeePct: 1.2,
   maxDynFeePct: 2.5,
-  stopLossPct: -4.5,
+  stopLossPct: -2.2,
   pureSolDustSol: 1e-5,
-  minHarvestFeeSol: 1e-6,
-  maxUpwardDriftBins: 6,
+  minHarvestFeeSol: 0.0003,
+  maxUpwardDriftBins: 10,
+  maxUpwardDriftPct: 0.012,
+  feeCaptureCalibration: 0.75,
+  boundaryLossWidthMult: 0.70,
   maxSnapshotAgeMs: 15000,
   requireFreshSnapshot: false,
   solUsdHint: 180,
   estCloseGasSol: 0.0000115,
   estSwapGasSol: 0.0000105,
-  minEvMarginMajorDaily: 0.0012,
-  minEvMarginVeteranDaily: 0.0018
+  minEvMarginMajorDaily: 0.0015,
+  minEvMarginVeteranDaily: 0.0020
 });
 
 export {
@@ -609,9 +612,12 @@ export function computePureSolBidEvDaily({
   const poolTvlSol = tvlUsd > 0 ? Math.max(1, tvlUsd / solUsd) : poolTotOnchainSol;
   const fees24hUsd = Number(cand?.fees24h) || 0;
   const fees30mUsd = Number(cand?.fees30m) || 0;
+  const annualized30mUsd = fees30mUsd * 48;
+  // Cap 30m fee spikes at 24h baseline so falling-knife volume surges never inflate EV,
+  // while still discounting pools whose recent 30m activity has dried up.
   const dailyFeesUsd = fees30mUsd > 0 && fees24hUsd > 0
-    ? 0.55 * (fees30mUsd * 48) + 0.45 * fees24hUsd
-    : (fees24hUsd > 0 ? fees24hUsd : fees30mUsd * 48);
+    ? Math.min(fees24hUsd, 0.35 * annualized30mUsd + 0.65 * fees24hUsd)
+    : (fees24hUsd > 0 ? fees24hUsd : annualized30mUsd * 0.5);
   const poolLpFeeSolPerH = ((dailyFeesUsd / solUsd) / 24) * protoKeep;
 
   // Measure actual decoded on-chain BinArray external liquidity on the target bid range.
@@ -632,10 +638,12 @@ export function computePureSolBidEvDaily({
   const activeCaptureFrac = Math.min(0.85, (0.55 + 0.10 * Math.min(3, nBins / 6)) * binCoverageFrac);
   const occRatio = stop.eTauInBid / stop.eTau;
   const feeHourlyFrac = ((poolLpFeeSolPerH * activeCaptureFrac) / (LextRange + C)) * occRatio;
-  const feeDaily = feeHourlyFrac * 24;
+  const feeCaptureCalibration = Math.max(0.05, Math.min(1.0, Number(cfg.feeCaptureCalibration) || 0.75));
+  const feeDaily = feeHourlyFrac * 24 * feeCaptureCalibration;
 
-  // Exact boundary IL (pure-SOL bid loses 0.5 * W upon hitting lower boundary -W) + interior breakdown hazard
-  const boundaryLoss = stop.pDn * 0.50 * W;
+  // Calibrated boundary IL (includes real breakdown overshoot/slippage beyond theoretical 0.5 * W) + interior breakdown hazard
+  const boundaryLossWidthMult = Math.max(0.50, Math.min(2.0, Number(cfg.boundaryLossWidthMult) || 0.70));
+  const boundaryLoss = stop.pDn * boundaryLossWidthMult * W;
   const hazardRate = tier === 'COINTEGRATED_MAJOR' ? 0.05 : 0.09;
   const vrPenalty = vr4 > 1.0 ? Math.min(1.8, 1 + 0.6 * (vr4 - 1.0)) : 1.0;
   const interiorBreakDaily = hazardRate * effSigma1h * (0.5 + pDownOnBreak) * 24 * vrPenalty;
@@ -1156,10 +1164,10 @@ export function evaluatePositionDecision({
   }
 
   // 5. Bounce profit harvest: price bounced strictly above upperBinId AND position is 100% pure SOL
-  //    AND either earned fees / completed a dip-and-bounce cycle OR drifted far above the wall.
+  //    AND earned meaningful fees covering round-trip gas/friction (never churn on zero-fee range touches).
   const binsAboveUpper = market.activeId - position.upperBinId;
-  const completedFillCycle = Boolean(position.hadFill || position.touchedRange || feeSol >= cfg.minHarvestFeeSol);
-  if (binsAboveUpper >= 1 && isPureSol && completedFillCycle) {
+  const earnedMeaningfulFee = feeSol >= cfg.minHarvestFeeSol;
+  if (binsAboveUpper >= 1 && isPureSol && earnedMeaningfulFee) {
     return {
       signal: DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL,
       urgency: 'NORMAL',
@@ -1171,12 +1179,17 @@ export function evaluatePositionDecision({
     };
   }
 
-  if (binsAboveUpper >= cfg.maxUpwardDriftBins && isPureSol) {
+  const posBinCount = Math.max(1, (Number(position.upperBinId) - Number(position.lowerBinId) + 1) || 1);
+  const minDriftBins = Math.max(cfg.maxUpwardDriftBins, Math.ceil(posBinCount * 0.5));
+  const binStepNum = Number(market.binStep ?? position.binStep) || 0;
+  const upwardDriftPct = binStepNum > 0 ? (binsAboveUpper * binStepNum) / 10000 : Infinity;
+  const minDriftPct = Math.max(0, Number(cfg.maxUpwardDriftPct) || 0);
+  if (binsAboveUpper >= minDriftBins && upwardDriftPct >= minDriftPct && isPureSol) {
     return {
       signal: DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL,
       urgency: 'NORMAL',
       trigger: 'UPWARD_DRIFT_PURE_SOL_RECLAIM',
-      reason: `Price drifted +${binsAboveUpper} bins above pure-SOL bid wall (#${position.upperBinId}); close zero-slippage to reclaim SOL`,
+      reason: `Price drifted +${binsAboveUpper} bins (${Number.isFinite(upwardDriftPct) ? `${(upwardDriftPct * 100).toFixed(2)}%` : 'N/A'}) above pure-SOL bid wall (#${position.upperBinId}); close zero-slippage to reclaim SOL`,
       positionSummary: summary,
       features: feat,
       toxicFlow: toxicFlow ?? null
