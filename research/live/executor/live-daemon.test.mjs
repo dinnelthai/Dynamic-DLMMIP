@@ -3168,3 +3168,153 @@ test('Live-profitability hardening: stale pre-balance fallback prevents false -1
     await rm(dir, {recursive: true, force: true});
   }
 });
+
+test('WS bounce above upperBinId restores amountY (prevents false SOL_STOP_LOSS_PCT) and gas-only breakdown exits skip pool cooldown', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dlmm-daemon-ws-bounce-fix-'));
+  try {
+    const kp = Keypair.generate();
+    const wallet = kp.publicKey.toBase58();
+    const poolA = makePubkey(0xa1).toBase58();
+    const mintA = makePubkey(0xa2).toBase58();
+    const poolB = makePubkey(0xa3).toBase58();
+    const mintB = makePubkey(0xa4).toBase58();
+
+    let nowMs = 1797400000000;
+    const seenPosViews = [];
+    const exitSignals = [];
+
+    // Use real positive-ev policy engine behavior via evaluatePositionDecision
+    const {evaluatePositionDecision} = await import('./positive-ev-policy.mjs');
+
+    const daemon = createLiveDaemon({
+      walletKeypair: kp,
+      dataDir: dir,
+      dryRun: false,
+      liveTradingArmed: true,
+      nowFn: () => nowMs,
+      sleep: async () => {},
+      txFetchRetryDelayMs: 1,
+      poolStopLossCooldownMinLossSol: 0.0005,
+      wsSubscriber: createMockWsSubscriber(),
+      rpcCall: async () => null,
+      reconciler: {
+        fetchWalletSpendableSol: async () => ({
+          slot: 600000,
+          nativeSolLamports: 4_000_000_000n,
+          nativeSol: 4.0,
+          wsolLamports: 0n,
+          wsolSol: 0,
+          spendableLiquidSol: 4.0
+        }),
+        reconcileWallet: async () => ({
+          ...makeSnapshot({
+            wallet,
+            slot: 600001,
+            totalNavSol: 5.0,
+            nativeSol: 4.0,
+            positions: []
+          }),
+          spendableLiquidSol: 4.0
+        })
+      },
+      txExecutor: {
+        canBroadcast: true,
+        executeClosePosition: async () => ({
+          status: 'CONFIRMED',
+          broadcasted: true,
+          signature: 'sig-ws-bounce-fix',
+          slot: 600001,
+          priorityMicroLamports: 25000
+        })
+      },
+      liquidator: {
+        getAtaBalanceRaw: async () => ({known: true, exists: false, amountRaw: 0n}),
+        closeEmptyAtas: async () => ({status: 'NOOP', closedCount: 0, expectedRentRefundSol: 0})
+      },
+      policyEngine: {
+        evaluatePool: ({position, market}) => {
+          seenPosViews.push({
+            pool: position.pool,
+            activeId: market.activeId,
+            amountX: position.amountX,
+            amountY: position.amountY,
+            feeY: position.feeY
+          });
+          if (position.pool === poolB) {
+            return {signal: DECISION_SIGNALS.STOP_LOSS_BREAKDOWN, trigger: 'TOXIC_FLOW_30S'};
+          }
+          const dec = evaluatePositionDecision({position, market});
+          exitSignals.push({trigger: dec.trigger, signal: dec.signal});
+          return dec;
+        }
+      },
+      telegram: {enabled: false, send: async () => ({sent: false}), getStats: () => ({enabled: false, sentCount: 0, errorCount: 0})}
+    });
+
+    // 1. Partially-filled cached position (amountY=0.4, amountX>0, feeY=0.00005 < 0.0003) bounces above upperBinId=112:
+    //    MUST restore amountY >= 1.0 and HOLD_IN_RANGE (NOT false SOL_STOP_LOSS_PCT!).
+    const partialTinyFee = {
+      ...makeActivePosition({
+        pool: poolA,
+        mintX: mintA,
+        lowerBinId: 100,
+        upperBinId: 112,
+        activeId: 105,
+        amountX: 60,
+        amountXRaw: '60000000',
+        amountY: 0.4,
+        amountYRaw: '400000000',
+        feeY: 0.00005,
+        feeYRaw: '50000'
+      }),
+      allocatedSol: 1.0
+    };
+    daemon.activePositionsByPool.set(poolA, [partialTinyFee]);
+    const bounceBytes1 = await encodeLbPairBytes({activeId: 113, binStep: 20, mintX: new PublicKey(mintA)});
+    const rHold = await daemon.handleWsLbPairUpdate({pool: poolA, data: bounceBytes1, slot: 600002});
+    assert.equal(rHold.actions.length, 0, 'sub-threshold fee bounce must HOLD_IN_RANGE, not false SL');
+    assert.equal(seenPosViews[0].amountX, 0);
+    assert.equal(seenPosViews[0].amountY, 1.0);
+    assert.equal(exitSignals[0].signal, DECISION_SIGNALS.HOLD_IN_RANGE);
+
+    // 2. Same partially-filled cached position with feeY=0.002 >= 0.0003 bounces above upperBinId=112:
+    //    MUST emit HARVEST_BOUNCE_PURE_SOL (BOUNCE_PURE_SOL_LOCK), NOT SOL_STOP_LOSS_PCT!
+    const partialGoodFee = {...partialTinyFee, feeY: 0.002, feeYRaw: '2000000'};
+    daemon.activePositionsByPool.set(poolA, [partialGoodFee]);
+    const rHarvest = await daemon.handleWsLbPairUpdate({pool: poolA, data: bounceBytes1, slot: 600003});
+    assert.equal(rHarvest.actions.length, 1);
+    assert.equal(rHarvest.actions[0].signal, DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
+    assert.equal(exitSignals[1].trigger, 'BOUNCE_PURE_SOL_LOCK');
+
+    // 3. Gas-only defensive TOXIC_FLOW_30S exit on poolB (realizedPnlSol ~= -0.000025 SOL > -0.0005 SOL):
+    //    MUST NOT place poolB into stop-loss cooldown!
+    const gasOnlyPosB = {
+      ...makeActivePosition({
+        pool: poolB,
+        mintX: mintB,
+        lowerBinId: 200,
+        upperBinId: 212,
+        activeId: 214,
+        amountX: 0,
+        amountXRaw: '0',
+        amountY: 1.0,
+        amountYRaw: '1000000000',
+        feeY: 0,
+        feeYRaw: '0'
+      }),
+      allocatedSol: 1.0
+    };
+    daemon.activePositionsByPool.set(poolB, [gasOnlyPosB]);
+    const toxBytesB = await encodeLbPairBytes({activeId: 214, binStep: 20, mintX: new PublicKey(mintB)});
+    const rTox = await daemon.handleWsLbPairUpdate({pool: poolB, data: toxBytesB, slot: 600004});
+    assert.equal(rTox.actions.length, 1);
+    assert.ok(rTox.actions[0].realizedPnlSol < 0 && rTox.actions[0].realizedPnlSol > -0.0005, `Expected gas-only tiny loss, got ${rTox.actions[0].realizedPnlSol}`);
+    const statusAfter = daemon.buildLiveStatusSnapshot();
+    assert.equal(statusAfter.cooldownStatus.poolCooldowns.length, 0, 'gas-only defensive exit must not trigger 6h pool cooldown');
+    assert.equal(statusAfter.cooldownStatus.globalPauseActive, false);
+
+    await daemon.stop();
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});

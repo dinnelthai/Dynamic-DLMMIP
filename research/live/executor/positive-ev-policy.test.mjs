@@ -1054,4 +1054,23 @@ test('Live-profitability hardening: anti-churn harvest gate, pct-based upward dr
   const evBase = computePureSolBidEvDaily({cand: baseCand, market: stonkMkt, binCount: 16, sigma1h: 0.01, vr4: 0.5, kappa1h: 2.0});
   const evSpike = computePureSolBidEvDaily({cand: spikeCand, market: stonkMkt, binCount: 16, sigma1h: 0.01, vr4: 0.5, kappa1h: 2.0});
   assert.equal(evSpike.feeDailyPct, evBase.feeDailyPct, '30m fee spike must be capped at 24h baseline');
+
+  // 5. Pure-SOL position strictly above upperBinId with stale low amountY MUST NEVER trigger SOL_STOP_LOSS_PCT
+  const staleAboveFeePos = {
+    lowerBinId: 76,
+    upperBinId: 99,
+    amountX: 0,
+    amountY: 0.4, // stale partial amountY before bounce conversion
+    feeX: 0,
+    feeY: 0.002,
+    allocatedSol: 1.0,
+    touchedRange: true
+  };
+  const dAboveHarvest = evaluatePositionDecision({position: staleAboveFeePos, market: mkt, priceSamples: consSamples});
+  assert.equal(dAboveHarvest.signal, DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
+  assert.equal(dAboveHarvest.trigger, 'BOUNCE_PURE_SOL_LOCK');
+
+  const staleAboveTinyFeePos = {...staleAboveFeePos, feeY: 0.00005};
+  const dAboveHold = evaluatePositionDecision({position: staleAboveTinyFeePos, market: mkt, priceSamples: consSamples});
+  assert.equal(dAboveHold.signal, DECISION_SIGNALS.HOLD_IN_RANGE, 'stale amountY above upperBinId with tiny fee must hold, not trigger SOL_STOP_LOSS_PCT');
 });

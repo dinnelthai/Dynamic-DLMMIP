@@ -1150,8 +1150,9 @@ export function evaluatePositionDecision({
     };
   }
 
-  // 4. Hard SOL drawdown stop-loss
-  if (pnlPct !== null && pnlPct <= cfg.stopLossPct) {
+  // 4. Hard SOL drawdown stop-loss (impossible for a 100% pure-SOL bid position strictly above upperBinId)
+  const isAboveRangePureSol = market.activeId > position.upperBinId && isPureSol;
+  if (!isAboveRangePureSol && pnlPct !== null && pnlPct <= cfg.stopLossPct) {
     return {
       signal: DECISION_SIGNALS.STOP_LOSS_BREAKDOWN,
       urgency: 'IMMEDIATE',

@@ -522,6 +522,7 @@ export function createLiveDaemon({
   maxSnapshotAgeMs = DEFAULT_MAX_SNAPSHOT_AGE_MS,
   poolStopLossCooldownMs = 6 * 3600 * 1000,
   poolConsecutiveStopLossCooldownMs = 18 * 3600 * 1000,
+  poolStopLossCooldownMinLossSol = 0.0005,
   globalBreakdownWindowMs = 90 * 60 * 1000,
   globalBreakdownDistinctPools = 2,
   globalBreakdownPauseMs = 3 * 3600 * 1000,
@@ -1728,11 +1729,16 @@ export function createLiveDaemon({
       ? Number(((realizedPnlSol / allocatedSol) * 100).toFixed(4))
       : null;
 
-    // Live feedback cooldowns: penalize toxic pools that suffer loss-making stop-losses,
-    // and pause new opens globally when >=2 distinct pools break down within the regime window.
+    // Live feedback cooldowns: penalize toxic pools that suffer meaningful loss-making stop-losses
+    // (ignore pure gas-friction defensive cancels like -0.00004 SOL), and pause new opens globally
+    // when >=2 distinct pools break down within the regime window.
     if (effectiveArmed && realizedPnlSol !== null) {
       const exitNowMs = nowFn();
-      if (isBreakdown && realizedPnlSol < 0) {
+      const minCooldownLossSol = Math.max(0, Number(poolStopLossCooldownMinLossSol) || 0);
+      const isMeaningfulBreakdownLoss = isBreakdown && (minCooldownLossSol > 0
+        ? realizedPnlSol <= -minCooldownLossSol
+        : realizedPnlSol < 0);
+      if (isMeaningfulBreakdownLoss) {
         const prev = poolStopLossState.get(position.pool) ?? {consecutiveLosses: 0, cooldownUntil: 0};
         const consecutiveLosses = prev.consecutiveLosses + 1;
         const cooldownMs = consecutiveLosses >= 2 ? poolConsecutiveStopLossCooldownMs : poolStopLossCooldownMs;
@@ -1882,11 +1888,26 @@ export function createLiveDaemon({
         }
       }
 
-      // When activeId strictly exceeds upperBinId on DLMM, a bid position [lower..upper]
-      // has converted 100% back to pure Token Y (SOL). Reflect that for instant WS bounce harvest.
-      const posView = decoded.activeId > pos.upperBinId
-        ? {...pos, amountX: 0, amountXRaw: '0'}
-        : pos;
+      // When activeId strictly exceeds upperBinId on DLMM, a pure-SOL bid position [lower..upper]
+      // has converted 100% back to pure Token Y (SOL). Restore amountY alongside zeroing amountX so
+      // stale partially-filled heartbeat balances never falsely trigger SOL_STOP_LOSS_PCT on bounce.
+      let posView = pos;
+      if (decoded.activeId > pos.upperBinId) {
+        const prevAmountX = Math.max(0, Number(pos.amountX) || 0);
+        const prevAmountY = Math.max(0, Number(pos.amountY) || 0);
+        const allocSol = Number.isFinite(Number(pos.allocatedSol)) && Number(pos.allocatedSol) > 0
+          ? Number(pos.allocatedSol)
+          : 0;
+        const restoredAmountY = allocSol > 0
+          ? Math.max(prevAmountY, allocSol)
+          : (prevAmountY + prevAmountX * activePrice);
+        posView = {
+          ...pos,
+          amountX: 0,
+          amountXRaw: '0',
+          amountY: restoredAmountY
+        };
+      }
 
       const decision = policy.evaluatePool({
         cand: null,
