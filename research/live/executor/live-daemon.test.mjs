@@ -3433,3 +3433,65 @@ test('Mode safety: PAUSED from LIVE keeps protective LIVE exits; DRY_RUN simulat
     await rm(dirDry, {recursive: true, force: true});
   }
 });
+
+test('Exit ledger records feeXSol/feeYSol/swapCostSol and in-range time tracked across WS ticks', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dlmm-daemon-ledger-fields-'));
+  try {
+    const kp = Keypair.generate();
+    const wallet = kp.publicKey.toBase58();
+    const pool = makePubkey(0xc1).toBase58();
+    const mint = makePubkey(0xc2).toBase58();
+    let nowMs = 1_797_600_000_000;
+    const daemon = createLiveDaemon({
+      walletKeypair: kp,
+      dataDir: dir,
+      dryRun: false,
+      liveTradingArmed: true,
+      nowFn: () => nowMs,
+      sleep: async () => {},
+      txFetchRetryDelayMs: 1,
+      wsSubscriber: createMockWsSubscriber(),
+      rpcCall: async () => null,
+      reconciler: {
+        fetchWalletSpendableSol: async () => ({slot: 800000, nativeSolLamports: 4_000_000_000n, nativeSol: 4.0, wsolLamports: 0n, wsolSol: 0, spendableLiquidSol: 4.0}),
+        reconcileWallet: async () => ({...makeSnapshot({wallet, slot: 800001, totalNavSol: 5.0, nativeSol: 4.0, positions: []}), spendableLiquidSol: 4.0})
+      },
+      txExecutor: {
+        canBroadcast: true,
+        executeClosePosition: async () => ({status: 'CONFIRMED', broadcasted: true, signature: 'sig-ledger-fields', slot: 800001, priorityMicroLamports: 25000})
+      },
+      liquidator: {
+        getAtaBalanceRaw: async () => ({known: true, exists: false, amountRaw: 0n}),
+        closeEmptyAtas: async () => ({status: 'NOOP', closedCount: 0, expectedRentRefundSol: 0})
+      },
+      policyEngine: {
+        evaluatePool: ({market}) => (market.activeId > 211
+          ? {signal: DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL, trigger: 'BOUNCE_PURE_SOL_LOCK'}
+          : {signal: DECISION_SIGNALS.HOLD_IN_RANGE, trigger: null})
+      },
+      telegram: {enabled: false, send: async () => ({sent: false}), getStats: () => ({enabled: false, sentCount: 0, errorCount: 0})}
+    });
+    const pos = {...makeActivePosition({pool, mintX: mint, lowerBinId: 200, upperBinId: 211, activeId: 212, amountX: 0, amountXRaw: '0', amountY: 1.0, amountYRaw: '1000000000', feeY: 0.002, feeYRaw: '2000000', feeX: 0.5}), allocatedSol: 1.0};
+    daemon.activePositionsByPool.set(pool, [pos]);
+
+    // t0: above range (start tracking) -> +30s in range -> +60s back above range -> harvest
+    await daemon.handleWsLbPairUpdate({pool, data: await encodeLbPairBytes({activeId: 211, binStep: 20, mintX: new PublicKey(mint)}), slot: 800002});
+    nowMs += 30_000;
+    await daemon.handleWsLbPairUpdate({pool, data: await encodeLbPairBytes({activeId: 205, binStep: 20, mintX: new PublicKey(mint)}), slot: 800003});
+    nowMs += 60_000;
+    const r = await daemon.handleWsLbPairUpdate({pool, data: await encodeLbPairBytes({activeId: 213, binStep: 20, mintX: new PublicKey(mint)}), slot: 800004});
+    assert.equal(r.actions.length, 1);
+
+    const lines = (await readFile(join(dir, 'realized-ledger.jsonl'), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+    const row = lines.find(l => l.event === DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
+    assert.ok(row, 'harvest row recorded');
+    assert.equal(row.feeYSol, 0.002);
+    assert.ok(row.feeXSol > 0, 'feeX valued in SOL');
+    assert.equal(row.swapCostSol, 0, 'no Jupiter swap on pure-SOL harvest');
+    assert.equal(row.inRangeTrackedSec, 90);
+    assert.equal(row.inRangeSec, 90, 'in range from activeId 211 (t0) through 205 until the 213 bounce');
+    await daemon.stop();
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});

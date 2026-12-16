@@ -863,6 +863,26 @@ export function createLiveDaemon({
   const knownPoolByMint = new Map(); // mintX -> pool
   const dryRunSimulatedOpens = new Map(); // pool -> lastSimAtMs
   const dryRunSimulatedExits = new Map(); // positionAddress -> lastSimExitAtMs (real on-chain positions in non-armed mode)
+  // Per-position in-range time accounting (in-memory; resets on restart, so trackedMs is reported alongside).
+  const inRangeByPosition = new Map(); // positionAddress -> {lastTs, lastInRange, inRangeMs, trackedMs}
+  const IN_RANGE_MAX_GAP_MS = 120_000;
+
+  function trackInRange(position, activeId, nowMs = nowFn()) {
+    if (!position?.address || !Number.isInteger(activeId)) return null;
+    const inRange = activeId >= position.lowerBinId && activeId <= position.upperBinId;
+    let st = inRangeByPosition.get(position.address);
+    if (!st) {
+      st = {lastTs: nowMs, lastInRange: inRange, inRangeMs: 0, trackedMs: 0};
+      inRangeByPosition.set(position.address, st);
+      return st;
+    }
+    const dt = Math.max(0, Math.min(IN_RANGE_MAX_GAP_MS, nowMs - st.lastTs));
+    st.trackedMs += dt;
+    if (st.lastInRange) st.inRangeMs += dt;
+    st.lastTs = nowMs;
+    st.lastInRange = inRange;
+    return st;
+  }
 
   function countTrackedPositions() {
     return [...activePositionsByPool.values()].reduce((s, l) => s + (Array.isArray(l) ? l.length : 0), 0);
@@ -1806,6 +1826,15 @@ export function createLiveDaemon({
       : null;
     const exitElapsedMs = Math.max(0, nowFn() - exitStartMs);
     const estimatedFeeSol = Number((feeYHuman + Number(position.feeX || 0) * activePx).toFixed(8));
+    const feeXSol = Number((Number(position.feeX || 0) * activePx).toFixed(8));
+    const feeYSol = Number(feeYHuman.toFixed(8));
+    const swapCostSol = (shouldCheckLiquidation && expectedXSol > 0 && solFromJup > 0)
+      ? Number(Math.max(0, expectedXSol - solFromJup).toFixed(8))
+      : 0;
+    const inRangeStats = trackInRange(position, market.activeId);
+    const inRangeSec = inRangeStats ? Math.round(inRangeStats.inRangeMs / 1000) : null;
+    const inRangeTrackedSec = inRangeStats ? Math.round(inRangeStats.trackedMs / 1000) : null;
+    if (closeWasBroadcast) inRangeByPosition.delete(position.address);
 
     await recordLedger({
       event: decision.signal,
@@ -1824,6 +1853,11 @@ export function createLiveDaemon({
       realizedPnlSol,
       realizedPnlPct,
       estimatedFeeSol,
+      feeXSol,
+      feeYSol,
+      swapCostSol,
+      inRangeSec,
+      inRangeTrackedSec,
       holdDurationMs,
       exitElapsedMs,
       accountingFallback,
@@ -1910,6 +1944,7 @@ export function createLiveDaemon({
         continue;
       }
       const pos = enrichPositionWithEntryMeta(rawPos);
+      trackInRange(pos, decoded.activeId, receivedAt);
       if (decoded.activeId >= pos.lowerBinId && decoded.activeId <= pos.upperBinId) {
         const existingMeta = entryMetaByPosition.get(pos.address);
         if (existingMeta && !existingMeta.touchedRange) {
@@ -2528,6 +2563,7 @@ export function createLiveDaemon({
             binMap: new Map()
           };
           const decision = policy.evaluatePool({cand: null, market, position: pos});
+          trackInRange(pos, market.activeId);
           if (decision.signal === DECISION_SIGNALS.STOP_LOSS_BREAKDOWN ||
               decision.signal === DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL) {
             actions.push(await executePositionExit({

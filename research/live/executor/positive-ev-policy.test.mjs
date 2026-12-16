@@ -267,7 +267,7 @@ test('admits STONK/SOL (MEME_VETERAN) and WBTC/SOL (COINTEGRATED_MAJOR) consolid
   assert.equal(stonkDec.plan.perpHedgeAllowed, false);
   assert.equal(stonkDec.plan.upperBinId, stonkMkt.activeId - 1);
   assert.equal(stonkDec.plan.lowerBinId, stonkMkt.activeId - stonkDec.plan.binCount);
-  assert.ok(stonkDec.plan.binCount >= MIN_BID_BINS && stonkDec.plan.binCount <= MAX_BID_BINS);
+  assert.ok(stonkDec.plan.binCount >= 8 && stonkDec.plan.binCount <= MAX_BID_BINS, 'default width floor is 8 bins');
   assert.ok(stonkDec.ev.netEvDailyPct > 0);
   assert.ok(stonkDec.features.vr4 <= 0.80);
   assert.ok(stonkDec.features.efficiency <= 0.35);
@@ -299,11 +299,23 @@ test('admits STONK/SOL (MEME_VETERAN) and WBTC/SOL (COINTEGRATED_MAJOR) consolid
     marketCap: 95000000000
   };
   const wbtcSamples = makeConsolidationSeries(wbtcMkt.activePrice, {amplitude: 0.0008, count: 16});
-  const wbtcDec = evaluateEntryDecision({
+  // Default policy: WBTC/SOL (fee 0.03% / binStep 0.05% = 0.6) is structurally rejected by the fee/binStep gate.
+  const wbtcGated = evaluateEntryDecision({
     cand: wbtcCand,
     market: wbtcMkt,
     priceSamples: wbtcSamples,
     allocSol: 1.0
+  });
+  assert.equal(wbtcGated.signal, DECISION_SIGNALS.NO_LP);
+  assert.equal(wbtcGated.rejectCode, 'FEE_TO_BINSTEP_TOO_LOW');
+
+  // With the structural gate disabled, the EV / width engine still produces a valid pure-SOL plan.
+  const wbtcDec = evaluateEntryDecision({
+    cand: wbtcCand,
+    market: wbtcMkt,
+    priceSamples: wbtcSamples,
+    allocSol: 1.0,
+    config: {minFeeToBinStepRatio: 0}
   });
 
   assert.equal(wbtcDec.signal, DECISION_SIGNALS.OPEN_PURE_SOL_BID);
@@ -343,11 +355,15 @@ test('rejects JUP/SOL crowded active-band LVR trap (NO_LP) and rejects trending/
     marketCap: 1500000000
   };
   const jupSamples = makeConsolidationSeries(jupMkt.activePrice, {amplitude: 0.015, count: 16});
+  // Default: fee 0.15% / binStep 0.80% = 0.19 is rejected structurally before EV.
+  const jupGated = evaluateEntryDecision({cand: jupCand, market: jupMkt, priceSamples: jupSamples, allocSol: 1.0});
+  assert.equal(jupGated.rejectCode, 'FEE_TO_BINSTEP_TOO_LOW');
   const jupDec = evaluateEntryDecision({
     cand: jupCand,
     market: jupMkt,
     priceSamples: jupSamples,
-    allocSol: 1.0
+    allocSol: 1.0,
+    config: {minFeeToBinStepRatio: 0}
   });
 
   assert.equal(jupDec.signal, DECISION_SIGNALS.NO_LP);
@@ -1073,4 +1089,46 @@ test('Live-profitability hardening: anti-churn harvest gate, pct-based upward dr
   const staleAboveTinyFeePos = {...staleAboveFeePos, feeY: 0.00005};
   const dAboveHold = evaluatePositionDecision({position: staleAboveTinyFeePos, market: mkt, priceSamples: consSamples});
   assert.equal(dAboveHold.signal, DECISION_SIGNALS.HOLD_IN_RANGE, 'stale amountY above upperBinId with tiny fee must hold, not trigger SOL_STOP_LOSS_PCT');
+});
+
+test('Structural gates: fee/binStep >= 1.0 admission, 8-bin width floor, and allocation-scaled harvest threshold', () => {
+  const base = {
+    pool: new PublicKey(Buffer.alloc(32, 0x91)).toBase58(),
+    mintX: STONK_MINT,
+    mintY: WSOL_MINT,
+    symbolX: 'STONK',
+    tvl: 165000,
+    vol24h: 1200000,
+    fees24h: 2400,
+    holders: 24000,
+    marketCap: 22000000
+  };
+  // fee 0.20% / binStep 20bps -> 1.0 admitted; fee 0.10% / binStep 20bps -> 0.5 rejected
+  assert.equal(screenLiveCandidate({...base, binStep: 20, baseFeePct: 0.20, varFeePct: 0}).admitted, true);
+  const low = screenLiveCandidate({...base, binStep: 20, baseFeePct: 0.10, varFeePct: 0});
+  assert.equal(low.admitted, false);
+  assert.equal(low.rejectCode, 'FEE_TO_BINSTEP_TOO_LOW');
+  // variable (dynamic) fee counts toward the ratio
+  assert.equal(screenLiveCandidate({...base, binStep: 20, baseFeePct: 0.10, varFeePct: 0.12}).admitted, true);
+  // gate can be disabled explicitly
+  assert.equal(screenLiveCandidate({...base, binStep: 20, baseFeePct: 0.10, varFeePct: 0}, {minFeeToBinStepRatio: 0}).admitted, true);
+
+  // Width optimizer never proposes < 8 bins by default
+  const mkt = makeSyntheticMarket({poolSeed: 92, mintX: STONK_MINT, binStep: 20, baseFeeBps: 20, activeId: -500, bidDepthPerBinSol: 5.5, askDepthPerBinSol: 5.5});
+  const opt = optimizePureSolBidWidth({cand: {...base, assetTier: 'MEME_VETERAN', fees30m: 52}, market: mkt, sigma1h: 0.01, vr4: 0.5, kappa1h: 2.0});
+  assert.ok(opt.candidates.every(c => c.binCount >= 8), 'all evaluated widths must be >= 8 bins');
+
+  // Harvest threshold = max(0.0003, 10bps * allocatedSol): 1 SOL -> 0.001 SOL
+  const above = makeSyntheticMarket({poolSeed: 93, mintX: STONK_MINT, binStep: 20, baseFeeBps: 20, activeId: 101});
+  const pos = {lowerBinId: 88, upperBinId: 99, amountX: 0, amountY: 1.0, feeX: 0, allocatedSol: 1.0, touchedRange: true};
+  const hold = evaluatePositionDecision({position: {...pos, feeY: 0.0006}, market: above});
+  assert.equal(hold.signal, DECISION_SIGNALS.HOLD_IN_RANGE, '0.0006 SOL fee < 0.001 threshold on 1 SOL must hold');
+  assert.equal(hold.positionSummary.minHarvestFeeSol, 0.001);
+  const harvest = evaluatePositionDecision({position: {...pos, feeY: 0.0011}, market: above});
+  assert.equal(harvest.signal, DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
+  assert.equal(harvest.trigger, 'BOUNCE_PURE_SOL_LOCK');
+  // Small allocation keeps the absolute 0.0003 SOL floor
+  const small = evaluatePositionDecision({position: {...pos, amountY: 0.1, allocatedSol: 0.1, feeY: 0.0002}, market: above});
+  assert.equal(small.positionSummary.minHarvestFeeSol, 0.0003);
+  assert.equal(small.signal, DECISION_SIGNALS.HOLD_IN_RANGE);
 });

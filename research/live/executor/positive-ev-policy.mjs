@@ -50,7 +50,7 @@ export const DEFAULT_POLICY_CONFIG = Object.freeze({
   markoutRetentionMs: 240000,
   toxicMarkoutBps: 35,
   toxicMarkoutMinSamples: 3,
-  minBidBins: MIN_BID_BINS,
+  minBidBins: 8,
   maxBidBins: MAX_BID_BINS,
   minExitDepthSol: 2.0,
   maxExitImpactBps: 120,
@@ -58,9 +58,17 @@ export const DEFAULT_POLICY_CONFIG = Object.freeze({
   maxTransferFeeBps: 100,
   maxBaseFeePct: 1.2,
   maxDynFeePct: 2.5,
+  // Structural LP edge gate: (base + variable fee %) / (binStep %) must be >= 1.0. For a DLMM bid wall the
+  // per-cycle fee income scales with f while the convexity (boundary) loss scales with ~s/2 plus exit swap
+  // costs; agent-based simulation shows f/s = 0.6 (e.g. WBTC/SOL bs5 @ 0.03%) is negative EV even with
+  // healthy noise flow, and live data confirmed ~0 bps/harvest over 240 WBTC round trips.
+  minFeeToBinStepRatio: 1.0,
   stopLossPct: -2.2,
   pureSolDustSol: 1e-5,
   minHarvestFeeSol: 0.0003,
+  // Harvest only after fees >= max(minHarvestFeeSol, allocated * minHarvestFeeBps). Simulation: raising the
+  // harvest bar keeps EV while halving close/reopen cycles (less gas, fewer empty-open / tx-failure risks).
+  minHarvestFeeBps: 10,
   maxUpwardDriftBins: 10,
   maxUpwardDriftPct: 0.012,
   feeCaptureCalibration: 0.75,
@@ -200,6 +208,21 @@ export function screenLiveCandidate(rawPool, config = {}) {
   }
   if (baseFeePct > cfg.maxBaseFeePct || dynFeePct > cfg.maxDynFeePct) {
     return {admitted: false, rejectCode: 'FEE_TOO_HIGH', assetTier, ...baseInfo, reason: `Pool fee too high (base=${baseFeePct.toFixed(2)}%, dyn=${dynFeePct.toFixed(2)}%)`};
+  }
+  const minFeeRatio = Number(cfg.minFeeToBinStepRatio) || 0;
+  if (minFeeRatio > 0 && binStep > 0) {
+    const effFeePct = Math.max(baseFeePct, dynFeePct);
+    const feeToBinStep = effFeePct / (binStep / 100);
+    if (!(feeToBinStep >= minFeeRatio - 1e-9)) {
+      return {
+        admitted: false,
+        rejectCode: 'FEE_TO_BINSTEP_TOO_LOW',
+        assetTier,
+        ...baseInfo,
+        feeToBinStep,
+        reason: `Fee/binStep ${feeToBinStep.toFixed(2)} < ${minFeeRatio.toFixed(2)} (fee=${effFeePct.toFixed(3)}%, binStep=${binStep}bps): structurally negative LP edge`
+      };
+    }
   }
 
   return {admitted: true, rejectCode: null, assetTier, ...baseInfo, reason: `Admitted ${assetTier} candidate (${symbolX}/SOL)`};
@@ -1167,7 +1190,11 @@ export function evaluatePositionDecision({
   // 5. Bounce profit harvest: price bounced strictly above upperBinId AND position is 100% pure SOL
   //    AND earned meaningful fees covering round-trip gas/friction (never churn on zero-fee range touches).
   const binsAboveUpper = market.activeId - position.upperBinId;
-  const earnedMeaningfulFee = feeSol >= cfg.minHarvestFeeSol;
+  const harvestFeeBps = Math.max(0, Number(cfg.minHarvestFeeBps) || 0);
+  const harvestBaseSol = Number.isFinite(allocatedSol) && allocatedSol > 0 ? allocatedSol : markSol;
+  const minHarvestFeeSol = Math.max(Number(cfg.minHarvestFeeSol) || 0, harvestBaseSol * harvestFeeBps / 10000);
+  summary.minHarvestFeeSol = minHarvestFeeSol;
+  const earnedMeaningfulFee = feeSol >= minHarvestFeeSol;
   if (binsAboveUpper >= 1 && isPureSol && earnedMeaningfulFee) {
     return {
       signal: DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL,
