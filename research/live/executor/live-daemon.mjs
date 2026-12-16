@@ -225,6 +225,7 @@ export function createDefaultMeteoraCandidateFetcher({
   maxCandidates = 4,
   timeoutMs = 8000,
   isExcluded = null,
+  screenConfig = {},
   onError = () => {}
 } = {}) {
   const lastScanStats = {apiScanned: 0, tierAdmitted: 0, updatedAtMs: 0};
@@ -251,7 +252,7 @@ export function createDefaultMeteoraCandidateFetcher({
 
       const admitted = [];
       for (const raw of rawList) {
-        const screened = screenLiveCandidate(raw);
+        const screened = screenLiveCandidate(raw, screenConfig);
         if (!screened.admitted) continue;
         if (typeof isExcluded === 'function' && isExcluded({pool: screened.pool, mintX: screened.mintX})) {
           continue;
