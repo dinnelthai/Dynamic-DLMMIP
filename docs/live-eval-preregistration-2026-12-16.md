@@ -49,3 +49,5 @@
 |---|---|---|
 | 2026-12-16 | 新增影子 A/B（`shadow-ab.mjs` + `dlmm-shadow-ab.service`）；`createDefaultMeteoraCandidateFetcher` 增加可选 `screenConfig` 参数（默认 `{}`，实盘不传） | 否（实盘行为不变；影子只读、零交易） |
 | 2026-12-16 | 报告：`node research/live/executor/shadow-ab-report.mjs`（实盘 + 两组影子，自评估起点起） | 否 |
+| 2026-12-16 | 线上 Review 缺陷修复：修复 `SET_MODE DRY_RUN` 实盘无人托管告警死代码、改为有符号 `swapCostSol` 消除退出期反弹截断偏差、清理 `entry-meta.json` 过期已关仓条目（保留 `knownPoolByMint`）、`shadow-ab.mjs` RPC 后取时戳与透传 `positionRanges`、`shadow-ab-report.mjs` 补齐 `null` 过滤 / 精确小样本 `t` 临界值 / 按日配对差 95% CI | 否（纯运维安全、账本归因与报告统计修复，不改变任何策略参数或交易决策） |
+| 2026-12-16 | 新增独立只读实验通道 `SHADOW_EXP_ARMS` / `shadow-exp.mjs` / `dlmm-shadow-exp.service`（`data/shadow-exp/`）及 `shadow-ab-report.mjs` 资金利用率（`utilizationPct`）与日均笔数（`tripsPerDay`）统计；所有新特性均置于可选参数开关之后 | 否（不修改 `DEFAULT_POLICY_CONFIG`、`SHADOW_ARMS` 及冻结实盘 `dd90eb3` 默认行为；实验影子完全只读且与实盘隔离） |

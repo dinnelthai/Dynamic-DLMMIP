@@ -16,7 +16,7 @@ import {parseArgs} from 'node:util';
 import {IntegerKernel as K} from '../../integer.mjs';
 import {quoteLpDeposit, quoteSpotSwap, rawToHuman} from '../cockpit/simulator-core.mjs';
 import {createDirectOnChainFetcher} from '../cockpit/onchain-fetcher.mjs';
-import {createPositiveEvPolicyEngine, DECISION_SIGNALS, WSOL_MINT} from './positive-ev-policy.mjs';
+import {createPositiveEvPolicyEngine, DECISION_SIGNALS, WSOL_MINT, computeDynamicPositionSizeSol} from './positive-ev-policy.mjs';
 import {createDefaultMeteoraCandidateFetcher} from './live-daemon.mjs';
 import {loadRuntimeConfig} from './live-config.mjs';
 
@@ -26,6 +26,66 @@ const DEFAULT_IDL_PATH = join(REPO_ROOT, 'data', 'raw', 'dlmm-idl.json');
 export const SHADOW_ARMS = Object.freeze([
   {name: 'CONTROL_PRE_DD90EB3', policyConfig: {minFeeToBinStepRatio: 0, minHarvestFeeBps: 0, minBidBins: 4}},
   {name: 'TREATMENT_DD90EB3', policyConfig: {}}
+]);
+
+const EXP_ARM_A_POLICY = Object.freeze({
+  minSampleIntervalMs: 30_000,
+  minPriceSamples: 12,
+  maxKappa1h: 1.35,
+  lamBreak1h: 0.14,
+  feeCaptureCalibration: 0.40,
+  boundaryLossWidthMult: 0.95,
+  minWidthPct: 0.03,
+  minWidthSigmaMult: 2.2,
+  minEvMarginVeteranDaily: 0.02
+});
+
+const EXP_ARM_B_POLICY = Object.freeze({
+  ...EXP_ARM_A_POLICY,
+  minHarvestFeeBps: 25,
+  minBounceBins: 2,
+  softBottomExitTokenShare: 0.75,
+  softBottomExitMarkoutBps: -20,
+  softBottomExitNetTrend: -0.015,
+  softBottomExitEfficiency: 0.30
+});
+
+export const SHADOW_EXP_ARMS = Object.freeze([
+  {name: 'CALIBRATED_GATE', policyConfig: EXP_ARM_A_POLICY},
+  {name: 'ASYMMETRIC_EXIT', policyConfig: EXP_ARM_B_POLICY},
+  {
+    name: 'WATERFILL_SHAPE',
+    policyConfig: Object.freeze({
+      ...EXP_ARM_B_POLICY,
+      binWeightMode: 'WATERFILL',
+      waterfillConfig: Object.freeze({bottomBufferFrac: 0.22, bottomWeight: 0})
+    })
+  },
+  {
+    name: 'FAST_EXIT_2S_PROXY',
+    policyConfig: EXP_ARM_B_POLICY,
+    costs: Object.freeze({extraSwapSlipBps: 5})
+  },
+  {
+    name: 'HIGH_UTIL_POSITIVE_EV',
+    policyConfig: Object.freeze({
+      ...EXP_ARM_B_POLICY,
+      upwardDriftMinBinsRatio: 0,
+      maxUpwardDriftBins: 4,
+      maxUpwardDriftPct: 0.004
+    }),
+    risk: Object.freeze({
+      capitalSol: 5,
+      maxPositions: 6,
+      minSolPerPosition: 0.5,
+      maxSolPerPosition: 2.0,
+      maxTotalDeploySol: 4.5,
+      maxBinCrowdingPct: 18,
+      dynamicSizing: true,
+      poolStopLossCooldownMinLossSol: 0.003,
+      keepWarmDuringCooldown: true
+    })
+  }
 ]);
 
 export const DEFAULT_PAPER_COSTS = Object.freeze({
@@ -153,6 +213,7 @@ export function createShadowArm({
   onLedger = async () => {}
 }) {
   const r = {...DEFAULT_ARM_RISK, ...risk};
+  const c = {...DEFAULT_PAPER_COSTS, ...(costs || {})};
   const policy = policyEngine ?? createPositiveEvPolicyEngine({
     minSampleIntervalMs: 8000,
     maxSampleGapMs: 120_000,
@@ -186,8 +247,8 @@ export function createShadowArm({
 
   async function closePosition(p, market, decision, nowMs) {
     const xTotal = p.amountX + p.feeX;
-    const liq = liquidateXToSol(market, xTotal, costs);
-    const gas = costs.closeGasSol + (xTotal > 0 ? costs.swapGasSol : 0);
+    const liq = liquidateXToSol(market, xTotal, c);
+    const gas = c.closeGasSol + (xTotal > 0 ? c.swapGasSol : 0);
     const proceeds = p.amountY + p.feeY + liq.solOut;
     const pnl = proceeds - p.allocatedSol - p.openGasSol - gas;
     st.cashSol += proceeds - gas;
@@ -252,7 +313,8 @@ export function createShadowArm({
       shape: 'spot',
       solAmount: allocSol,
       tokenAmount: 0,
-      autoBalance: false
+      autoBalance: false,
+      binWeights: plan.customBinWeights ?? null
     });
     if (!q?.feasible) return null;
     const p = {
@@ -267,7 +329,7 @@ export function createShadowArm({
       allocatedSol: q.deployedY,
       modelExpectedDailyEvPct: decision.ev?.netEvDailyPct ?? null,
       openedAt: nowMs,
-      openGasSol: costs.openGasSol,
+      openGasSol: c.openGasSol,
       amountX: 0,
       amountY: q.deployedY,
       feeX: 0,
@@ -290,7 +352,7 @@ export function createShadowArm({
         currentY: b.yHuman
       }))
     };
-    st.cashSol -= q.deployedY + costs.openGasSol;
+    st.cashSol -= q.deployedY + c.openGasSol;
     st.positions[market.pool] = p;
     st.stats.opens++;
     return p;
@@ -336,22 +398,92 @@ export function createShadowArm({
       return null;
     })();
     const deployed = positionsList().reduce((s, x) => s + x.allocatedSol, 0);
-    const allocSol = Math.min(r.maxSolPerPosition, st.cashSol - r.reserveSol, r.capitalSol - deployed);
-    if (blocked || !(allocSol >= r.minDeploySol)) {
+    const maxTotalDeploy = Number.isFinite(Number(r.maxTotalDeploySol))
+      ? Math.min(r.capitalSol, Number(r.maxTotalDeploySol))
+      : r.capitalSol;
+    const rawDeployRemaining = maxTotalDeploy - deployed;
+    const availSol = Math.min(st.cashSol - r.reserveSol, rawDeployRemaining);
+
+    if (!r.dynamicSizing) {
+      const allocSol = Math.min(r.maxSolPerPosition, availSol);
+      if (blocked || !(allocSol >= r.minDeploySol)) {
+        policy.observeMarket?.(market);
+        return {action: 'BLOCKED', reason: blocked ?? 'INSUFFICIENT_PAPER_CASH'};
+      }
+      const decision = policy.evaluatePool({cand, market, allocSol});
+      if (decision.signal !== DECISION_SIGNALS.OPEN_PURE_SOL_BID || !decision.plan) {
+        return {action: 'NO_LP', rejectCode: decision.rejectCode ?? null};
+      }
+      const opened = openPosition(market, cand, decision, allocSol, nowMs);
+      return opened ? {action: 'OPEN', position: opened} : {action: 'OPEN_INFEASIBLE'};
+    }
+
+    const minSol = Math.max(r.minDeploySol, Number(r.minSolPerPosition) || 0.5);
+    const maxSol = Math.max(minSol, Number(r.maxSolPerPosition) || 2.0);
+    const cashAvail = st.cashSol - r.reserveSol;
+    const dynAvailSol = Math.min(
+      cashAvail,
+      rawDeployRemaining >= minSol - 1e-5 && rawDeployRemaining < minSol ? minSol : rawDeployRemaining
+    );
+    if (blocked || !(dynAvailSol >= minSol)) {
       policy.observeMarket?.(market);
       return {action: 'BLOCKED', reason: blocked ?? 'INSUFFICIENT_PAPER_CASH'};
     }
-    const decision = policy.evaluatePool({cand, market, allocSol});
+    const probeSol = Math.min(dynAvailSol, maxSol, minSol);
+    let decision = policy.evaluatePool({cand, market, allocSol: probeSol});
     if (decision.signal !== DECISION_SIGNALS.OPEN_PURE_SOL_BID || !decision.plan) {
       return {action: 'NO_LP', rejectCode: decision.rejectCode ?? null};
     }
-    const opened = openPosition(market, cand, decision, allocSol, nowMs);
+    const planBinCount = decision.plan.binCount ?? Math.max(1, decision.plan.upperBinId - decision.plan.lowerBinId + 1);
+    const crowdingPct = Number.isFinite(Number(r.maxBinCrowdingPct)) ? Number(r.maxBinCrowdingPct) : 18;
+    const baseEvDailyPct = Number.isFinite(Number(r.baseEvDailyPct)) ? Number(r.baseEvDailyPct) : 2.0;
+    const maxEvDailyPct = Number.isFinite(Number(r.maxEvDailyPct)) ? Number(r.maxEvDailyPct) : 12.0;
+    const sizing = computeDynamicPositionSizeSol({
+      ev: decision.ev ?? {netEvDailyPct: 0},
+      market,
+      binCount: planBinCount,
+      availSol: dynAvailSol,
+      minSolPerPosition: minSol,
+      maxSolPerPosition: maxSol,
+      maxBinCrowdingPct: crowdingPct,
+      baseEvDailyPct,
+      maxEvDailyPct
+    });
+    let finalSol = Number(sizing?.approvedSol) || 0;
+    if (!(finalSol >= minSol)) {
+      return {action: 'NO_LP', rejectCode: sizing?.cappedByCrowding ? 'BIN_CROWDING_SHARE_EXCEEDED' : 'INSUFFICIENT_ALLOC_SOL'};
+    }
+    if (Math.abs(finalSol - probeSol) > 1e-6) {
+      const decision2 = policy.evaluatePool({cand, market, allocSol: finalSol});
+      if (decision2.signal === DECISION_SIGNALS.OPEN_PURE_SOL_BID && decision2.plan) {
+        decision = decision2;
+      } else {
+        const minSizing = computeDynamicPositionSizeSol({
+          ev: decision.ev ?? {netEvDailyPct: 0},
+          market,
+          binCount: planBinCount,
+          availSol: probeSol,
+          minSolPerPosition: minSol,
+          maxSolPerPosition: probeSol,
+          maxBinCrowdingPct: crowdingPct,
+          baseEvDailyPct,
+          maxEvDailyPct
+        });
+        if (!(minSizing?.approvedSol >= minSol)) {
+          return {action: 'NO_LP', rejectCode: decision2.rejectCode ?? 'NEGATIVE_EV_NO_LP'};
+        }
+        finalSol = probeSol;
+      }
+    }
+    const opened = openPosition(market, cand, decision, finalSol, nowMs);
     return opened ? {action: 'OPEN', position: opened} : {action: 'OPEN_INFEASIBLE'};
   }
 
   return {
     name,
     policy,
+    risk: r,
+    costs: c,
     state: st,
     onMarket,
     navSol,
@@ -373,6 +505,8 @@ export function createShadowAbRunner({
   arms = SHADOW_ARMS,
   heartbeatMs = 15_000,
   maxProbePools = 7,
+  fetchMaxCandidates = 8,
+  excludeCooldownBeforeSlice = false,
   candidateRefreshMs = 60_000,
   navHistoryEveryMs = 15 * 60 * 1000,
   fetcher = fetch,
@@ -383,20 +517,36 @@ export function createShadowAbRunner({
 }) {
   const dir = resolve(dataDir);
   const direct = marketFetcher ?? createDirectOnChainFetcher({idlPath, rpcUrl, fetcher, concurrency: 1, spacingMs: 250});
-  const fetchCands = candidateFetcher ?? createDefaultMeteoraCandidateFetcher({
-    fetcher,
-    maxCandidates: 8,
-    // superset universe: each arm re-screens with its own policy config in evaluateEntryDecision
-    screenConfig: {minFeeToBinStepRatio: 0},
-    onError: err => onLog('WARN', `candidate scan error: ${err?.message || err}`)
-  });
+  const fetchCap = Math.max(1, Math.trunc(Number(fetchMaxCandidates) || 8));
   let armObjs = [];
   let candCache = {at: 0, list: []};
+  const knownCandByPool = new Map();
   let lastNavAt = 0;
   let timer = null;
   let running = false;
   let tickCount = 0;
   const startedAt = nowFn();
+
+  function isPoolBlockedForArm(arm, pool, mintX, nowMs) {
+    if (arm.state.positions?.[pool]) return true;
+    if ((arm.state.poolStopLossState?.[pool]?.cooldownUntil ?? 0) > nowMs) return true;
+    if (mintX && arm.positionsList().some(x => x.mintX && x.mintX === mintX)) return true;
+    return false;
+  }
+
+  function isExcludedAcrossAllArms({pool, mintX}, nowMs = nowFn()) {
+    if (!armObjs.length) return false;
+    return armObjs.every(a => isPoolBlockedForArm(a, pool, mintX, nowMs));
+  }
+
+  const fetchCands = candidateFetcher ?? createDefaultMeteoraCandidateFetcher({
+    fetcher,
+    maxCandidates: fetchCap,
+    // superset universe: each arm re-screens with its own policy config in evaluateEntryDecision
+    screenConfig: {minFeeToBinStepRatio: 0},
+    ...(excludeCooldownBeforeSlice ? {isExcluded: c => isExcludedAcrossAllArms(c)} : {}),
+    onError: err => onLog('WARN', `candidate scan error: ${err?.message || err}`)
+  });
 
   async function init() {
     await mkdir(dir, {recursive: true, mode: 0o700});
@@ -415,6 +565,7 @@ export function createShadowAbRunner({
         policyConfig: a.policyConfig,
         policyEngine: a.policyEngine ?? null,
         risk: a.risk ?? {},
+        costs: a.costs ? {...DEFAULT_PAPER_COSTS, ...a.costs} : DEFAULT_PAPER_COSTS,
         state: saved,
         onLedger: async row => {
           await appendFile(join(armDir, 'ledger.jsonl'), `${JSON.stringify(row)}\n`, {mode: 0o600});
@@ -429,7 +580,12 @@ export function createShadowAbRunner({
       await atomicWriteJson(join(dir, 'meta.json'), {
         schemaVersion: 1,
         startedAt: new Date(startedAt).toISOString(),
-        arms: arms.map(a => ({name: a.name, policyConfig: a.policyConfig})),
+        arms: arms.map(a => ({
+          name: a.name,
+          policyConfig: a.policyConfig,
+          ...(a.costs ? {costs: a.costs} : {}),
+          risk: {capitalSol: a.risk?.capitalSol ?? DEFAULT_ARM_RISK.capitalSol, ...(a.risk || {})}
+        })),
         heartbeatMs,
         maxProbePools
       });
@@ -438,25 +594,54 @@ export function createShadowAbRunner({
   }
 
   async function tick() {
-    const nowMs = nowFn();
+    const tickStartMs = nowFn();
     tickCount++;
-    if (nowMs - candCache.at >= candidateRefreshMs || candCache.list.length === 0) {
-      const list = await fetchCands({maxCandidates: 8});
-      if (Array.isArray(list) && list.length) candCache = {at: nowMs, list};
+    if (tickStartMs - candCache.at >= candidateRefreshMs || candCache.list.length === 0) {
+      const list = await fetchCands({maxCandidates: fetchCap});
+      if (Array.isArray(list) && list.length) {
+        candCache = {at: tickStartMs, list};
+        for (const c of list) {
+          if (c?.pool) {
+            knownCandByPool.set(c.pool, c);
+            if (knownCandByPool.size > 200) knownCandByPool.delete(knownCandByPool.keys().next().value);
+          }
+        }
+      }
     }
     const candByPool = new Map(candCache.list.map(c => [c.pool, c]));
     const pools = new Set();
-    for (const a of armObjs) for (const p of a.positionsList()) pools.add(p.pool);
-    for (const c of candCache.list.slice(0, maxProbePools)) pools.add(c.pool);
+    const rangesByPool = new Map();
+    for (const a of armObjs) {
+      for (const p of a.positionsList()) {
+        pools.add(p.pool);
+        if (!rangesByPool.has(p.pool)) rangesByPool.set(p.pool, []);
+        rangesByPool.get(p.pool).push({lowerBinId: p.lowerBinId, upperBinId: p.upperBinId});
+      }
+      if (a.risk?.keepWarmDuringCooldown) {
+        for (const [pool, cd] of Object.entries(a.state.poolStopLossState || {})) {
+          if ((cd?.cooldownUntil ?? 0) > tickStartMs) pools.add(pool);
+        }
+      }
+    }
+    const candListForProbe = excludeCooldownBeforeSlice
+      ? candCache.list.filter(c => !isExcludedAcrossAllArms(c, tickStartMs))
+      : candCache.list;
+    for (const c of candListForProbe.slice(0, maxProbePools)) pools.add(c.pool);
     for (const pool of pools) {
-      const c = candByPool.get(pool);
+      const c = candByPool.get(pool) ?? knownCandByPool.get(pool);
       if (c && typeof direct.primePoolHint === 'function') direct.primePoolHint(pool, c);
     }
-    const markets = await direct.fetchBatchLiveSnapshots([...pools].map(pool => ({pool, maxAgeMs: Math.max(1000, heartbeatMs - 2000)})));
+    const markets = await direct.fetchBatchLiveSnapshots([...pools].map(pool => ({
+      pool,
+      positionRanges: rangesByPool.get(pool) ?? [],
+      maxAgeMs: Math.max(1000, heartbeatMs - 2000)
+    })));
+    // Capture nowMs AFTER network I/O so timestamps align with market.receivedAt rather than pre-RPC wall time.
+    const nowMs = nowFn();
     const results = [];
     for (const [pool, market] of markets.entries()) {
       if (!market || !(market.activePrice > 0) || market.mintY !== WSOL_MINT) continue;
-      const cand = candByPool.get(pool) ?? null;
+      const cand = candByPool.get(pool) ?? knownCandByPool.get(pool) ?? null;
       for (const a of armObjs) {
         try {
           results.push({arm: a.name, pool, ...(await a.onMarket(market, cand, nowMs))});

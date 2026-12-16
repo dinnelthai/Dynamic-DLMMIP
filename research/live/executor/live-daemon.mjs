@@ -24,6 +24,7 @@ import {
   WSOL_MINT,
   DECISION_SIGNALS,
   screenLiveCandidate,
+  computeDynamicPositionSizeSol,
   createPositiveEvPolicyEngine
 } from './positive-ev-policy.mjs';
 import {
@@ -230,7 +231,7 @@ export function createDefaultMeteoraCandidateFetcher({
 } = {}) {
   const lastScanStats = {apiScanned: 0, tierAdmitted: 0, updatedAtMs: 0};
   async function fetchDefaultCandidates(opts = {}) {
-    const cap = Math.max(1, Math.min(12, Math.trunc(Number(opts?.maxCandidates ?? maxCandidates) || 4)));
+    const cap = Math.max(1, Math.min(50, Math.trunc(Number(opts?.maxCandidates ?? maxCandidates) || 4)));
     try {
       const qs = new URLSearchParams({
         page: '1',
@@ -501,6 +502,10 @@ export function createLiveDaemon({
   dryRunSimExitCooldownMs = DEFAULT_DRY_RUN_SIM_COOLDOWN_MS,
   enableDefaultCandidateScanner = false,
   maxCandidatesWhenIdle = 6,
+  maxCandidatesWhenActive = 4,
+  excludeCooldownBeforeSlice = false,
+  keepWarmDuringCooldown = false,
+  dynamicSizingConfig = null,
   zanMonthlyCreditLimit = 50_000_000,
   zanDailyCreditBudget = null,
   pauseShadowArenaWhenLiveRunning = true,
@@ -556,6 +561,7 @@ export function createLiveDaemon({
   let activeTelegramBotToken = telegramBotToken;
   let activeTelegramChatId = telegramChatId;
   let activeMaxCandidatesWhenIdle = Math.max(1, Math.min(12, Math.trunc(Number(maxCandidatesWhenIdle) || 6)));
+  const activeMaxCandidatesWhenActive = Math.max(1, Math.min(12, Math.trunc(Number(maxCandidatesWhenActive) || 4)));
   let activePauseShadowArena = pauseShadowArenaWhenLiveRunning !== false;
 
   const resolvedDataDir = resolve(dataDir);
@@ -702,13 +708,30 @@ export function createLiveDaemon({
     return false;
   }
 
+  function isCandidateExcluded({pool, mintX} = {}) {
+    if (isSafetyRejected({pool, mintX})) return true;
+    if (!excludeCooldownBeforeSlice) return false;
+    if (pool) {
+      if (activePositionsByPool.has(pool) || inFlightPools.has(pool)) return true;
+      const slState = effectiveArmed ? poolStopLossState.get(pool) : null;
+      if (slState && slState.cooldownUntil > nowFn()) return true;
+    }
+    if (mintX) {
+      if (inFlightMints.has(mintX)) return true;
+      for (const list of activePositionsByPool.values()) {
+        if (list.some(p => p.mintX === mintX)) return true;
+      }
+    }
+    return false;
+  }
+
   const candidateFetcher = fetchCandidates !== undefined
     ? fetchCandidates
     : (enableDefaultCandidateScanner
       ? createDefaultMeteoraCandidateFetcher({
         fetcher,
         maxCandidates: activeMaxCandidatesWhenIdle,
-        isExcluded: isSafetyRejected,
+        isExcluded: isCandidateExcluded,
         onError: err => safeLog('WARN', `Candidate scan error: ${err?.message || err}`)
       })
       : null);
@@ -1072,6 +1095,24 @@ export function createLiveDaemon({
     } catch (err) {
       safeLog('WARN', `Failed to persist entry-meta.json: ${err?.message || err}`);
     }
+  }
+
+  function pruneStaleEntryMeta(onChainPositions = [], {graceMs = 60_000, nowMs = nowFn()} = {}) {
+    if (entryMetaByPosition.size === 0) return 0;
+    const liveAddrs = new Set((onChainPositions ?? []).map(p => p?.address).filter(Boolean));
+    let pruned = 0;
+    for (const [posKey, meta] of [...entryMetaByPosition.entries()]) {
+      if (liveAddrs.has(posKey)) continue;
+      if (graceMs > 0 && Number.isFinite(Number(meta?.openedAt)) && (nowMs - Number(meta.openedAt)) < graceMs) {
+        continue;
+      }
+      if (meta?.mintX && meta?.pool) knownPoolByMint.set(meta.mintX, meta.pool);
+      entryMetaByPosition.delete(posKey);
+      inRangeByPosition.delete(posKey);
+      dryRunSimulatedExits.delete(posKey);
+      pruned++;
+    }
+    return pruned;
   }
 
   function buildKnownPoolByMint() {
@@ -1694,7 +1735,7 @@ export function createLiveDaemon({
     }
     const solFromJup = Number(liquidationReceipt?.totalOutSol || 0);
     const expectedXSol = effectiveAmountXHuman * activePx;
-    const slippageBps = (shouldCheckLiquidation && expectedXSol > 0 && solFromJup > 0)
+    const slippageBps = ((shouldCheckLiquidation || shouldCheckBouncePostClose) && expectedXSol > 0 && solFromJup > 0)
       ? Number((((expectedXSol - solFromJup) / expectedXSol) * 10000).toFixed(2))
       : 0;
     const gasSol = Number((estimateTxGasSol(closeReceipt) + (liquidationReceipt?.chunks?.length || 0) * 0.000015).toFixed(8));
@@ -1829,8 +1870,9 @@ export function createLiveDaemon({
     const estimatedFeeSol = Number((feeYHuman + Number(position.feeX || 0) * activePx).toFixed(8));
     const feeXSol = Number((Number(position.feeX || 0) * activePx).toFixed(8));
     const feeYSol = Number(feeYHuman.toFixed(8));
-    const swapCostSol = (shouldCheckLiquidation && expectedXSol > 0 && solFromJup > 0)
-      ? Number(Math.max(0, expectedXSol - solFromJup).toFixed(8))
+    // Signed exit slippage + latency drift in SOL (matches signed slippageBps; avoids upward bias from clamping rebounds to 0).
+    const swapCostSol = ((shouldCheckLiquidation || shouldCheckBouncePostClose) && expectedXSol > 0 && solFromJup > 0)
+      ? Number((expectedXSol - solFromJup).toFixed(8))
       : 0;
     const inRangeStats = trackInRange(position, market.activeId);
     const inRangeSec = inRangeStats ? Math.round(inRangeStats.inRangeMs / 1000) : null;
@@ -2248,6 +2290,12 @@ export function createLiveDaemon({
         if (pos.mintX) knownPoolByMint.set(pos.mintX, pool);
       }
     }
+    // Prune stale closed entries from entry-meta.json on full V1+V2 reconciliation scans when no pool is mid-action.
+    if (effectiveArmed && includeV1Positions && inFlightPools.size === 0) {
+      if (pruneStaleEntryMeta(snapshot.positions) > 0) {
+        await persistEntryMeta();
+      }
+    }
 
     // 2. Daily drawdown hard kill-switch evaluation
     // P0-2: Defer drawdown ONLY when in-flight exits/liquidations exist or a KNOWN traded mint is unpriced.
@@ -2361,6 +2409,15 @@ export function createLiveDaemon({
           if (receipt.status === 'DRY_RUN_SIMULATED' || receipt.status === 'CONFIRMED' || receipt.status === 'CONFIRMED_IDEMPOTENT_EXISTS') {
             // P2-1: background cleanup does not clear an active open-tx failure breaker
             guard.recordTxSuccess({isBackgroundCleanup: true});
+            if (receipt.status === 'CONFIRMED' || receipt.status === 'CONFIRMED_IDEMPOTENT_EXISTS') {
+              const oldMeta = entryMetaByPosition.get(emptyPos.address);
+              if (oldMeta?.mintX && oldMeta?.pool) knownPoolByMint.set(oldMeta.mintX, oldMeta.pool);
+              if (entryMetaByPosition.delete(emptyPos.address)) {
+                await persistEntryMeta();
+              }
+              inRangeByPosition.delete(emptyPos.address);
+              dryRunSimulatedExits.delete(emptyPos.address);
+            }
           } else {
             await guard.recordTxFailure(new Error(`EMPTY_SHELL_CLOSE_${receipt.status}`), {position: emptyPos.address});
           }
@@ -2592,7 +2649,7 @@ export function createLiveDaemon({
 
     if (typeof candidateFetcher === 'function' && !guard.getStatus().openPaused && !isPaused) {
       let activeCount = [...activePositionsByPool.values()].reduce((s, l) => s + l.length, 0);
-      const probeLimit = activeCount === 0 ? activeMaxCandidatesWhenIdle : 4;
+      const probeLimit = activeCount === 0 ? activeMaxCandidatesWhenIdle : activeMaxCandidatesWhenActive;
       const candidates = await candidateFetcher({maxCandidates: probeLimit});
       const candList = Array.isArray(candidates) ? candidates : [];
       const scanStats = typeof candidateFetcher.getLastScanStats === 'function'
@@ -2614,12 +2671,14 @@ export function createLiveDaemon({
         }
       }
       const openedMintsThisCycle = new Set();
+      const probedPoolsThisCycle = new Set();
 
       for (const cand of candList) {
         const pool = String(cand?.pool || cand?.address || '').trim();
         const pairLabel = `${cand?.symbolX || cand?.token_x?.symbol || pool.slice(0, 6)}/SOL`;
         const candTier = cand?.assetTier || 'UNKNOWN';
         if (!pool) continue;
+        probedPoolsThisCycle.add(pool);
         if (activePositionsByPool.has(pool) || inFlightPools.has(pool)) {
           funnelRows.push({
             pool,
@@ -2642,38 +2701,47 @@ export function createLiveDaemon({
           continue;
         }
         const cycleNowMs = nowFn();
-        if (effectiveArmed && globalBreakdownPauseUntil > cycleNowMs) {
-          funnelRows.push({
-            pool,
-            pair: pairLabel,
-            tier: candTier,
-            samples: 0,
-            minSamples: minSamplesCfg,
-            vr4: null,
-            efficiency: null,
-            toxicMarkoutBps: null,
-            netEvDailyPct: null,
-            status: 'COOLDOWN',
-            rejectCode: 'GLOBAL_BREAKDOWN_PAUSE',
-            rejectReasonZh: translateRejectReasonZh('GLOBAL_BREAKDOWN_PAUSE')
-          });
-          continue;
-        }
+        const inGlobalPause = effectiveArmed && globalBreakdownPauseUntil > cycleNowMs;
         const slState = effectiveArmed ? poolStopLossState.get(pool) : null;
-        if (slState && slState.cooldownUntil > cycleNowMs) {
+        const inPoolCooldown = Boolean(slState && slState.cooldownUntil > cycleNowMs);
+        if (inGlobalPause || inPoolCooldown) {
+          const cdCode = inGlobalPause ? 'GLOBAL_BREAKDOWN_PAUSE' : 'POOL_STOP_LOSS_COOLDOWN';
+          let samples = 0;
+          let vr4 = null;
+          let efficiency = null;
+          let toxicMarkoutBps = null;
+          if (keepWarmDuringCooldown) {
+            const warmRes = await withPoolLock(pool, async () => {
+              const market = await resolveMarketSnapshot(pool, cand);
+              if (!market) return null;
+              funnelOnchainProbed++;
+              const obs = policy.observeMarket(market);
+              if (obs?.features?.ready) funnelSeriesReady++;
+              return obs;
+            });
+            if (warmRes && !warmRes.skipped) {
+              const feat = warmRes.features ?? null;
+              samples = Number(feat?.sampleCount ?? 0);
+              vr4 = feat?.vr4 != null ? Number(feat.vr4.toFixed(3)) : null;
+              efficiency = feat?.efficiency != null ? Number(feat.efficiency.toFixed(3)) : null;
+              toxicMarkoutBps = Number.isFinite(Number(warmRes?.toxicFlow?.bidMarkoutBps))
+                ? Number(Number(warmRes.toxicFlow.bidMarkoutBps).toFixed(1))
+                : null;
+            }
+          }
           funnelRows.push({
             pool,
             pair: pairLabel,
             tier: candTier,
-            samples: 0,
+            samples,
             minSamples: minSamplesCfg,
-            vr4: null,
-            efficiency: null,
-            toxicMarkoutBps: null,
+            vr4,
+            efficiency,
+            toxicMarkoutBps,
             netEvDailyPct: null,
             status: 'COOLDOWN',
-            rejectCode: 'POOL_STOP_LOSS_COOLDOWN',
-            rejectReasonZh: translateRejectReasonZh('POOL_STOP_LOSS_COOLDOWN')
+            rejectCode: cdCode,
+            rejectReasonZh: translateRejectReasonZh(cdCode)
           });
           continue;
         }
@@ -2765,7 +2833,46 @@ export function createLiveDaemon({
             });
             return {status: 'SKIPPED_DUPLICATE_MINT_X', pool, mintX: market.mintX};
           }
-          const decision = policy.evaluatePool({cand, market, position: null, allocSol: budget.approvedSol});
+          let finalAllocSol = budget.approvedSol;
+          let decision;
+          if (dynamicSizingConfig?.enabled === true) {
+            const dynMinSol = Math.max(0.05, Number(dynamicSizingConfig.minSolPerPosition) || 0.5);
+            const dynMaxSol = Math.min(guard.config.maxSolPerPosition, Number(dynamicSizingConfig.maxSolPerPosition) || 2.0);
+            const probeSol = Math.min(budget.approvedSol, dynMinSol);
+            const preDec = policy.evaluatePool({cand, market, position: null, allocSol: probeSol});
+            if (preDec.signal === DECISION_SIGNALS.OPEN_PURE_SOL_BID && preDec.ev && preDec.plan) {
+              const dyn = computeDynamicPositionSizeSol({
+                ev: preDec.ev,
+                market,
+                binCount: preDec.plan.binCount,
+                availSol: budget.approvedSol,
+                minSolPerPosition: dynMinSol,
+                maxSolPerPosition: dynMaxSol,
+                maxBinCrowdingPct: dynamicSizingConfig.maxBinCrowdingPct ?? 18,
+                baseEvDailyPct: dynamicSizingConfig.baseEvDailyPct ?? 2.0,
+                maxEvDailyPct: dynamicSizingConfig.maxEvDailyPct ?? 12.0
+              });
+              if (dyn.approvedSol < dynMinSol) {
+                decision = {
+                  ...preDec,
+                  signal: DECISION_SIGNALS.NO_LP,
+                  admitted: false,
+                  rejectCode: dyn.cappedByCrowding ? 'BIN_CROWDING_SHARE_EXCEEDED' : 'INSUFFICIENT_ALLOC_SOL',
+                  reason: `Dynamic position size ${dyn.approvedSol.toFixed(4)} SOL < min ${dynMinSol} SOL`,
+                  plan: null
+                };
+              } else {
+                finalAllocSol = dyn.approvedSol;
+                decision = Math.abs(finalAllocSol - probeSol) > 1e-6
+                  ? policy.evaluatePool({cand, market, position: null, allocSol: finalAllocSol})
+                  : preDec;
+              }
+            } else {
+              decision = preDec;
+            }
+          } else {
+            decision = policy.evaluatePool({cand, market, position: null, allocSol: budget.approvedSol});
+          }
           const feat = decision?.features ?? null;
           const samples = Number(feat?.sampleCount ?? 0);
           if (feat?.ready) funnelSeriesReady++;
@@ -2935,7 +3042,7 @@ export function createLiveDaemon({
               await guard.recordTxFailure(new Error(`OPEN_STATUS_${receipt.status}`), {pool});
             }
 
-            return receipt;
+            return {...receipt, allocatedSol: decision.plan.amountYSol};
           } catch (err) {
             safeLog('WARN', `${effectiveDryRun ? '[DRY-RUN]' : '[LIVE]'} OPEN ERROR pool=${pool}: ${err?.message || err}`);
             if (effectiveDryRun) dryRunHealthState.simTxFailCount++;
@@ -2945,18 +3052,59 @@ export function createLiveDaemon({
         });
 
         if (openRes && (openRes.status === 'DRY_RUN_SIMULATED' || openRes.status === 'CONFIRMED' || openRes.status === 'CONFIRMED_IDEMPOTENT_EXISTS')) {
-          const neededLamports = BigInt(Math.round(budget.approvedSol * 1e9));
+          const usedAllocSol = Number.isFinite(Number(openRes.allocatedSol)) && Number(openRes.allocatedSol) > 0
+            ? Number(openRes.allocatedSol)
+            : budget.approvedSol;
+          const neededLamports = BigInt(Math.round(usedAllocSol * 1e9));
           const usedWsol = neededLamports <= remainingWsolLamports ? neededLamports : remainingWsolLamports;
           const wrapSol = Number(neededLamports - usedWsol) / 1e9;
           remainingWsolLamports -= usedWsol;
           remainingNativeSol = Math.max(0, remainingNativeSol - wrapSol - POSITION_RENT_SOL - 0.005);
           activeCount++;
-          deployedSol += budget.approvedSol;
-          spendableSol = Math.max(0, spendableSol - budget.approvedSol - POSITION_RENT_SOL);
+          deployedSol += usedAllocSol;
+          spendableSol = Math.max(0, spendableSol - usedAllocSol - POSITION_RENT_SOL);
         }
         if (openRes) openActions.push(openRes);
         if (!effectiveDryRun && openRes?.status === 'ERROR') {
           break;
+        }
+      }
+
+      if (keepWarmDuringCooldown && effectiveArmed) {
+        const warmNowMs = nowFn();
+        for (const [cdPool, slState] of poolStopLossState.entries()) {
+          if (!slState || !(slState.cooldownUntil > warmNowMs)) continue;
+          if (probedPoolsThisCycle.has(cdPool)) continue;
+          if (activePositionsByPool.has(cdPool) || inFlightPools.has(cdPool)) continue;
+          if (isSafetyRejected({pool: cdPool})) continue;
+          probedPoolsThisCycle.add(cdPool);
+          const warmRes = await withPoolLock(cdPool, async () => {
+            const market = await resolveMarketSnapshot(cdPool, null);
+            if (!market) return null;
+            funnelOnchainProbed++;
+            const obs = policy.observeMarket(market);
+            if (obs?.features?.ready) funnelSeriesReady++;
+            return obs;
+          });
+          if (warmRes && !warmRes.skipped) {
+            const feat = warmRes.features ?? null;
+            funnelRows.push({
+              pool: cdPool,
+              pair: `${cdPool.slice(0, 6)}/SOL`,
+              tier: 'COOLDOWN',
+              samples: Number(feat?.sampleCount ?? 0),
+              minSamples: minSamplesCfg,
+              vr4: feat?.vr4 != null ? Number(feat.vr4.toFixed(3)) : null,
+              efficiency: feat?.efficiency != null ? Number(feat.efficiency.toFixed(3)) : null,
+              toxicMarkoutBps: Number.isFinite(Number(warmRes?.toxicFlow?.bidMarkoutBps))
+                ? Number(Number(warmRes.toxicFlow.bidMarkoutBps).toFixed(1))
+                : null,
+              netEvDailyPct: null,
+              status: 'COOLDOWN',
+              rejectCode: 'POOL_STOP_LOSS_COOLDOWN',
+              rejectReasonZh: translateRejectReasonZh('POOL_STOP_LOSS_COOLDOWN')
+            });
+          }
         }
       }
 
@@ -3408,6 +3556,7 @@ export function createLiveDaemon({
 
         if (target === 'DRY_RUN') {
           const prevMode = getMode();
+          const wasArmedBeforeDryRun = effectiveArmed;
           isPaused = false;
           effectiveDryRun = true;
           effectiveArmed = false;
@@ -3416,9 +3565,6 @@ export function createLiveDaemon({
             dryRunHealthState.wsVerifiedAtMs = null;
             dryRunHealthState.wsMessageCount = 0;
           }
-          const wasArmedBeforeDryRun = effectiveArmed;
-          effectiveDryRun = true;
-          effectiveArmed = false;
           await rebuildLiveClients();
           activeRuntimeConfig = await saveRuntimeConfig(resolvedDataDir, {paused: false, dryRun: true, liveTradingArmed: false}).catch(() => activeRuntimeConfig);
           if (wasArmedBeforeDryRun) await warnIfLivePositionsUnmanaged('SET_MODE DRY_RUN');
@@ -3521,6 +3667,9 @@ export function createLiveDaemon({
                 activePositionsByPool.clear();
                 for (const [pool, list] of postRestored.activePositionsByPool.entries()) {
                   activePositionsByPool.set(pool, list.filter(p => p.quoteIsSol !== false));
+                }
+                if (pruneStaleEntryMeta(postSnap.positions, {graceMs: 0}) > 0) {
+                  await persistEntryMeta();
                 }
               }
             } catch {

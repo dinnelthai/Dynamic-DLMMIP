@@ -8,6 +8,7 @@ import {
   MAX_BID_BINS,
   DECISION_SIGNALS,
   COINTEGRATED_MAJOR_MINTS,
+  DEFAULT_POLICY_CONFIG,
   classifyLiveAssetTier,
   screenLiveCandidate,
   checkMarketSafety,
@@ -17,10 +18,13 @@ import {
   computePureSolBidEvDaily,
   countDecodedBidBins,
   optimizePureSolBidWidth,
+  computeWaterfillWeights,
+  computeDynamicPositionSizeSol,
   evaluateEntryDecision,
   evaluatePositionDecision,
   createPositiveEvPolicyEngine
 } from './positive-ev-policy.mjs';
+import {quoteLpDeposit, rawToHuman} from '../cockpit/simulator-core.mjs';
 
 const WBTC_MINT = '3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh';
 const JUP_MINT = 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN';
@@ -1131,4 +1135,242 @@ test('Structural gates: fee/binStep >= 1.0 admission, 8-bin width floor, and all
   const small = evaluatePositionDecision({position: {...pos, amountY: 0.1, allocatedSol: 0.1, feeY: 0.0002}, market: above});
   assert.equal(small.positionSummary.minHarvestFeeSol, 0.0003);
   assert.equal(small.signal, DECISION_SIGNALS.HOLD_IN_RANGE);
+});
+
+test('DEFAULT_POLICY_CONFIG remains frozen and exact dd90eb3 live defaults are unchanged', () => {
+  assert.equal(Object.isFrozen(DEFAULT_POLICY_CONFIG), true);
+  assert.deepEqual(DEFAULT_POLICY_CONFIG, {
+    maxVr4: 0.80,
+    maxEfficiency: 0.35,
+    breakdownVr4: 1.15,
+    breakdownEfficiency: 0.58,
+    breakdownNetTrend: -0.025,
+    stressStepDrop: -0.10,
+    stressNetTrend: -0.06,
+    minPriceSamples: 9,
+    maxPriceSamples: 240,
+    downtrendMinSamples: 9,
+    downtrendNetTrend: -0.025,
+    downtrendDrawdownFromHigh: -0.03,
+    minSampleIntervalMs: 5000,
+    maxSampleGapMs: 600_000,
+    defaultSampleDtSec: 300,
+    markoutHorizonMs: 30000,
+    markoutRetentionMs: 240000,
+    toxicMarkoutBps: 35,
+    toxicMarkoutMinSamples: 3,
+    minBidBins: 8,
+    maxBidBins: MAX_BID_BINS,
+    minExitDepthSol: 2.0,
+    maxExitImpactBps: 120,
+    maxBinSharePct: 25,
+    maxTransferFeeBps: 100,
+    maxBaseFeePct: 1.2,
+    maxDynFeePct: 2.5,
+    minFeeToBinStepRatio: 1.0,
+    stopLossPct: -2.2,
+    pureSolDustSol: 1e-5,
+    minHarvestFeeSol: 0.0003,
+    minHarvestFeeBps: 10,
+    maxUpwardDriftBins: 10,
+    maxUpwardDriftPct: 0.012,
+    feeCaptureCalibration: 0.75,
+    boundaryLossWidthMult: 0.70,
+    maxSnapshotAgeMs: 15000,
+    requireFreshSnapshot: false,
+    solUsdHint: 180,
+    estCloseGasSol: 0.0000115,
+    estSwapGasSol: 0.0000105,
+    minEvMarginMajorDaily: 0.0015,
+    minEvMarginVeteranDaily: 0.0020
+  });
+});
+
+test('Optional calibrated-gate extensions: maxKappa1h, lamBreak1h, and minWidthPct/minWidthSigmaMult floor', () => {
+  const mkt = makeSyntheticMarket({poolSeed: 101, mintX: STONK_MINT, binStep: 20, baseFeeBps: 20, activeId: 500, bidDepthPerBinSol: 5.5, askDepthPerBinSol: 5.5});
+  const cand = {
+    pool: mkt.pool,
+    mintX: STONK_MINT,
+    mintY: WSOL_MINT,
+    symbolX: 'STONK',
+    assetTier: 'MEME_VETERAN',
+    tvl: 165000,
+    vol24h: 1200000,
+    fees24h: 2400,
+    fees30m: 52,
+    binStep: 20,
+    baseFeePct: 0.20,
+    holders: 24000,
+    marketCap: 22000000
+  };
+
+  // maxKappa1h caps mean-reversion speed to exact equivalent of passing capped kappa1h directly
+  const evCapped = computePureSolBidEvDaily({
+    cand, market: mkt, binCount: 12, sigma1h: 0.015, vr4: 0.60, kappa1h: 5.0,
+    config: {maxKappa1h: 1.35}
+  });
+  const evDirect = computePureSolBidEvDaily({
+    cand, market: mkt, binCount: 12, sigma1h: 0.015, vr4: 0.60, kappa1h: 1.35
+  });
+  assert.equal(evCapped.netEvDailyPct, evDirect.netEvDailyPct);
+  assert.equal(evCapped.eTauHours, evDirect.eTauHours);
+
+  // lamBreak1h override reduces stopping time and boundary exit probability vs default 0.02
+  const evDefaultLam = computePureSolBidEvDaily({cand, market: mkt, binCount: 12, sigma1h: 0.015, vr4: 0.60, kappa1h: 1.35});
+  const evHighLam = computePureSolBidEvDaily({
+    cand, market: mkt, binCount: 12, sigma1h: 0.015, vr4: 0.60, kappa1h: 1.35,
+    config: {lamBreak1h: 0.14}
+  });
+  const bvpHighLam = solveKilledOuStoppingBvp({W: 12 * 0.002, sigma1h: 0.015, kappa1h: 1.35, lamBreak1h: 0.14});
+  assert.ok(evHighLam.eTauHours < evDefaultLam.eTauHours);
+  assert.ok(evHighLam.pDn < evDefaultLam.pDn);
+  assert.equal(evHighLam.eTauHours, bvpHighLam.eTau);
+  assert.equal(evHighLam.pDn, bvpHighLam.pDn);
+  assert.notEqual(evHighLam.netEvDailyPct, evDefaultLam.netEvDailyPct);
+
+  // Width floor: W_min = max(3.0%, 2.2 * 0.02) = 4.4% -> ceil(0.044 / 0.002) = 22 bins
+  const optFloor = optimizePureSolBidWidth({
+    cand, market: mkt, sigma1h: 0.02, vr4: 0.60, kappa1h: 1.35,
+    config: {minWidthPct: 0.03, minWidthSigmaMult: 2.2}
+  });
+  assert.ok(optFloor.candidates.every(c => c.binCount >= 22), 'all evaluated widths must respect 22-bin floor');
+  assert.ok(optFloor.bestBins >= 22);
+
+  // Insufficient decoded bins below floor -> rejected cleanly
+  const shortMkt = makeSyntheticMarket({poolSeed: 102, mintX: STONK_MINT, binStep: 20, baseFeeBps: 20, activeId: 500, decodedBelowOnly: 16});
+  const optShort = optimizePureSolBidWidth({
+    cand, market: shortMkt, sigma1h: 0.02, vr4: 0.60, kappa1h: 1.35,
+    config: {minWidthPct: 0.03, minWidthSigmaMult: 2.2}
+  });
+  assert.equal(optShort.feasible, false);
+  assert.equal(optShort.rejectCode, 'INSUFFICIENT_DECODED_BID_BINS');
+});
+
+test('Optional asymmetric exit & upward-drift extensions: minBounceBins, soft bottom early-exit, upwardDriftMinBinsRatio', () => {
+  const mkt = makeSyntheticMarket({poolSeed: 103, mintX: STONK_MINT, binStep: 10, baseFeeBps: 10, activeId: 100});
+  const consSamples = makeConsolidationSeries(mkt.activePrice, {amplitude: 0.003, count: 14});
+
+  // 1. minBounceBins = 2 requires activeId >= upperBinId + 2
+  const bouncedPos = {lowerBinId: 80, upperBinId: 99, amountX: 0, amountY: 1.0, feeX: 0, feeY: 0.003, allocatedSol: 1.0, touchedRange: true};
+  const mktPlus1 = makeSyntheticMarket({poolSeed: 103, mintX: STONK_MINT, binStep: 10, baseFeeBps: 10, activeId: 100});
+  const mktPlus2 = makeSyntheticMarket({poolSeed: 103, mintX: STONK_MINT, binStep: 10, baseFeeBps: 10, activeId: 101});
+  assert.equal(evaluatePositionDecision({position: bouncedPos, market: mktPlus1, priceSamples: consSamples, config: {minBounceBins: 2}}).signal, DECISION_SIGNALS.HOLD_IN_RANGE);
+  const dBounce2 = evaluatePositionDecision({position: bouncedPos, market: mktPlus2, priceSamples: consSamples, config: {minBounceBins: 2}});
+  assert.equal(dBounce2.signal, DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
+  assert.equal(dBounce2.trigger, 'BOUNCE_PURE_SOL_LOCK');
+
+  // 2. Soft bottom early-exit when Token X share >= 75% and bidMarkoutBps < -20 (while omitted config holds)
+  const mktInRange = makeSyntheticMarket({poolSeed: 103, mintX: STONK_MINT, binStep: 10, baseFeeBps: 10, activeId: 85});
+  const heavyXPos = {lowerBinId: 80, upperBinId: 99, amountX: 0.80 / mktInRange.activePrice, amountY: 0.20, feeX: 0, feeY: 0.001, allocatedSol: 1.0};
+  const mildToxic = {toxicBid: false, bidMarkoutCount: 3, bidMarkoutBps: -25};
+  assert.equal(
+    evaluatePositionDecision({position: heavyXPos, market: mktInRange, priceSamples: consSamples, toxicFlow: mildToxic}).signal,
+    DECISION_SIGNALS.HOLD_IN_RANGE
+  );
+  const dSoft = evaluatePositionDecision({
+    position: heavyXPos,
+    market: mktInRange,
+    priceSamples: consSamples,
+    toxicFlow: mildToxic,
+    config: {softBottomExitTokenShare: 0.75, softBottomExitMarkoutBps: -20}
+  });
+  assert.equal(dSoft.signal, DECISION_SIGNALS.STOP_LOSS_BREAKDOWN);
+  assert.equal(dSoft.urgency, 'IMMEDIATE');
+  assert.equal(dSoft.trigger, 'SOFT_BOTTOM_EARLY_EXIT');
+
+  // Below 75% Token X share does not trigger soft bottom exit
+  const lightXPos = {...heavyXPos, amountX: 0.50 / mktInRange.activePrice, amountY: 0.50};
+  assert.equal(
+    evaluatePositionDecision({
+      position: lightXPos,
+      market: mktInRange,
+      priceSamples: consSamples,
+      toxicFlow: mildToxic,
+      config: {softBottomExitTokenShare: 0.75, softBottomExitMarkoutBps: -20}
+    }).signal,
+    DECISION_SIGNALS.HOLD_IN_RANGE
+  );
+
+  // 3. Zero-slippage upward-drift recenter with upwardDriftMinBinsRatio: 0, maxUpwardDriftBins: 4, maxUpwardDriftPct: 0.004
+  const pureDriftPos = {lowerBinId: 80, upperBinId: 99, amountX: 0, amountY: 1.0, feeX: 0, feeY: 0, allocatedSol: 1.0};
+  const mktDrift3 = makeSyntheticMarket({poolSeed: 103, mintX: STONK_MINT, binStep: 10, baseFeeBps: 10, activeId: 102});
+  const mktDrift4 = makeSyntheticMarket({poolSeed: 103, mintX: STONK_MINT, binStep: 10, baseFeeBps: 10, activeId: 103});
+  const driftCfg = {maxUpwardDriftBins: 4, upwardDriftMinBinsRatio: 0, maxUpwardDriftPct: 0.004};
+  assert.equal(evaluatePositionDecision({position: pureDriftPos, market: mktDrift3, priceSamples: consSamples, config: driftCfg}).signal, DECISION_SIGNALS.HOLD_IN_RANGE);
+  const dDrift4 = evaluatePositionDecision({position: pureDriftPos, market: mktDrift4, priceSamples: consSamples, config: driftCfg});
+  assert.equal(dDrift4.signal, DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
+  assert.equal(dDrift4.trigger, 'UPWARD_DRIFT_PURE_SOL_RECLAIM');
+  // Default config (10 bins / 0.5 ratio / 1.2% pct) stays HOLD_IN_RANGE at +4 bins
+  assert.equal(evaluatePositionDecision({position: pureDriftPos, market: mktDrift4, priceSamples: consSamples}).signal, DECISION_SIGNALS.HOLD_IN_RANGE);
+});
+
+test('computeWaterfillWeights, WATERFILL entry plan, quoteLpDeposit custom binWeights, and computeDynamicPositionSizeSol', () => {
+  const mkt = makeSyntheticMarket({poolSeed: 104, mintX: STONK_MINT, binStep: 20, baseFeeBps: 20, activeId: 100, bidDepthPerBinSol: 5.5, askDepthPerBinSol: 5.5});
+  // Make mid/upper bins asymmetric in external depth: bin 95 shallow (1.0 SOL), bin 98 deep (8.0 SOL)
+  const b95 = mkt.binMap.get(95);
+  mkt.binMap.set(95, {...b95, amountYRaw: '1000000000', yHuman: 1.0, valueInQuote: 1.0, liquiditySupplyRaw: (1000000000n * K.Q).toString()});
+  const b98 = mkt.binMap.get(98);
+  mkt.binMap.set(98, {...b98, amountYRaw: '8000000000', yHuman: 8.0, valueInQuote: 8.0, liquiditySupplyRaw: (8000000000n * K.Q).toString()});
+
+  const wf = computeWaterfillWeights(mkt, 90, 99, 1.0, {bottomBufferFrac: 0.22, bottomWeight: 0, maxBinSharePct: 25});
+  assert.equal(wf.size, 10);
+  // Bottom 2 bins (floor(10 * 0.22) = 2 -> bins 90, 91) get 0 weight
+  assert.equal(wf.get(90), 0);
+  assert.equal(wf.get(91), 0);
+  // Shallower bin 95 receives strictly higher weight than deep bin 98
+  assert.ok(wf.get(95) > wf.get(98));
+  const wSum = [...wf.values()].reduce((s, v) => s + v, 0);
+  assert.ok(Math.abs(wSum - 1) < 1e-9);
+
+  // evaluateEntryDecision with binWeightMode: 'WATERFILL'
+  const cand = {
+    pool: mkt.pool, mintX: STONK_MINT, mintY: WSOL_MINT, symbolX: 'STONK',
+    tvl: 165000, vol24h: 1200000, fees24h: 2400, fees30m: 52, binStep: 20, baseFeePct: 0.20, holders: 24000, marketCap: 22000000
+  };
+  const samples = makeConsolidationSeries(mkt.activePrice, {amplitude: 0.003, count: 16});
+  const wfDec = evaluateEntryDecision({
+    cand, market: mkt, priceSamples: samples, allocSol: 1.0,
+    config: {binWeightMode: 'WATERFILL', waterfillConfig: {bottomBufferFrac: 0.22, bottomWeight: 0}}
+  });
+  assert.equal(wfDec.signal, DECISION_SIGNALS.OPEN_PURE_SOL_BID);
+  assert.equal(wfDec.plan.shape, 'waterfill');
+  assert.equal(wfDec.plan.perpHedgeAllowed, false);
+  assert.equal(wfDec.plan.amountX, 0);
+  assert.ok(wfDec.plan.customBinWeights && typeof wfDec.plan.customBinWeights === 'object');
+
+  // quoteLpDeposit accepts Map, plain object, and array aligned with [lo..hi]
+  const qMap = quoteLpDeposit(mkt, {lowerBinId: 90, upperBinId: 99, shape: 'waterfill', solAmount: 1.0, autoBalance: false, maxBinSharePct: 25, binWeights: wf});
+  const qObj = quoteLpDeposit(mkt, {lowerBinId: 90, upperBinId: 99, shape: 'waterfill', solAmount: 1.0, autoBalance: false, maxBinSharePct: 25, binWeights: Object.fromEntries(wf)});
+  const arr = Array.from({length: 10}, (_, i) => wf.get(90 + i));
+  const qArr = quoteLpDeposit(mkt, {lowerBinId: 90, upperBinId: 99, shape: 'waterfill', solAmount: 1.0, autoBalance: false, maxBinSharePct: 25, binWeights: arr});
+  assert.equal(qMap.feasible, true);
+  assert.equal(qMap.shape, 'waterfill');
+  assert.equal(qMap.bins.some(b => b.binId === 90 || b.binId === 91), false, 'zero-weight buffer bins must have 0 deposit');
+  assert.equal(qMap.amountYRaw, qObj.amountYRaw);
+  assert.equal(qMap.amountYRaw, qArr.amountYRaw);
+  assert.equal(qMap.deployedY, rawToHuman(BigInt(qMap.amountYRaw), 9));
+  assert.ok(qMap.bins.every(b => b.poolSharePct <= 25));
+
+  // Default quoteLpDeposit without binWeights preserves spot shape
+  const qDefault = quoteLpDeposit(mkt, {lowerBinId: 90, upperBinId: 99, shape: 'spot', solAmount: 1.0, autoBalance: false});
+  assert.equal(qDefault.shape, 'spot');
+  assert.equal(qDefault.bins.length, 10);
+
+  // computeDynamicPositionSizeSol: scales 0.5..2.0 SOL and respects crowding cap
+  const deepMkt = makeSyntheticMarket({poolSeed: 105, bidDepthPerBinSol: 10, activeId: 100});
+  const dynLow = computeDynamicPositionSizeSol({ev: {netEvDailyPct: 2.0}, market: deepMkt, binCount: 10, availSol: 4.5});
+  const dynHigh = computeDynamicPositionSizeSol({ev: {netEvDailyPct: 12.0}, market: deepMkt, binCount: 10, availSol: 4.5});
+  assert.equal(dynLow.approvedSol, 0.5);
+  assert.equal(dynHigh.approvedSol, 2.0);
+  assert.equal(dynHigh.cappedByCrowding, false);
+
+  const shallowMkt = makeSyntheticMarket({poolSeed: 106, bidDepthPerBinSol: 0.4, activeId: 100}); // 4 SOL across 10 bins -> ~0.878 SOL cap at 18% crowding
+  const dynCrowded = computeDynamicPositionSizeSol({ev: {netEvDailyPct: 12.0}, market: shallowMkt, binCount: 10, availSol: 4.5, maxBinCrowdingPct: 18});
+  assert.equal(dynCrowded.cappedByCrowding, true);
+  assert.ok(dynCrowded.approvedSol >= 0.5 && dynCrowded.approvedSol < 1.0);
+
+  const ultraShallowMkt = makeSyntheticMarket({poolSeed: 107, bidDepthPerBinSol: 0.1, activeId: 100}); // 1 SOL across 10 bins -> ~0.22 SOL < 0.5 min
+  const dynTooShallow = computeDynamicPositionSizeSol({ev: {netEvDailyPct: 12.0}, market: ultraShallowMkt, binCount: 10, availSol: 4.5, minSolPerPosition: 0.5, maxBinCrowdingPct: 18});
+  assert.equal(dynTooShallow.approvedSol, 0);
+  assert.equal(dynTooShallow.cappedByCrowding, true);
 });

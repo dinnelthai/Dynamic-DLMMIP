@@ -213,7 +213,7 @@ export function quoteSpotSwap(market,{side='BUY',amountIn=0,slippageBps=50,walle
     amountOut:outHuman,minAmountOut:rawToHuman(minOutRaw,outDec),amountInRaw:walletInUsed.toString(),amountOutRaw:netOutRaw.toString(),minAmountOutRaw:minOutRaw.toString(),
     spotPrice,executionPrice:execPrice,priceImpactBps,totalExecutionCostBps,feeInHuman:feeInHuman+(buy?0:txFeeXHuman),feeInQuote,dynamicFeeBps:lastFeeBps,
     binsCrossed:sweptBins.length,endBinId:sweptBins[sweptBins.length-1]?.binId??market.activeId,sweptBins,xray }; }
-export function quoteLpDeposit(market,{lowerBinId,upperBinId,shape='curve',solAmount=0,tokenAmount=0,autoBalance=true,slippageBps=100,walletAddress=null,maxBinSharePct=null}){
+export function quoteLpDeposit(market,{lowerBinId,upperBinId,shape='curve',solAmount=0,tokenAmount=0,autoBalance=true,slippageBps=100,walletAddress=null,maxBinSharePct=null,binWeights=null}){
   const lo=Math.trunc(Number(lowerBinId)),hi=Math.trunc(Number(upperBinId));
   if(!Number.isInteger(lo)||!Number.isInteger(hi)||hi<lo||hi-lo>69)return {feasible:false,reason:'单个 DLMM 仓位区间宽度需在 1–70 个 Bin 以内',bins:[]};
   let budgetY=Number(solAmount)||0,budgetX=Math.max(0,Number(tokenAmount)||0);
@@ -251,10 +251,30 @@ export function quoteLpDeposit(market,{lowerBinId,upperBinId,shape='curve',solAm
       if(sq.feasible&&sq.amountOut>0){autoSwapQuote=sq;budgetX=Math.max(0,budgetX-sq.amountInUsed);budgetY+=sq.amountOut;}
     }
   }
-  budgetY=Math.max(0,budgetY); const shapeKey=['spot','curve','bid_ask','hybrid'].includes(shape)?shape:'curve';
+  budgetY=Math.max(0,budgetY);
+  const fallbackShapeKey=['spot','curve','bid_ask','hybrid'].includes(shape)?shape:'curve';
+  const shapeKey=binWeights?(shape==='waterfill'?'waterfill':(['spot','curve','bid_ask','hybrid'].includes(shape)?shape:'custom')):fallbackShapeKey;
   const bidIds=hasActive?[market.activeId,...strictBidIds]:strictBidIds,askIds=hasActive?[market.activeId,...strictAskIds]:strictAskIds;
   const bidOrdered=[...bidIds].sort((a,b)=>b-a),askOrdered=[...askIds].sort((a,b)=>a-b);
-  const rawBidW=bidOrdered.length?Engine.weights(bidOrdered.length,shapeKey,0.5,0):[],rawAskW=askOrdered.length?Engine.weights(askOrdered.length,shapeKey,0.5,0):[];
+  const resolveSideWeights=ids=>{
+    if(!ids.length)return [];
+    if(binWeights){
+      let custom=null;
+      if(binWeights instanceof Map){
+        custom=ids.map(id=>Math.max(0,Number(binWeights.get(id)??binWeights.get(String(id)))||0));
+      }else if(Array.isArray(binWeights)){
+        custom=ids.map(id=>Math.max(0,Number(binWeights[id-lo])||0));
+      }else if(typeof binWeights==='object'){
+        custom=ids.map(id=>Math.max(0,Number(binWeights[id]??binWeights[String(id)])||0));
+      }
+      if(custom){
+        const sumC=custom.reduce((a,b)=>a+b,0);
+        if(sumC>1e-12)return custom.map(w=>w/sumC);
+      }
+    }
+    return Engine.weights(ids.length,fallbackShapeKey,0.5,0);
+  };
+  const rawBidW=resolveSideWeights(bidOrdered),rawAskW=resolveSideWeights(askOrdered);
   const normWeights=(ids,ws)=>{
     if(capRatio==null||!ids.length)return ws;
     const masked=ids.map((id,i)=>binCapSol(id)>1e-12?ws[i]:0),sumM=masked.reduce((a,b)=>a+b,0);

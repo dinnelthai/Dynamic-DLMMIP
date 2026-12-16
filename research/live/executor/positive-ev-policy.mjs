@@ -613,9 +613,15 @@ export function computePureSolBidEvDaily({
   const effSigma1h = Math.max(0.0015, Math.min(1.5, Number(sigma1h) || 0.01));
   const tier = cand?.assetTier || 'MEME_VETERAN';
   const pDownOnBreak = tier === 'COINTEGRATED_MAJOR' ? 0.51 : 0.54;
-  const effKap = vr4 <= 0.96 ? Math.max(0, Number(kappa1h) || 0) : 0;
+  let effKap = vr4 <= 0.96 ? Math.max(0, Number(kappa1h) || 0) : 0;
+  if (cfg.maxKappa1h != null && Number.isFinite(Number(cfg.maxKappa1h)) && Number(cfg.maxKappa1h) > 0) {
+    effKap = Math.min(effKap, Number(cfg.maxKappa1h));
+  }
+  const lamBreak1h = cfg.lamBreak1h != null && Number.isFinite(Number(cfg.lamBreak1h)) && Number(cfg.lamBreak1h) > 0
+    ? Number(cfg.lamBreak1h)
+    : 0.02;
 
-  const stop = solveKilledOuStoppingBvp({W, sigma1h: effSigma1h, kappa1h: effKap, lamBreak1h: 0.02});
+  const stop = solveKilledOuStoppingBvp({W, sigma1h: effSigma1h, kappa1h: effKap, lamBreak1h});
 
   const protoKeep = 1 - Math.min(0.5, (Number(market.feeParams?.protocolShare) || 500) / 10000);
   const baseFeeBps = Number(market.feeParams?.baseFeeBps) || Number(market.binStep) || 10;
@@ -741,13 +747,21 @@ export function optimizePureSolBidWidth({
   const cfg = {...DEFAULT_POLICY_CONFIG, ...config};
   const minBins = Math.max(MIN_BID_BINS, Math.min(MAX_BID_BINS, Math.trunc(Number(cfg.minBidBins) || MIN_BID_BINS)));
   const maxBins = Math.max(minBins, Math.min(MAX_BID_BINS, Math.trunc(Number(cfg.maxBidBins) || MAX_BID_BINS)));
+  const s = Math.max(1, Number(market?.binStep) || 20) / 10000;
+  const minPctFloor = Math.max(
+    Number(cfg.minWidthPct) || 0,
+    (Number(cfg.minWidthSigmaMult) || 0) * Math.max(0.0015, Number(sigma1h) || 0.01)
+  );
+  const effMinBins = minPctFloor > 0
+    ? Math.max(minBins, Math.min(maxBins, Math.ceil(minPctFloor / s)))
+    : minBins;
 
   const decodedBidBins = countDecodedBidBins(market, maxBins);
-  if (decodedBidBins < minBins) {
+  if (decodedBidBins < effMinBins) {
     return {
       feasible: false,
       rejectCode: 'INSUFFICIENT_DECODED_BID_BINS',
-      reason: `Decoded bid bins ${decodedBidBins} < required minimum ${minBins}`,
+      reason: `Decoded bid bins ${decodedBidBins} < required minimum ${effMinBins}`,
       decodedBidBins,
       bestBins: null,
       ev: null,
@@ -758,9 +772,9 @@ export function optimizePureSolBidWidth({
   const maxSearch = Math.min(maxBins, decodedBidBins);
   const gridSet = new Set();
   for (const n of [4, 5, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24]) {
-    if (n >= minBins && n <= maxSearch) gridSet.add(n);
+    if (n >= effMinBins && n <= maxSearch) gridSet.add(n);
   }
-  gridSet.add(minBins);
+  gridSet.add(effMinBins);
   gridSet.add(maxSearch);
   const grid = [...gridSet].sort((a, b) => a - b);
 
@@ -796,6 +810,133 @@ export function optimizePureSolBidWidth({
     bestBins,
     ev: bestEv,
     candidates
+  };
+}
+
+/**
+ * Compute custom bin weights using bottom buffer down-weighting + inverse-external-depth waterfilling.
+ * Returns a Map<binId, weight> normalized so all weights sum to 1.
+ */
+export function computeWaterfillWeights(market, lowerBinId, upperBinId, allocSol = 1.0, opts = {}) {
+  const lo = Math.trunc(Number(lowerBinId));
+  const hi = Math.trunc(Number(upperBinId));
+  const out = new Map();
+  if (!Number.isInteger(lo) || !Number.isInteger(hi) || hi < lo) {
+    return out;
+  }
+
+  const nBins = hi - lo + 1;
+  const bottomBufferFrac = opts.bottomBufferFrac != null && Number.isFinite(Number(opts.bottomBufferFrac))
+    ? Math.max(0, Math.min(0.9, Number(opts.bottomBufferFrac)))
+    : 0.22;
+  const bottomWeight = opts.bottomWeight != null && Number.isFinite(Number(opts.bottomWeight))
+    ? Math.max(0, Number(opts.bottomWeight))
+    : 0;
+  const bufferCount = nBins >= 5
+    ? Math.min(nBins - 1, Math.max(1, Math.floor(nBins * bottomBufferFrac)))
+    : 0;
+
+  const bufferIds = [];
+  const midIds = [];
+  for (let id = lo; id <= hi; id++) {
+    if (id - lo < bufferCount) bufferIds.push(id);
+    else midIds.push(id);
+  }
+
+  const extDepths = midIds.map(id => {
+    const b = market?.binMap?.get?.(id);
+    if (!b || b.synthetic === true) return 0;
+    if (Number.isFinite(b.valueInQuote)) return Math.max(0, b.valueInQuote);
+    return Math.max(0, (Number(b.yHuman) || 0) + (Number(b.xHuman) || 0) * (Number(b.price) || Number(market?.activePrice) || 0));
+  });
+
+  const targetAlloc = Math.max(0.05, Number(allocSol) || 1.0);
+  const maxShare = Number(opts.maxBinSharePct);
+  const capFrac = Number.isFinite(maxShare) && maxShare > 0 && maxShare < 100
+    ? Math.min(0.95, (maxShare * 0.98) / 100)
+    : null;
+  const capScale = capFrac != null ? capFrac / (1 - capFrac) : null;
+  const caps = extDepths.map(l => (capScale != null ? (l > 0 ? l * capScale : 0) : Infinity));
+
+  const totalCap = capScale != null ? caps.reduce((s, c) => s + c, 0) : Infinity;
+  const waterTarget = Number.isFinite(totalCap) ? Math.min(targetAlloc, totalCap) : targetAlloc;
+
+  let midRaw = new Array(midIds.length).fill(0);
+  if (midIds.length > 0 && waterTarget > 1e-12) {
+    let loLam = Math.min(...extDepths);
+    let hiLam = Math.max(...extDepths) + targetAlloc + 1;
+    for (let it = 0; it < 64; it++) {
+      const midLam = 0.5 * (loLam + hiLam);
+      let s = 0;
+      for (let j = 0; j < midIds.length; j++) {
+        s += Math.min(caps[j], Math.max(0, midLam - extDepths[j]));
+      }
+      if (s < waterTarget) loLam = midLam;
+      else hiLam = midLam;
+    }
+    midRaw = midIds.map((_, j) => Math.min(caps[j], Math.max(0, hiLam - extDepths[j])));
+  }
+
+  let midSum = midRaw.reduce((s, w) => s + w, 0);
+  if (!(midSum > 1e-12)) {
+    midRaw = extDepths.map(l => 1 / (l + 0.05));
+    midSum = midRaw.reduce((s, w) => s + w, 0);
+  }
+  const midNorm = midRaw.map(w => (midSum > 1e-12 ? w / midSum : 1 / Math.max(1, midIds.length)));
+
+  const rawById = new Map();
+  const bufVal = bottomWeight > 0 && midIds.length > 0 ? bottomWeight / midIds.length : 0;
+  for (const id of bufferIds) rawById.set(id, bufVal);
+  for (let j = 0; j < midIds.length; j++) rawById.set(midIds[j], midNorm[j]);
+
+  let grandSum = 0;
+  for (const v of rawById.values()) grandSum += v;
+  for (let id = lo; id <= hi; id++) {
+    const v = rawById.get(id) ?? 0;
+    out.set(id, grandSum > 1e-12 ? v / grandSum : 1 / nBins);
+  }
+  return out;
+}
+
+/**
+ * Compute EV- and external-depth-scaled pure-SOL position size within [minSolPerPosition, maxSolPerPosition].
+ */
+export function computeDynamicPositionSizeSol({
+  ev,
+  market,
+  binCount,
+  availSol,
+  minSolPerPosition = 0.5,
+  maxSolPerPosition = 2.0,
+  maxBinCrowdingPct = 18,
+  baseEvDailyPct = 2.0,
+  maxEvDailyPct = 12.0
+} = {}) {
+  const minSol = Math.max(0.05, Number(minSolPerPosition) || 0.5);
+  const maxSol = Math.max(minSol, Number(maxSolPerPosition) || 2.0);
+  const avail = Math.max(0, Number(availSol) || 0);
+  const evPct = Number(ev?.netEvDailyPct) || 0;
+  const baseEv = Number.isFinite(Number(baseEvDailyPct)) ? Number(baseEvDailyPct) : 2.0;
+  const maxEv = Math.max(baseEv + 0.01, Number.isFinite(Number(maxEvDailyPct)) ? Number(maxEvDailyPct) : 12.0);
+
+  const t = Math.max(0, Math.min(1, (evPct - baseEv) / (maxEv - baseEv)));
+  const desiredSol = Number((minSol + t * (maxSol - minSol)).toFixed(6));
+
+  const crowdPct = Math.max(1, Math.min(95, Number(maxBinCrowdingPct) || 18));
+  const capRatio = (crowdPct / 100) / (1 - crowdPct / 100);
+  const extBand = measurePureSolBidExternalLiquiditySol(market, binCount);
+  const extBandCapSol = (extBand.observedBins > 0 && extBand.totalSol > 0)
+    ? extBand.totalSol * capRatio
+    : maxSol;
+
+  const rawCap = Math.min(avail, extBandCapSol, desiredSol, maxSol);
+  const cappedByCrowding = extBandCapSol < Math.min(avail, desiredSol, maxSol) - 1e-9;
+  const approvedSol = rawCap >= minSol ? Number(rawCap.toFixed(6)) : 0;
+  return {
+    approvedSol,
+    cappedByCrowding,
+    desiredSol,
+    extBandCapSol: Number(extBandCapSol.toFixed(6))
   };
 }
 
@@ -1029,6 +1170,13 @@ export function evaluateEntryDecision({
   const lowerBinId = market.activeId - binCount;
   const upperBinId = market.activeId - 1;
   const amountYRaw = humanToRaw(netSol, 9).toString();
+  const useWaterfill = cfg.binWeightMode === 'WATERFILL';
+  const customBinWeights = useWaterfill
+    ? Object.fromEntries(computeWaterfillWeights(market, lowerBinId, upperBinId, netSol, {
+      ...(cfg.waterfillConfig && typeof cfg.waterfillConfig === 'object' ? cfg.waterfillConfig : {}),
+      maxBinSharePct: cfg.maxBinSharePct
+    }))
+    : null;
 
   return {
     signal: DECISION_SIGNALS.OPEN_PURE_SOL_BID,
@@ -1043,7 +1191,8 @@ export function evaluateEntryDecision({
       symbolX: screen.symbolX,
       assetTier: screen.assetTier,
       strategyType: 'SPOT_PURE_SOL_BID',
-      shape: 'spot',
+      shape: useWaterfill ? 'waterfill' : 'spot',
+      ...(customBinWeights ? {customBinWeights} : {}),
       side: 'BID_ONLY',
       singleSidedSol: true,
       autoBalance: false,
@@ -1187,15 +1336,54 @@ export function evaluatePositionDecision({
     };
   }
 
+  // 4b. Optional soft bottom early-exit when Token X principal share is elevated under toxic flow or downtrend
+  const posPrincipalSol = amountY + principalXValSol;
+  const tokenXShare = posPrincipalSol > 0
+    ? principalXValSol / posPrincipalSol
+    : (markSol > 0 ? totalXValSol / markSol : 0);
+  summary.tokenXShare = tokenXShare;
+  const softShare = Number(cfg.softBottomExitTokenShare);
+  if (Number.isFinite(softShare) && softShare > 0 && tokenXShare >= softShare) {
+    const markoutThresh = cfg.softBottomExitMarkoutBps != null && Number.isFinite(Number(cfg.softBottomExitMarkoutBps))
+      ? Number(cfg.softBottomExitMarkoutBps)
+      : -20;
+    const netTrendThresh = cfg.softBottomExitNetTrend != null && Number.isFinite(Number(cfg.softBottomExitNetTrend))
+      ? Number(cfg.softBottomExitNetTrend)
+      : -0.015;
+    const effThresh = cfg.softBottomExitEfficiency != null && Number.isFinite(Number(cfg.softBottomExitEfficiency))
+      ? Number(cfg.softBottomExitEfficiency)
+      : 0.30;
+    const markoutTriggered = toxicFlow?.bidMarkoutBps != null &&
+      Number.isFinite(Number(toxicFlow.bidMarkoutBps)) &&
+      Number(toxicFlow.bidMarkoutBps) < markoutThresh;
+    const trendTriggered = Boolean(feat?.downtrendBlocked) || Boolean(
+      feat?.ready &&
+      Number(feat.netTrend) <= netTrendThresh &&
+      Number(feat.efficiency) >= effThresh
+    );
+    if (toxicFlow?.toxicBid || markoutTriggered || trendTriggered) {
+      return {
+        signal: DECISION_SIGNALS.STOP_LOSS_BREAKDOWN,
+        urgency: 'IMMEDIATE',
+        trigger: 'SOFT_BOTTOM_EARLY_EXIT',
+        reason: `Soft bottom early-exit: Token X principal share ${(tokenXShare * 100).toFixed(1)}% >= ${(softShare * 100).toFixed(0)}% with adverse flow/trend`,
+        positionSummary: summary,
+        features: feat,
+        toxicFlow: toxicFlow ?? null
+      };
+    }
+  }
+
   // 5. Bounce profit harvest: price bounced strictly above upperBinId AND position is 100% pure SOL
   //    AND earned meaningful fees covering round-trip gas/friction (never churn on zero-fee range touches).
   const binsAboveUpper = market.activeId - position.upperBinId;
+  const minBounceBins = Math.max(1, Math.trunc(Number(cfg.minBounceBins) || 1));
   const harvestFeeBps = Math.max(0, Number(cfg.minHarvestFeeBps) || 0);
   const harvestBaseSol = Number.isFinite(allocatedSol) && allocatedSol > 0 ? allocatedSol : markSol;
   const minHarvestFeeSol = Math.max(Number(cfg.minHarvestFeeSol) || 0, harvestBaseSol * harvestFeeBps / 10000);
   summary.minHarvestFeeSol = minHarvestFeeSol;
   const earnedMeaningfulFee = feeSol >= minHarvestFeeSol;
-  if (binsAboveUpper >= 1 && isPureSol && earnedMeaningfulFee) {
+  if (binsAboveUpper >= minBounceBins && isPureSol && earnedMeaningfulFee) {
     return {
       signal: DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL,
       urgency: 'NORMAL',
@@ -1208,7 +1396,10 @@ export function evaluatePositionDecision({
   }
 
   const posBinCount = Math.max(1, (Number(position.upperBinId) - Number(position.lowerBinId) + 1) || 1);
-  const minDriftBins = Math.max(cfg.maxUpwardDriftBins, Math.ceil(posBinCount * 0.5));
+  const driftRatio = cfg.upwardDriftMinBinsRatio != null && Number.isFinite(Number(cfg.upwardDriftMinBinsRatio))
+    ? Math.max(0, Number(cfg.upwardDriftMinBinsRatio))
+    : 0.5;
+  const minDriftBins = Math.max(cfg.maxUpwardDriftBins, Math.ceil(posBinCount * driftRatio));
   const binStepNum = Number(market.binStep ?? position.binStep) || 0;
   const upwardDriftPct = binStepNum > 0 ? (binsAboveUpper * binStepNum) / 10000 : Infinity;
   const minDriftPct = Math.max(0, Number(cfg.maxUpwardDriftPct) || 0);

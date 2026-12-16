@@ -3495,3 +3495,525 @@ test('Exit ledger records feeXSol/feeYSol/swapCostSol and in-range time tracked 
     await rm(dir, {recursive: true, force: true});
   }
 });
+
+test('Regression: SET_MODE DRY_RUN warns on unmanaged live positions, swapCostSol is signed, and stale entry-meta is pruned while preserving knownPoolByMint', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dlmm-daemon-review-fixes-'));
+  try {
+    const kp = Keypair.generate();
+    const wallet = kp.publicKey.toBase58();
+    const pool = makePubkey(0xd1).toBase58();
+    const mint = makePubkey(0xd2).toBase58();
+    const stalePool = makePubkey(0xd3).toBase58();
+    const staleMint = makePubkey(0xd4).toBase58();
+    const activePosAddr = makePubkey(0xd5).toBase58();
+    const stalePosAddr = makePubkey(0xd6).toBase58();
+    const freshPosAddr = makePubkey(0xd7).toBase58();
+    let nowMs = 1_797_700_000_000;
+    const logs = [];
+    const tgMsgs = [];
+
+    const activePos = {
+      ...makeActivePosition({
+        pool,
+        mintX: mint,
+        lowerBinId: 200,
+        upperBinId: 211,
+        activeId: 205,
+        amountX: 100,
+        amountXRaw: '100000000',
+        amountY: 0,
+        amountYRaw: '0',
+        feeX: 0,
+        feeXRaw: '0',
+        feeY: 0,
+        feeYRaw: '0'
+      }),
+      address: activePosAddr,
+      allocatedSol: 1.0
+    };
+
+    const daemon = createLiveDaemon({
+      walletKeypair: kp,
+      dataDir: dir,
+      dryRun: false,
+      liveTradingArmed: true,
+      nowFn: () => nowMs,
+      sleep: async () => {},
+      txFetchRetryDelayMs: 1,
+      wsSubscriber: createMockWsSubscriber(),
+      rpcCall: async () => null,
+      onLog: (lvl, msg) => logs.push(`[${lvl}] ${msg}`),
+      reconciler: {
+        fetchWalletSpendableSol: async () => ({slot: 900000, nativeSolLamports: 4_000_000_000n, nativeSol: 4.0, wsolLamports: 0n, wsolSol: 0, spendableLiquidSol: 4.0}),
+        reconcileWallet: async () => ({
+          ...makeSnapshot({wallet, slot: 900001, totalNavSol: 5.0, nativeSol: 4.0, positions: [activePos]}),
+          spendableLiquidSol: 4.0
+        })
+      },
+      txExecutor: {
+        canBroadcast: true,
+        executeClosePosition: async () => ({status: 'CONFIRMED', broadcasted: true, signature: 'sig-signed-slip', slot: 900005, priorityMicroLamports: 25000})
+      },
+      liquidator: {
+        // Post-close ATA has 100 Token X (decimals=6); at activePrice ~0.0014887, expectedXSol ~0.1489; Jupiter fills at 0.16 SOL (rebound -> negative swapCostSol)
+        getAtaBalanceRaw: async () => ({known: true, exists: true, amountRaw: 100_000_000n}),
+        liquidateTokenToSol: async () => ({status: 'CONFIRMED', broadcasted: true, totalOutSol: 0.16, maxConfirmedSlot: 900006, chunks: [{signature: 'sig-jup-1'}], ataCloseResult: {status: 'CONFIRMED', expectedRentRefundSol: 0.00203928, batches: []}}),
+        closeEmptyAtas: async () => ({status: 'NOOP', closedCount: 0, expectedRentRefundSol: 0})
+      },
+      policyEngine: {
+        evaluatePool: ({market}) => (market.activeId < 200
+          ? {signal: DECISION_SIGNALS.STOP_LOSS_BREAKDOWN, trigger: 'LOWER_BOUND_BREAKDOWN'}
+          : {signal: DECISION_SIGNALS.HOLD_IN_RANGE, trigger: null})
+      },
+      telegram: {enabled: true, send: async msg => { tgMsgs.push(msg); return {sent: true}; }, getStats: () => ({enabled: true, sentCount: tgMsgs.length, errorCount: 0})}
+    });
+
+    // Seed entry-meta with 1 active position, 1 old stale closed position (>60s old), and 1 newly opened position (<60s grace)
+    daemon.entryMetaByPosition.set(activePosAddr, {pool, mintX: mint, allocatedSol: 1.0, openedAt: nowMs - 600_000});
+    daemon.entryMetaByPosition.set(stalePosAddr, {pool: stalePool, mintX: staleMint, allocatedSol: 1.0, openedAt: nowMs - 600_000});
+    daemon.entryMetaByPosition.set(freshPosAddr, {pool: stalePool, mintX: staleMint, allocatedSol: 1.0, openedAt: nowMs - 10_000});
+
+    // 1. Heartbeat cycle 1 (includeV1Positions=true) prunes stalePosAddr while keeping activePosAddr & freshPosAddr, and preserves staleMint -> stalePool
+    const hb1 = await daemon.runHeartbeatCycle();
+    assert.equal(hb1.ok, true);
+    assert.equal(daemon.entryMetaByPosition.has(stalePosAddr), false, 'stale closed entry-meta must be pruned');
+    assert.equal(daemon.entryMetaByPosition.has(activePosAddr), true, 'active on-chain position entry-meta must stay');
+    assert.equal(daemon.entryMetaByPosition.has(freshPosAddr), true, 'freshly opened entry-meta within grace window must stay');
+    const persistedMeta = JSON.parse(await readFile(join(dir, 'entry-meta.json'), 'utf8'));
+    assert.equal(persistedMeta.knownPoolByMint[staleMint], stalePool, 'pruning entry-meta must preserve knownPoolByMint');
+
+    // 2. Breakdown exit where Jupiter gets a better fill than trigger activePrice -> signed negative swapCostSol (not clamped to 0)
+    await daemon.handleWsLbPairUpdate({pool, data: await encodeLbPairBytes({activeId: 195, binStep: 20, mintX: new PublicKey(mint)}), slot: 900004});
+    const rows = (await readFile(join(dir, 'realized-ledger.jsonl'), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+    const exitRow = rows.find(r => r.event === DECISION_SIGNALS.STOP_LOSS_BREAKDOWN);
+    assert.ok(exitRow, 'breakdown exit recorded');
+    assert.ok(exitRow.slippageBps < 0, `expected negative slippageBps on rebound, got ${exitRow.slippageBps}`);
+    assert.ok(exitRow.swapCostSol < 0, `expected signed negative swapCostSol on rebound, got ${exitRow.swapCostSol}`);
+
+    // 3. SET_MODE DRY_RUN from LIVE with an active real position must log WARN and alert Telegram
+    daemon.activePositionsByPool.set(pool, [activePos]);
+    const dryRes = await daemon.handleControlCommand({id: 'dry-warn-1', cmd: 'SET_MODE', payload: {mode: 'DRY_RUN'}});
+    assert.equal(dryRes.ok, true);
+    assert.equal(dryRes.mode, 'DRY_RUN');
+    assert.ok(logs.some(l => l.includes('[WARN]') && l.includes('SET_MODE DRY_RUN') && l.includes('NON-ARMED mode')), 'SET_MODE DRY_RUN must log unmanaged position warning');
+    assert.ok(tgMsgs.some(m => m.includes('SET_MODE DRY_RUN') && m.includes('NON-ARMED mode')), 'SET_MODE DRY_RUN must alert Telegram');
+
+    await daemon.stop();
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('Optional high-utilization daemon flags: excludeCooldownBeforeSlice, maxCandidatesWhenActive, keepWarmDuringCooldown, and dynamicSizingConfig', async () => {
+  const dirDefault = await mkdtemp(join(tmpdir(), 'dlmm-daemon-opt-def-'));
+  const dirOpt = await mkdtemp(join(tmpdir(), 'dlmm-daemon-opt-on-'));
+  try {
+    const kp = Keypair.generate();
+    const wallet = kp.publicKey.toBase58();
+    const silentTg = {enabled: false, send: async () => ({sent: false}), getStats: () => ({enabled: false, sentCount: 0, errorCount: 0})};
+
+    // 4 valid MEME_VETERAN candidates sorted by fees24h/tvl descending
+    const makeApiPool = (seed, fees24h) => ({
+      address: makePubkey(seed).toBase58(),
+      token_x: {address: makePubkey(seed + 0x20).toBase58(), symbol: `T${seed}`, decimals: 6, holders: 20000, market_cap: 20e6},
+      token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+      tvl: 160000,
+      volume: {'24h': 1000000},
+      fees: {'24h': fees24h},
+      bin_step: 20,
+      base_fee_pct: 0.20,
+      current_price: 0.001
+    });
+    const apiPools = [
+      makeApiPool(0xe1, 5000),
+      makeApiPool(0xe2, 4000),
+      makeApiPool(0xe3, 3000),
+      makeApiPool(0xe4, 2000)
+    ];
+    const pool1 = apiPools[0].address;
+    const mint1 = apiPools[0].token_x.address;
+    const pool2 = apiPools[1].address;
+    const pool3 = apiPools[2].address;
+    const pool4 = apiPools[3].address;
+
+    const makeSnapForMarket = (pool, mintX, binDepthSol = 10) => {
+      const binMap = new Map();
+      for (let off = -15; off <= 15; off++) {
+        const binId = 100 + off;
+        const pq = K.qPrice(binId, 20n);
+        const price = q64ToHumanPrice(pq.toString(), 6, 9);
+        const yH = binId <= 100 ? binDepthSol : 0;
+        const xH = binId >= 100 ? binDepthSol / price : 0;
+        const ay = BigInt(Math.round(yH * 1e9));
+        const ax = BigInt(Math.round(xH * 1e6));
+        binMap.set(binId, {
+          binId,
+          priceQ64Raw: pq.toString(),
+          price,
+          amountXRaw: ax.toString(),
+          amountYRaw: ay.toString(),
+          xHuman: xH,
+          yHuman: yH,
+          valueInQuote: yH + xH * price,
+          liquiditySupplyRaw: (ay * K.Q + ax * pq).toString(),
+          feeXPerTokenRaw: '0',
+          feeYPerTokenRaw: '0'
+        });
+      }
+      return {
+        pool,
+        slot: 950000,
+        receivedAt: 1_800_000_000_000,
+        mintX,
+        mintY: WSOL_MINT,
+        vaultX: makePubkey(0xf1).toBase58(),
+        vaultY: makePubkey(0xf2).toBase58(),
+        decimalsX: 6,
+        decimalsY: 9,
+        binStep: 20,
+        activeId: 100,
+        activePrice: binMap.get(100).price,
+        feeParams: {baseFeeBps: 20, variableFeeBps: 0, totalFeeBps: 20, protocolShare: 500},
+        totalPoolX: 1000,
+        totalPoolY: 200,
+        exitDepthQuote: 50,
+        binMap
+      };
+    };
+
+    // 1. Default behavior: excludeCooldownBeforeSlice=false, maxCandidatesWhenActive=4
+    const activePos1 = makeActivePosition({pool: pool1, mintX: mint1, lowerBinId: 88, upperBinId: 99, activeId: 100, feeY: 0});
+    const probedDefault = [];
+    const daemonDef = createLiveDaemon({
+      walletPubkey: wallet,
+      dataDir: dirDefault,
+      dryRun: true,
+      enableDefaultCandidateScanner: true,
+      maxCandidatesWhenIdle: 2,
+      fetcher: async () => new Response(JSON.stringify({data: apiPools}), {status: 200}),
+      fetchMarket: async p => {
+        probedDefault.push(p);
+        return makeSnapForMarket(p, makePubkey(0xf9).toBase58());
+      },
+      reconciler: {
+        reconcileWallet: async () => makeSnapshot({wallet, totalNavSol: 5.0, spendableLiquidSol: 4.0, positions: [activePos1]})
+      },
+      txExecutor: {canBroadcast: false, executeOpenPureSolBid: async () => ({status: 'DRY_RUN_SIMULATED'})},
+      liquidator: {liquidateTokenToSol: async () => ({status: 'NOOP'}), closeEmptyAtas: async () => ({status: 'NOOP'})},
+      wsSubscriber: createMockWsSubscriber(),
+      telegram: silentTg
+    });
+    const hbDef = await daemonDef.runHeartbeatCycle();
+    assert.equal(hbDef.ok, true);
+    // Default maxCandidatesWhenActive is 4, and active pool1 was NOT excluded before slice (so topCandidates includes pool1)
+    assert.equal(hbDef.candidateFunnel.topCandidates[0].pool, pool1);
+    await daemonDef.stop();
+
+    // 2. With excludeCooldownBeforeSlice=true & maxCandidatesWhenActive=2, pool1 (active) is excluded BEFORE slice so pool2 & pool3 are probed
+    const probedOpt = [];
+    const openedSizes = [];
+    let nowMs = 1_800_000_000_000;
+    const daemonOpt = createLiveDaemon({
+      walletKeypair: kp,
+      dataDir: dirOpt,
+      dryRun: false,
+      liveTradingArmed: true,
+      nowFn: () => nowMs,
+      sleep: async () => {},
+      txFetchRetryDelayMs: 1,
+      enableDefaultCandidateScanner: true,
+      maxCandidatesWhenIdle: 2,
+      maxCandidatesWhenActive: 2,
+      excludeCooldownBeforeSlice: true,
+      keepWarmDuringCooldown: true,
+      riskConfig: {maxSolPerPosition: 2.0, maxTotalDeploySol: 4.5, maxConcurrentPositions: 4},
+      dynamicSizingConfig: {enabled: true, minSolPerPosition: 0.5, maxSolPerPosition: 2.0, maxBinCrowdingPct: 18},
+      fetcher: async () => new Response(JSON.stringify({data: apiPools}), {status: 200}),
+      fetchMarket: async (p, cand) => {
+        probedOpt.push(p);
+        return {...makeSnapForMarket(p, cand?.mintX || makePubkey(0xf8).toBase58()), receivedAt: nowMs};
+      },
+      reconciler: {
+        fetchWalletSpendableSol: async () => ({slot: 950000, nativeSolLamports: 4_500_000_000n, nativeSol: 4.5, wsolLamports: 0n, wsolSol: 0, spendableLiquidSol: 4.5}),
+        reconcileWallet: async () => makeSnapshot({wallet, slot: 950000, totalNavSol: 5.5, spendableLiquidSol: 4.5, positions: [activePos1]})
+      },
+      txExecutor: {
+        canBroadcast: true,
+        executeOpenPureSolBid: async ({plan}) => {
+          openedSizes.push({pool: plan.pool, amountYSol: plan.amountYSol, amountX: plan.amountX, perpHedgeAllowed: plan.perpHedgeAllowed});
+          return {status: 'CONFIRMED', broadcasted: true, positionPubkey: makePubkey(0xfa).toBase58(), signature: 'sig-dyn-open', slot: 950001, priorityMicroLamports: 25000};
+        },
+        executeClosePosition: async () => ({status: 'CONFIRMED', broadcasted: true, signature: 'sig-sl-warm', slot: 950002, priorityMicroLamports: 25000})
+      },
+      liquidator: {
+        getAtaBalanceRaw: async () => ({known: true, exists: true, amountRaw: 100_000_000n}),
+        liquidateTokenToSol: async () => ({status: 'CONFIRMED', broadcasted: true, totalOutSol: 0.90, maxConfirmedSlot: 950003, chunks: [{signature: 'sig-j'}], ataCloseResult: {status: 'NOOP', batches: []}}),
+        closeEmptyAtas: async () => ({status: 'NOOP', closedCount: 0, expectedRentRefundSol: 0})
+      },
+      policyEngine: {
+        observeMarket: m => {
+          return {features: {sampleCount: 5, ready: false, vr4: 0.6, efficiency: 0.2}, toxicFlow: {bidMarkoutBps: null}};
+        },
+        evaluatePool: ({market, position, allocSol}) => {
+          if (position) return {signal: DECISION_SIGNALS.HOLD_IN_RANGE, trigger: null};
+          return {
+            signal: DECISION_SIGNALS.OPEN_PURE_SOL_BID,
+            admitted: true,
+            assetTier: 'MEME_VETERAN',
+            features: {sampleCount: 12, ready: true, vr4: 0.55, efficiency: 0.2},
+            ev: {netEvDailyPct: 12.5},
+            plan: {
+              pool: market.pool, mintX: market.mintX, mintY: WSOL_MINT, symbolX: 'T',
+              shape: 'spot', amountX: 0, amountXRaw: '0', amountYSol: allocSol,
+              amountYRaw: String(Math.round(allocSol * 1e9)),
+              lowerBinId: 90, upperBinId: 99, binCount: 10, perpHedgeAllowed: false
+            }
+          };
+        }
+      },
+      wsSubscriber: createMockWsSubscriber(),
+      telegram: silentTg
+    });
+
+    const hbOpt = await daemonOpt.runHeartbeatCycle();
+    assert.equal(hbOpt.ok, true);
+    // pool1 excluded before slice(0, 2) -> pool2 and pool3 selected!
+    assert.equal(hbOpt.candidateFunnel.topCandidates.some(r => r.pool === pool1), false);
+    assert.ok(hbOpt.candidateFunnel.topCandidates.some(r => r.pool === pool2));
+    assert.ok(hbOpt.candidateFunnel.topCandidates.some(r => r.pool === pool3));
+    // Dynamic sizing opened at max 2.0 SOL (pure SOL, no perps)
+    assert.equal(openedSizes.length, 2);
+    assert.equal(openedSizes[0].amountYSol, 2.0);
+    assert.equal(openedSizes[0].amountX, 0);
+    assert.equal(openedSizes[0].perpHedgeAllowed, false);
+
+    // 3. Test keepWarmDuringCooldown: trigger GLOBAL_BREAKDOWN_PAUSE via 2 SL cooldowns on direct fetchCandidates,
+    //    verify observeMarket is called during pause without opening!
+    await daemonOpt.stop();
+
+    const dirWarm = await mkdtemp(join(tmpdir(), 'dlmm-daemon-warm-'));
+    try {
+      let observeCalls = 0;
+      let warmOpenCalls = 0;
+      let warmNow = 1_800_100_000_000;
+      const poolW1 = makePubkey(0xe5).toBase58();
+      const mintW1 = makePubkey(0xe6).toBase58();
+      const poolW2 = makePubkey(0xe7).toBase58();
+      const mintW2 = makePubkey(0xe8).toBase58();
+      const poolW3 = makePubkey(0xe9).toBase58();
+      const mintW3 = makePubkey(0xea).toBase58();
+      const posW1 = {...makeActivePosition({pool: poolW1, mintX: mintW1, lowerBinId: 100, upperBinId: 111, activeId: 105, amountX: 100, amountXRaw: '100000000', amountY: 0, amountYRaw: '0'}), allocatedSol: 1.0};
+      const posW2 = {...makeActivePosition({pool: poolW2, mintX: mintW2, lowerBinId: 100, upperBinId: 111, activeId: 105, amountX: 100, amountXRaw: '100000000', amountY: 0, amountYRaw: '0'}), allocatedSol: 1.0};
+
+      const dWarm = createLiveDaemon({
+        walletKeypair: kp,
+        dataDir: dirWarm,
+        dryRun: false,
+        liveTradingArmed: true,
+        nowFn: () => warmNow,
+        sleep: async () => {},
+        txFetchRetryDelayMs: 1,
+        keepWarmDuringCooldown: true,
+        fetchCandidates: async () => [{pool: poolW3, mintX: mintW3, symbolX: 'W3', assetTier: 'MEME_VETERAN'}],
+        fetchMarket: async p => ({...makeSnapForMarket(p, mintW3), receivedAt: warmNow}),
+        reconciler: {
+          fetchWalletSpendableSol: async () => ({slot: 960000, nativeSolLamports: 4_000_000_000n, nativeSol: 4.0, wsolLamports: 0n, wsolSol: 0, spendableLiquidSol: 4.0}),
+          reconcileWallet: async () => makeSnapshot({wallet, slot: 960000, totalNavSol: 5.0, spendableLiquidSol: 4.0, positions: []})
+        },
+        txExecutor: {
+          canBroadcast: true,
+          executeOpenPureSolBid: async () => { warmOpenCalls++; return {status: 'CONFIRMED', broadcasted: true}; },
+          executeClosePosition: async () => ({status: 'CONFIRMED', broadcasted: true, signature: 'sig-w-sl', slot: 960001, priorityMicroLamports: 25000})
+        },
+        liquidator: {
+          getAtaBalanceRaw: async () => ({known: true, exists: true, amountRaw: 100_000_000n}),
+          liquidateTokenToSol: async () => ({status: 'CONFIRMED', broadcasted: true, totalOutSol: 0.90, maxConfirmedSlot: 960002, chunks: [{signature: 'sig-wj'}], ataCloseResult: {status: 'NOOP', batches: []}}),
+          closeEmptyAtas: async () => ({status: 'NOOP', closedCount: 0, expectedRentRefundSol: 0})
+        },
+        policyEngine: {
+          observeMarket: () => {
+            observeCalls++;
+            return {features: {sampleCount: observeCalls, ready: false, vr4: 0.6, efficiency: 0.2}, toxicFlow: {bidMarkoutBps: null}};
+          },
+          evaluatePool: ({market, position}) => (position
+            ? (market.activeId < 100 ? {signal: DECISION_SIGNALS.STOP_LOSS_BREAKDOWN, trigger: 'LOWER_BOUND_BREAKDOWN'} : {signal: DECISION_SIGNALS.HOLD_IN_RANGE})
+            : {signal: DECISION_SIGNALS.NO_LP})
+        },
+        wsSubscriber: createMockWsSubscriber(),
+        telegram: silentTg
+      });
+
+      dWarm.activePositionsByPool.set(poolW1, [posW1]);
+      await dWarm.handleWsLbPairUpdate({pool: poolW1, data: await encodeLbPairBytes({activeId: 99, binStep: 20, mintX: new PublicKey(mintW1)}), slot: 960001});
+      dWarm.activePositionsByPool.set(poolW2, [posW2]);
+      await dWarm.handleWsLbPairUpdate({pool: poolW2, data: await encodeLbPairBytes({activeId: 99, binStep: 20, mintX: new PublicKey(mintW2)}), slot: 960002});
+
+      const hbWarm = await dWarm.runHeartbeatCycle();
+      assert.equal(hbWarm.ok, true);
+      assert.equal(observeCalls, 3, 'keepWarmDuringCooldown must call policy.observeMarket for GLOBAL_BREAKDOWN_PAUSE candidate and cooled-down pools');
+      assert.equal(warmOpenCalls, 0, 'keepWarmDuringCooldown must NOT open positions during GLOBAL_BREAKDOWN_PAUSE');
+      assert.equal(hbWarm.candidateFunnel.topCandidates[0].rejectCode, 'GLOBAL_BREAKDOWN_PAUSE');
+      assert.equal(hbWarm.candidateFunnel.topCandidates[0].samples, 1);
+
+      await dWarm.stop();
+    } finally {
+      await rm(dirWarm, {recursive: true, force: true});
+    }
+  } finally {
+    await rm(dirDefault, {recursive: true, force: true});
+    await rm(dirOpt, {recursive: true, force: true});
+  }
+});
+
+test('R1 Carbon fixes: excludeCooldownBeforeSlice + keepWarmDuringCooldown warms POOL_STOP_LOSS_COOLDOWN pools, fetcher allows cap up to 50, and bounce post-close liquidation aligns slippageBps & swapCostSol', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dlmm-daemon-r1-fixes-'));
+  try {
+    const kp = Keypair.generate();
+    const wallet = kp.publicKey.toBase58();
+    const silentTg = {enabled: false, send: async () => ({sent: false}), getStats: () => ({enabled: false, sentCount: 0, errorCount: 0})};
+
+    // 1. createDefaultMeteoraCandidateFetcher allows maxCandidates up to 50 (e.g. 24)
+    const manyPools = Array.from({length: 30}, (_, i) => ({
+      address: makePubkey(i + 1).toBase58(),
+      token_x: {address: makePubkey(i + 51).toBase58(), symbol: `M${i}`, decimals: 6, holders: 20000, market_cap: 20e6},
+      token_y: {address: WSOL_MINT, symbol: 'SOL', decimals: 9},
+      tvl: 160000,
+      volume: {'24h': 1000000},
+      fees: {'24h': 3000 - i * 10},
+      bin_step: 20,
+      base_fee_pct: 0.20,
+      current_price: 0.001
+    }));
+    const fetcher24 = createDefaultMeteoraCandidateFetcher({
+      fetcher: async () => new Response(JSON.stringify({data: manyPools}), {status: 200}),
+      maxCandidates: 24
+    });
+    const res24 = await fetcher24();
+    assert.equal(res24.length, 24, 'createDefaultMeteoraCandidateFetcher must allow cap up to 50 (not clamped at 12)');
+
+    // 2. excludeCooldownBeforeSlice: true + keepWarmDuringCooldown: true on POOL_STOP_LOSS_COOLDOWN:
+    //    Pool1 enters POOL_STOP_LOSS_COOLDOWN; with maxCandidatesWhenIdle=1, Pool1 is excluded before slice
+    //    so Pool2 gets opened AND Pool1 still receives policy.observeMarket warmup without opening!
+    const pool1 = manyPools[0].address;
+    const mint1 = manyPools[0].token_x.address;
+    const pool2 = manyPools[1].address;
+    const mint2 = manyPools[1].token_x.address;
+    let nowMs = 1_800_200_000_000;
+    const observedPools = [];
+    const openedPools = [];
+
+    const makeMkt = (pool, mintX) => ({
+      pool,
+      slot: 970000,
+      receivedAt: nowMs,
+      mintX,
+      mintY: WSOL_MINT,
+      vaultX: makePubkey(0xf3).toBase58(),
+      vaultY: makePubkey(0xf4).toBase58(),
+      decimalsX: 6,
+      decimalsY: 9,
+      binStep: 20,
+      activeId: 100,
+      activePrice: q64ToHumanPrice(K.qPrice(100, 20n).toString(), 6, 9),
+      feeParams: {baseFeeBps: 20, variableFeeBps: 0, totalFeeBps: 20, protocolShare: 500},
+      totalPoolX: 1000,
+      totalPoolY: 200,
+      exitDepthQuote: 50,
+      binMap: new Map()
+    });
+
+    const slPos1 = {
+      ...makeActivePosition({pool: pool1, mintX: mint1, lowerBinId: 100, upperBinId: 111, activeId: 105, amountX: 100, amountXRaw: '100000000', amountY: 0, amountYRaw: '0'}),
+      allocatedSol: 1.0
+    };
+
+    const daemon = createLiveDaemon({
+      walletKeypair: kp,
+      dataDir: dir,
+      dryRun: false,
+      liveTradingArmed: true,
+      nowFn: () => nowMs,
+      sleep: async () => {},
+      txFetchRetryDelayMs: 1,
+      enableDefaultCandidateScanner: true,
+      maxCandidatesWhenIdle: 1,
+      excludeCooldownBeforeSlice: true,
+      keepWarmDuringCooldown: true,
+      fetcher: async () => new Response(JSON.stringify({data: manyPools.slice(0, 2)}), {status: 200}),
+      fetchMarket: async (p, cand) => makeMkt(p, cand?.mintX || mint1),
+      reconciler: {
+        fetchWalletSpendableSol: async () => ({slot: 970000, nativeSolLamports: 4_000_000_000n, nativeSol: 4.0, wsolLamports: 0n, wsolSol: 0, spendableLiquidSol: 4.0}),
+        reconcileWallet: async () => makeSnapshot({wallet, slot: 970000, totalNavSol: 5.0, spendableLiquidSol: 4.0, positions: []})
+      },
+      txExecutor: {
+        canBroadcast: true,
+        executeOpenPureSolBid: async ({plan}) => {
+          openedPools.push(plan.pool);
+          return {status: 'CONFIRMED', broadcasted: true, positionPubkey: makePubkey(0xfb).toBase58(), signature: 'sig-open-p2', slot: 970001, priorityMicroLamports: 25000};
+        },
+        executeClosePosition: async () => ({status: 'CONFIRMED', broadcasted: true, signature: 'sig-close-r1', slot: 970002, priorityMicroLamports: 25000})
+      },
+      liquidator: {
+        getAtaBalanceRaw: async () => ({known: true, exists: true, amountRaw: 100_000_000n}),
+        liquidateTokenToSol: async () => ({status: 'CONFIRMED', broadcasted: true, totalOutSol: 0.10, maxConfirmedSlot: 970003, chunks: [{signature: 'sig-jup-r1'}], ataCloseResult: {status: 'NOOP', batches: []}}),
+        closeEmptyAtas: async () => ({status: 'NOOP', closedCount: 0, expectedRentRefundSol: 0})
+      },
+      policyEngine: {
+        observeMarket: m => {
+          observedPools.push(m.pool);
+          return {features: {sampleCount: 4, ready: false, vr4: 0.6, efficiency: 0.2}, toxicFlow: {bidMarkoutBps: null}};
+        },
+        evaluatePool: ({market, position, allocSol}) => {
+          if (position) {
+            if (market.activeId < 100) return {signal: DECISION_SIGNALS.STOP_LOSS_BREAKDOWN, trigger: 'LOWER_BOUND_BREAKDOWN'};
+            if (market.activeId > 111) return {signal: DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL, trigger: 'BOUNCE_PURE_SOL_LOCK'};
+            return {signal: DECISION_SIGNALS.HOLD_IN_RANGE};
+          }
+          return {
+            signal: DECISION_SIGNALS.OPEN_PURE_SOL_BID,
+            admitted: true,
+            assetTier: 'MEME_VETERAN',
+            features: {sampleCount: 12, ready: true, vr4: 0.55, efficiency: 0.2},
+            ev: {netEvDailyPct: 5.0},
+            plan: {
+              pool: market.pool, mintX: market.mintX, mintY: WSOL_MINT, symbolX: 'M',
+              shape: 'spot', amountX: 0, amountXRaw: '0', amountYSol: allocSol,
+              amountYRaw: String(Math.round(allocSol * 1e9)),
+              lowerBinId: 90, upperBinId: 99, binCount: 10, perpHedgeAllowed: false
+            }
+          };
+        }
+      },
+      wsSubscriber: createMockWsSubscriber(),
+      telegram: silentTg
+    });
+
+    // Put pool1 into POOL_STOP_LOSS_COOLDOWN via WS breakdown
+    daemon.activePositionsByPool.set(pool1, [slPos1]);
+    await daemon.handleWsLbPairUpdate({pool: pool1, data: await encodeLbPairBytes({activeId: 99, binStep: 20, mintX: new PublicKey(mint1)}), slot: 970001});
+    assert.deepEqual(openedPools, []);
+
+    // Heartbeat cycle: pool1 excluded before slice -> pool2 opened, AND pool1 still warmed up via observeMarket without opening
+    const hb = await daemon.runHeartbeatCycle();
+    assert.equal(hb.ok, true);
+    assert.deepEqual(openedPools, [pool2], 'uncooled pool2 must open past excluded cooled-down pool1');
+    assert.ok(observedPools.includes(pool1), 'cooled-down pool1 must still be warmed up via observeMarket');
+
+    // 3. Bounce post-close liquidation aligns slippageBps with swapCostSol (both signed & consistent)
+    const bouncePos = {
+      ...makeActivePosition({pool: pool2, mintX: mint2, lowerBinId: 100, upperBinId: 111, activeId: 112, amountX: 0, amountXRaw: '0', amountY: 1.0, amountYRaw: '1000000000', feeY: 0.002}),
+      allocatedSol: 1.0
+    };
+    daemon.activePositionsByPool.set(pool2, [bouncePos]);
+    await daemon.handleWsLbPairUpdate({pool: pool2, data: await encodeLbPairBytes({activeId: 112, binStep: 20, mintX: new PublicKey(mint2)}), slot: 970004});
+    const rows = (await readFile(join(dir, 'realized-ledger.jsonl'), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+    const bounceRow = rows.find(r => r.event === DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
+    assert.ok(bounceRow, 'bounce harvest recorded');
+    assert.ok(bounceRow.swapCostSol > 0, 'bounce post-close liquidation swapCostSol recorded');
+    assert.ok(bounceRow.slippageBps > 0, 'bounce post-close liquidation slippageBps must align with swapCostSol');
+
+    await daemon.stop();
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});

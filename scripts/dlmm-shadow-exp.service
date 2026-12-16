@@ -1,0 +1,34 @@
+[Unit]
+Description=Dynamic-DLMMIP Positive-EV Shadow Experiment Runner (read-only, zero transactions)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dlmm
+Group=dlmm
+WorkingDirectory=/opt/autoresearch-dlmm
+UMask=0077
+Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=256
+Environment=SHADOW_EXP_DATA_DIR=/opt/autoresearch-dlmm/data/shadow-exp
+Environment=EXECUTOR_DATA_DIR=/opt/autoresearch-dlmm/data/live-executor
+ExecStart=/usr/bin/node /opt/autoresearch-dlmm/research/live/executor/shadow-exp.mjs --heartbeat-ms 15000 --max-probe-pools 12
+Restart=always
+RestartSec=10
+Nice=10
+CPUWeight=50
+MemoryMax=320M
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+ReadWritePaths=/opt/autoresearch-dlmm/data/shadow-exp
+
+[Install]
+WantedBy=multi-user.target

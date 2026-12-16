@@ -6,9 +6,23 @@ import {tmpdir} from 'node:os';
 import {PublicKey} from '@solana/web3.js';
 import {IntegerKernel as K} from '../../integer.mjs';
 import {q64ToHumanPrice} from '../cockpit/simulator-core.mjs';
-import {DECISION_SIGNALS, WSOL_MINT} from './positive-ev-policy.mjs';
-import {createShadowArm, createShadowAbRunner, settlePaperPosition, liquidateXToSol, SHADOW_ARMS} from './shadow-ab.mjs';
-import {summarizeTrips} from './shadow-ab-report.mjs';
+import {
+  DECISION_SIGNALS,
+  DEFAULT_POLICY_CONFIG,
+  WSOL_MINT,
+  createPositiveEvPolicyEngine
+} from './positive-ev-policy.mjs';
+import {
+  createShadowArm,
+  createShadowAbRunner,
+  settlePaperPosition,
+  liquidateXToSol,
+  SHADOW_ARMS,
+  SHADOW_EXP_ARMS,
+  DEFAULT_PAPER_COSTS
+} from './shadow-ab.mjs';
+import {summarizeTrips, computePairedDailyDiff, tCrit95, buildReport} from './shadow-ab-report.mjs';
+import {createShadowExpRunner, SHADOW_EXP_DEFAULTS} from './shadow-exp.mjs';
 
 const pk = b => new PublicKey(Buffer.alloc(32, b)).toBase58();
 const Q = K.Q;
@@ -37,7 +51,7 @@ function mkMarket({pool = pk(0x51), mintX = pk(0x52), activeId = 1000, binStep =
     pool, mintX, mintY: WSOL_MINT, vaultX: pk(0x53), vaultY: pk(0x54), tokenProgramX: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', tokenProgramY: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
     activeId, binStep, activePrice: binMap.get(activeId).price, activePriceQ64Raw: binMap.get(activeId).priceQ64Raw,
     decimalsX, decimalsY: 9, quoteSymbol: 'SOL', poolStatus: 0, slot, receivedAt,
-    feeParams: {baseFeeBps: binStep, variableFeeBps: 0, totalFeeBps: binStep, protocolShare: 500},
+    feeParams: {baseFactor: 10000, baseFeePowerFactor: 0, variableFeeControl: 0, baseFeeBps: binStep, variableFeeBps: 0, totalFeeBps: binStep, protocolShare: 500},
     totalPoolX: totalX, totalPoolY: totalY, exitDepthQuote: extYPerBin * 10, binMap, nearbyBins
   };
 }
@@ -198,4 +212,455 @@ test('settlePaperPosition is a no-op on fees when external supply is zero and tr
   settlePaperPosition(pos, m, 500_000);
   assert.equal(pos.trackedMs, 120_000, 'gap capped at 120s');
   assert.equal(pos.inRangeMs, 120_000);
+});
+
+test('shadow-ab-report: rejects null realizedPnlSol, uses exact small-n tCrit95, and computes paired daily diff CI', () => {
+  assert.equal(tCrit95(2), 12.706);
+  assert.equal(tCrit95(4), 3.182);
+  assert.equal(tCrit95(5), 2.776);
+
+  const rowsA = [
+    {ts: '2026-12-16T08:00:00Z', event: 'HARVEST_BOUNCE_PURE_SOL', trigger: 'BOUNCE_PURE_SOL_LOCK', pool: 'p1', pair: 'A/SOL', allocatedSol: 1, realizedPnlSol: 0.005, holdDurationMs: 3_600_000},
+    {ts: '2026-12-16T10:00:00Z', event: 'STOP_LOSS_BREAKDOWN', trigger: 'LOWER_BOUND_BREAKDOWN', pool: 'p2', pair: 'B/SOL', allocatedSol: 1, realizedPnlSol: null, holdDurationMs: 3_600_000},
+    {ts: '2026-12-17T08:00:00Z', event: 'STOP_LOSS_BREAKDOWN', trigger: 'LOWER_BOUND_BREAKDOWN', pool: 'p2', pair: 'B/SOL', allocatedSol: 1, realizedPnlSol: -0.002, holdDurationMs: 3_600_000}
+  ];
+  const rowsB = [
+    {ts: '2026-12-16T08:00:00Z', event: 'HARVEST_BOUNCE_PURE_SOL', trigger: 'BOUNCE_PURE_SOL_LOCK', pool: 'p1', pair: 'A/SOL', allocatedSol: 1, realizedPnlSol: 0.001, holdDurationMs: 3_600_000},
+    {ts: '2026-12-17T08:00:00Z', event: 'STOP_LOSS_BREAKDOWN', trigger: 'LOWER_BOUND_BREAKDOWN', pool: 'p2', pair: 'B/SOL', allocatedSol: 1, realizedPnlSol: -0.008, holdDurationMs: 3_600_000}
+  ];
+
+  const sumA = summarizeTrips(rowsA);
+  assert.equal(sumA.n, 2, 'null realizedPnlSol row must be excluded rather than coerced to 0');
+  assert.equal(sumA.harvestCount, 1);
+  assert.equal(sumA.stopLossCount, 1);
+  assert.equal(sumA.harvestToStopLossRatio, 1);
+  assert.ok(Math.abs(sumA.meanBreakdownPnlSol - (-0.002)) < 1e-9);
+
+  const pd = computePairedDailyDiff(rowsA, rowsB);
+  assert.equal(pd.days, 2);
+  // Day 1 diff: +0.005 - +0.001 = +0.004; Day 2 diff: -0.002 - (-0.008) = +0.006 -> mean = +0.005
+  assert.ok(Math.abs(pd.meanDiffSol - 0.005) < 1e-9);
+  assert.ok(Array.isArray(pd.ci95DiffSol) && pd.ci95DiffSol[0] < pd.meanDiffSol && pd.ci95DiffSol[1] > pd.meanDiffSol);
+});
+
+test('runner passes positionRanges and stamps tick time after RPC I/O completes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'shadow-ab-ts-'));
+  try {
+    let now = 1_800_000_000_000;
+    const seenSpecs = [];
+    const pool = pk(0x81);
+    const marketFetcher = {
+      primePoolHint: () => {},
+      fetchBatchLiveSnapshots: async specs => {
+        seenSpecs.push(specs);
+        now += 2500; // simulate 2.5s RPC latency
+        return new Map(specs.map(s => [s.pool, mkMarket({pool: s.pool, activeId: 1000, receivedAt: now})]));
+      }
+    };
+    const runner = createShadowAbRunner({
+      dataDir: dir,
+      rpcUrl: 'http://x',
+      arms: [{name: 'T', policyConfig: {}, policyEngine: openPolicy(12)}],
+      marketFetcher,
+      candidateFetcher: async () => [{pool, symbolX: 'MEME'}],
+      nowFn: () => now
+    });
+    await runner.init();
+    await runner.tick(); // opens position
+    const openAt = runner.arms[0].positionsList()[0].openedAt;
+    assert.equal(openAt, 1_800_000_002_500, 'openedAt must reflect post-RPC clock');
+    await runner.tick(); // second tick must include positionRanges for the open position
+    assert.deepEqual(seenSpecs[1][0].positionRanges, [{lowerBinId: 988, upperBinId: 999}]);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('frozen dd90eb3 defaults & SHADOW_ARMS remain unchanged and pure-spot', () => {
+  assert.equal(DEFAULT_POLICY_CONFIG.minFeeToBinStepRatio, 1.0);
+  assert.equal(DEFAULT_POLICY_CONFIG.minBidBins, 8);
+  assert.equal(DEFAULT_POLICY_CONFIG.minHarvestFeeSol, 0.0003);
+  assert.equal(DEFAULT_POLICY_CONFIG.minHarvestFeeBps, 10);
+  assert.equal(DEFAULT_POLICY_CONFIG.maxUpwardDriftBins, 10);
+  assert.equal(DEFAULT_POLICY_CONFIG.maxUpwardDriftPct, 0.012);
+  assert.equal(DEFAULT_POLICY_CONFIG.feeCaptureCalibration, 0.75);
+  assert.equal(DEFAULT_POLICY_CONFIG.boundaryLossWidthMult, 0.70);
+  assert.equal(DEFAULT_POLICY_CONFIG.minEvMarginVeteranDaily, 0.0020);
+
+  assert.deepEqual(SHADOW_ARMS, [
+    {name: 'CONTROL_PRE_DD90EB3', policyConfig: {minFeeToBinStepRatio: 0, minHarvestFeeBps: 0, minBidBins: 4}},
+    {name: 'TREATMENT_DD90EB3', policyConfig: {}}
+  ]);
+  assert.deepEqual(DEFAULT_PAPER_COSTS, {
+    openGasSol: 0.00002,
+    closeGasSol: 0.00002,
+    swapGasSol: 0.00002,
+    extraSwapSlipBps: 15
+  });
+});
+
+function buildWarmSamples({basePrice, stepFrac = 0.0003, count = 14, startSlot = 100, startTs = 1_800_000_000_000, intervalMs = 35_000}) {
+  const samples = [];
+  for (let i = 0; i < count; i++) {
+    const sign = i % 2 === 0 ? 1 : -1;
+    const price = basePrice * (1 + sign * stepFrac);
+    samples.push({slot: startSlot + i * 70, price, tsMs: startTs + i * intervalMs});
+  }
+  return samples;
+}
+
+function mkExpPool({pool = pk(0x91), mintX = pk(0x92), activeId = 1000, binStep = 20, extYPerBin = 12, fees24h = 18000, tvl = 120_000} = {}) {
+  const m = mkMarket({pool, mintX, activeId, binStep, extYPerBin});
+  const cand = {
+    pool,
+    mintX,
+    mintY: WSOL_MINT,
+    symbolX: 'VET',
+    tvl,
+    vol24h: 1_500_000,
+    fees24h,
+    fees30m: fees24h / 48,
+    binStep,
+    baseFeePct: 0.20,
+    varFeePct: 0.05,
+    holders: 12000,
+    marketCap: 25_000_000,
+    solUsd: 180,
+    assetTier: 'MEME_VETERAN'
+  };
+  return {m, cand};
+}
+
+test('SHADOW_EXP_ARMS config, FAST_EXIT_2S_PROXY cost forwarding & WATERFILL_SHAPE bin weights', async () => {
+  const names = SHADOW_EXP_ARMS.map(a => a.name);
+  assert.deepEqual(names, [
+    'CALIBRATED_GATE',
+    'ASYMMETRIC_EXIT',
+    'WATERFILL_SHAPE',
+    'FAST_EXIT_2S_PROXY',
+    'HIGH_UTIL_POSITIVE_EV'
+  ]);
+
+  const armA = SHADOW_EXP_ARMS.find(a => a.name === 'CALIBRATED_GATE');
+  assert.equal(armA.policyConfig.minSampleIntervalMs, 30_000);
+  assert.equal(armA.policyConfig.minPriceSamples, 12);
+  assert.equal(armA.policyConfig.maxKappa1h, 1.35);
+  assert.equal(armA.policyConfig.lamBreak1h, 0.14);
+  assert.equal(armA.policyConfig.feeCaptureCalibration, 0.40);
+  assert.equal(armA.policyConfig.boundaryLossWidthMult, 0.95);
+  assert.equal(armA.policyConfig.minWidthPct, 0.03);
+  assert.equal(armA.policyConfig.minWidthSigmaMult, 2.2);
+  assert.equal(armA.policyConfig.minEvMarginVeteranDaily, 0.02);
+
+  const armD = SHADOW_EXP_ARMS.find(a => a.name === 'FAST_EXIT_2S_PROXY');
+  assert.equal(armD.costs.extraSwapSlipBps, 5);
+
+  // Compare FAST_EXIT_2S_PROXY vs ASYMMETRIC_EXIT (15 bps default slip) on identical breakdown liquidation
+  const ledBase = [];
+  const ledFast = [];
+  const armBase = createShadowArm({name: 'BASE', policyEngine: openPolicy(10), onLedger: async r => ledBase.push(r)});
+  const armFast = createShadowArm({name: 'FAST', policyEngine: openPolicy(10), costs: armD.costs, onLedger: async r => ledFast.push(r)});
+  const now = 1_800_000_000_000;
+  const mOpen = mkMarket({activeId: 1000});
+  await armBase.onMarket(mOpen, {pool: mOpen.pool, symbolX: 'VET'}, now);
+  await armFast.onMarket(mOpen, {pool: mOpen.pool, symbolX: 'VET'}, now);
+  const mDrop = mkMarket({activeId: 985});
+  await armBase.onMarket(mDrop, null, now + 30_000);
+  await armFast.onMarket(mDrop, null, now + 30_000);
+  assert.ok(ledFast[0].swapCostSol < ledBase[0].swapCostSol, '5 bps proxy slip must incur lower swapCostSol than 15 bps default');
+  assert.ok(ledFast[0].realizedPnlSol > ledBase[0].realizedPnlSol);
+
+  // CALIBRATED_GATE enforces >= 3% width floor (15 bins @ bs20), and WATERFILL_SHAPE zeroes bottom buffer bins
+  const armCDef = SHADOW_EXP_ARMS.find(a => a.name === 'WATERFILL_SHAPE');
+  const armADev = createShadowArm({
+    name: armA.name,
+    policyConfig: {...armA.policyConfig, requireFreshSnapshot: false}
+  });
+  const armC = createShadowArm({
+    name: armCDef.name,
+    policyConfig: {...armCDef.policyConfig, requireFreshSnapshot: false}
+  });
+  const {m, cand} = mkExpPool({activeId: 1000, binStep: 20, extYPerBin: 15, fees24h: 18000});
+  let ts = 1_800_000_000_000;
+  for (const s of buildWarmSamples({basePrice: m.activePrice, count: 14, startTs: ts})) {
+    const snap = mkMarket({pool: m.pool, mintX: m.mintX, activeId: m.activeId, binStep: 20, extYPerBin: 15, slot: s.slot, receivedAt: s.tsMs});
+    // Make upper bins thinner than mid bins (with 999 thinnest) so waterfill tilts SOL weight upward
+    for (let id = 995; id <= 999; id++) {
+      const b = snap.binMap.get(id);
+      const yVal = id === 999 ? 5.5 : 6.0;
+      b.yHuman = yVal;
+      b.valueInQuote = yVal;
+      b.amountYRaw = BigInt(Math.round(yVal * 1e9)).toString();
+      b.liquiditySupplyRaw = (BigInt(Math.round(yVal * 1e9)) * Q).toString();
+    }
+    snap.activePrice = s.price;
+    await armADev.onMarket(snap, cand, s.tsMs);
+    const res = await armC.onMarket(snap, cand, s.tsMs);
+    ts = s.tsMs;
+    if (res?.action === 'OPEN') break;
+  }
+  const posA = armADev.positionsList()[0];
+  assert.ok(posA, 'CALIBRATED_GATE arm should open on high-EV veteran pool');
+  assert.ok(posA.upperBinId - posA.lowerBinId + 1 >= 15, 'CALIBRATED_GATE minWidthPct >= 3% (15 bins @ bs20)');
+
+  const posC = armC.positionsList()[0];
+  assert.ok(posC, 'WATERFILL_SHAPE arm should open on high-EV veteran pool');
+  assert.equal(posC.amountX, 0, 'pure-SOL invariant: zero Token X on open');
+  assert.ok(Math.abs(posC.allocatedSol - 1.0) < 1e-4, `allocatedSol conserved (${posC.allocatedSol})`);
+  const sortedBins = [...posC.bins].sort((a, b) => a.binId - b.binId);
+  assert.ok(sortedBins.length < (posA.upperBinId - posA.lowerBinId + 1), 'waterfill zeroes bottom buffer bins');
+  assert.ok(sortedBins[sortedBins.length - 1].currentY > sortedBins[0].currentY, 'waterfill tilts SOL toward thinner upper bins');
+});
+
+test('ASYMMETRIC_EXIT minBounceBins=2 & soft bottom early-exit + HIGH_UTIL upward-drift recenter', async () => {
+  const armBDef = SHADOW_EXP_ARMS.find(a => a.name === 'ASYMMETRIC_EXIT');
+  const armHDef = SHADOW_EXP_ARMS.find(a => a.name === 'HIGH_UTIL_POSITIVE_EV');
+  const policyB = createPositiveEvPolicyEngine({...armBDef.policyConfig, requireFreshSnapshot: false});
+  const policyH = createPositiveEvPolicyEngine({...armHDef.policyConfig, requireFreshSnapshot: false});
+  const m = mkMarket({activeId: 1000, binStep: 20});
+
+  // 1. minBounceBins = 2: activeId = upperBinId + 1 must HOLD, activeId = upperBinId + 2 must HARVEST
+  const pos = {lowerBinId: 985, upperBinId: 999, amountX: 0, amountY: 1, feeX: 0, feeY: 0.003, allocatedSol: 1, touchedRange: true};
+  const d1 = policyB.evaluatePool({cand: null, market: mkMarket({pool: m.pool, activeId: 1000, slot: 10}), position: pos});
+  assert.equal(d1.signal, DECISION_SIGNALS.HOLD_IN_RANGE, 'activeId = upper+1 holds when minBounceBins=2');
+  const d2 = policyB.evaluatePool({cand: null, market: mkMarket({pool: m.pool, activeId: 1001, slot: 11}), position: pos});
+  assert.equal(d2.signal, DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
+  assert.equal(d2.trigger, 'BOUNCE_PURE_SOL_LOCK');
+
+  // 2. Upward-drift recenter on HIGH_UTIL_POSITIVE_EV at +4 bins (0.8% >= 0.4% maxUpwardDriftPct) while pure SOL (0 fee, 0 swapCost)
+  const posNoFee = {lowerBinId: 985, upperBinId: 999, amountX: 0, amountY: 1, feeX: 0, feeY: 0, allocatedSol: 1, touchedRange: true};
+  const dHoldB = policyB.evaluatePool({cand: null, market: mkMarket({pool: m.pool, activeId: 1003, slot: 12}), position: posNoFee});
+  assert.equal(dHoldB.signal, DECISION_SIGNALS.HOLD_IN_RANGE, 'Arm B keeps holding at +4 bins');
+  const dDriftH = policyH.evaluatePool({cand: null, market: mkMarket({pool: m.pool, activeId: 1003, slot: 12}), position: posNoFee});
+  assert.equal(dDriftH.signal, DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
+  assert.equal(dDriftH.trigger, 'UPWARD_DRIFT_PURE_SOL_RECLAIM');
+
+  // 3. Soft bottom early-exit when Token X share >= 75% + downtrend (without tripping hard -2.2% SOL stop-loss)
+  const armB = createShadowArm({name: armBDef.name, policyConfig: {...armBDef.policyConfig, requireFreshSnapshot: false}});
+  const mDown = mkMarket({pool: pk(0x95), mintX: pk(0x96), activeId: 1000});
+  let ts = 1_800_000_000_000;
+  for (let i = 0; i < 12; i++) {
+    const snap = mkMarket({pool: mDown.pool, mintX: mDown.mintX, activeId: 1000, slot: 100 + i * 70, receivedAt: ts});
+    snap.activePrice = mDown.activePrice * (1 - i * 0.002);
+    armB.policy.observeMarket(snap);
+    ts += 35_000;
+  }
+  const snapNow = mkMarket({pool: mDown.pool, mintX: mDown.mintX, activeId: 987, slot: 2000, receivedAt: ts});
+  snapNow.activePrice = mDown.activePrice * (1 - 12 * 0.002);
+  const softPos = {
+    lowerBinId: 985,
+    upperBinId: 999,
+    amountX: 0.85 / snapNow.activePrice,
+    amountY: 0.15,
+    feeX: 0,
+    feeY: 0,
+    allocatedSol: 1,
+    touchedRange: true
+  };
+  const dSoft = armB.policy.evaluatePool({cand: null, market: snapNow, position: softPos});
+  assert.equal(dSoft.signal, DECISION_SIGNALS.STOP_LOSS_BREAKDOWN);
+  assert.equal(dSoft.trigger, 'SOFT_BOTTOM_EARLY_EXIT');
+});
+
+test('HIGH_UTIL_POSITIVE_EV dynamic sizing (0.5..2.0 SOL, 4.5 SOL cap, crowding cap, Positive-EV-first) & 0.003 SOL cooldown', async () => {
+  const armHDef = SHADOW_EXP_ARMS.find(a => a.name === 'HIGH_UTIL_POSITIVE_EV');
+  const led = [];
+  const fixedEvPolicy = (evPct, width = 12, rejectNegative = true) => ({
+    observeMarket: () => null,
+    evaluatePool: ({cand, market, position, allocSol = 1}) => {
+      if (position) {
+        if (market.activeId < position.lowerBinId) return {signal: DECISION_SIGNALS.STOP_LOSS_BREAKDOWN, trigger: 'LOWER_BOUND_BREAKDOWN'};
+        return {signal: DECISION_SIGNALS.HOLD_IN_RANGE, trigger: 'HEALTHY_HOLD'};
+      }
+      if (rejectNegative && evPct < 2.0) {
+        return {signal: DECISION_SIGNALS.NO_LP, rejectCode: 'NEGATIVE_EV_NO_LP'};
+      }
+      return {
+        signal: DECISION_SIGNALS.OPEN_PURE_SOL_BID,
+        plan: {lowerBinId: market.activeId - width, upperBinId: market.activeId - 1, binCount: width, symbolX: cand?.symbolX},
+        ev: {netEvDailyPct: evPct}
+      };
+    }
+  });
+
+  // Positive-EV-first: negative EV pool is rejected even when 5 SOL idle cash is available
+  const armNeg = createShadowArm({
+    name: armHDef.name,
+    risk: armHDef.risk,
+    policyEngine: fixedEvPolicy(0.5)
+  });
+  const mNeg = mkMarket({pool: pk(0xa1), mintX: pk(0xa2), activeId: 1000, extYPerBin: 50});
+  const rNeg = await armNeg.onMarket(mNeg, {pool: mNeg.pool, symbolX: 'NEG'}, 1_800_000_000_000);
+  assert.equal(rNeg.action, 'NO_LP');
+  assert.equal(rNeg.rejectCode, 'NEGATIVE_EV_NO_LP');
+
+  // Dynamic sizing: 2 high-EV deep pools size to 2.0 SOL each, 3rd pool sizes to 0.5 SOL (total = 4.5 SOL cap)
+  const armH = createShadowArm({
+    name: armHDef.name,
+    risk: armHDef.risk,
+    policyEngine: fixedEvPolicy(14.0, 12),
+    onLedger: async r => led.push(r)
+  });
+  const now = 1_800_000_000_000;
+  const m1 = mkMarket({pool: pk(0xa3), mintX: pk(0xa4), activeId: 1000, extYPerBin: 50});
+  const m2 = mkMarket({pool: pk(0xa5), mintX: pk(0xa6), activeId: 1000, extYPerBin: 50});
+  const m3 = mkMarket({pool: pk(0xa7), mintX: pk(0xa8), activeId: 1000, extYPerBin: 50});
+  const r1 = await armH.onMarket(m1, {pool: m1.pool, symbolX: 'P1'}, now);
+  const r2 = await armH.onMarket(m2, {pool: m2.pool, symbolX: 'P2'}, now);
+  const r3 = await armH.onMarket(m3, {pool: m3.pool, symbolX: 'P3'}, now);
+  assert.equal(r1.action, 'OPEN');
+  assert.equal(r2.action, 'OPEN');
+  assert.equal(r3.action, 'OPEN');
+  assert.ok(Math.abs(r1.position.allocatedSol - 2.0) < 1e-4, `pool 1 sized to 2.0 SOL (got ${r1.position.allocatedSol})`);
+  assert.ok(Math.abs(r2.position.allocatedSol - 2.0) < 1e-4, `pool 2 sized to 2.0 SOL (got ${r2.position.allocatedSol})`);
+  assert.ok(Math.abs(r3.position.allocatedSol - 0.5) < 1e-4, `pool 3 capped by 4.5 SOL cap to 0.5 SOL (got ${r3.position.allocatedSol})`);
+
+  // Crowding cap: shallow pool (0.4 SOL/bin * 12 = 4.8 SOL band -> 18% crowding cap = 4.8 * 0.18/0.82 = 1.0537 SOL < 2.0)
+  const armCrowd = createShadowArm({
+    name: armHDef.name,
+    risk: armHDef.risk,
+    policyEngine: fixedEvPolicy(14.0, 12)
+  });
+  const mShallow = mkMarket({pool: pk(0xa9), mintX: pk(0xaa), activeId: 1000, extYPerBin: 0.4});
+  const rShallow = await armCrowd.onMarket(mShallow, {pool: mShallow.pool, symbolX: 'SH'}, now);
+  assert.equal(rShallow.action, 'OPEN');
+  assert.ok(rShallow.position.allocatedSol >= 0.5 && rShallow.position.allocatedSol <= 1.1,
+    `crowding cap constrains size (${rShallow.position.allocatedSol})`);
+
+  // Pool cooldown threshold 0.003 SOL: small loss (> -0.003 SOL) does NOT trigger cooldown, large loss (<= -0.003 SOL) DOES
+  const armCd = createShadowArm({
+    name: armHDef.name,
+    risk: armHDef.risk,
+    policyEngine: fixedEvPolicy(2.0, 4)
+  });
+  const mSmall = mkMarket({pool: pk(0xab), mintX: pk(0xac), activeId: 1000, binStep: 2, extYPerBin: 20});
+  await armCd.onMarket(mSmall, {pool: mSmall.pool, symbolX: 'SM'}, now);
+  // ActiveId drops 1 bin below lowerBinId=996 at binStep=2 (tiny ~0.001 SOL loss < 0.003 SOL)
+  const rSmallExit = await armCd.onMarket(mkMarket({pool: mSmall.pool, mintX: mSmall.mintX, activeId: 995, binStep: 2, extYPerBin: 20}), null, now + 10_000);
+  assert.equal(rSmallExit.action, 'EXIT');
+  assert.ok(rSmallExit.row.realizedPnlSol < 0 && rSmallExit.row.realizedPnlSol > -0.003, `small loss ${rSmallExit.row.realizedPnlSol}`);
+  assert.equal(armCd.state.poolStopLossState[mSmall.pool], undefined, 'loss < 0.003 SOL must not trigger 6h cooldown');
+
+  // Larger loss (> 0.003 SOL) DOES trigger cooldown
+  const mBig = mkMarket({pool: pk(0xad), mintX: pk(0xae), activeId: 1000, binStep: 40, extYPerBin: 20});
+  await armCd.onMarket(mBig, {pool: mBig.pool, symbolX: 'BG'}, now + 20_000);
+  const rBigExit = await armCd.onMarket(mkMarket({pool: mBig.pool, mintX: mBig.mintX, activeId: 990, binStep: 40, extYPerBin: 20}), null, now + 30_000);
+  assert.ok(rBigExit.row.realizedPnlSol <= -0.003);
+  assert.ok(armCd.state.poolStopLossState[mBig.pool].cooldownUntil > now + 30_000);
+});
+
+test('probe deadlock fix: excludeCooldownBeforeSlice skips active/cooled-down pools before slicing 12, while keepWarmDuringCooldown keeps observing', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'shadow-exp-probe-'));
+  try {
+    let now = 1_800_000_000_000;
+    const pools = Array.from({length: 14}, (_, i) => ({pool: pk(0xb0 + i), mintX: pk(0xd0 + i), symbolX: `T${i}`}));
+    const observedCount = new Map();
+    const probedBatches = [];
+    const trackingPolicy = () => ({
+      observeMarket: m => observedCount.set(m.pool, (observedCount.get(m.pool) || 0) + 1),
+      evaluatePool: ({market, position}) => {
+        if (position) return {signal: DECISION_SIGNALS.HOLD_IN_RANGE};
+        return {signal: DECISION_SIGNALS.NO_LP, rejectCode: 'PRICE_SERIES_WARMING_UP'};
+      }
+    });
+    const armCfg = {
+      name: 'HIGH_UTIL_POSITIVE_EV',
+      policyConfig: {},
+      policyEngine: trackingPolicy(),
+      risk: {capitalSol: 5, keepWarmDuringCooldown: true}
+    };
+    const runner = createShadowAbRunner({
+      dataDir: dir,
+      rpcUrl: 'http://x',
+      arms: [armCfg],
+      maxProbePools: 12,
+      fetchMaxCandidates: 24,
+      excludeCooldownBeforeSlice: true,
+      marketFetcher: {
+        primePoolHint: () => {},
+        fetchBatchLiveSnapshots: async specs => {
+          probedBatches.push(specs.map(s => s.pool));
+          return new Map(specs.map(s => [s.pool, mkMarket({pool: s.pool, mintX: pk(0xe0), activeId: 1000, receivedAt: now})]));
+        }
+      },
+      candidateFetcher: async () => pools,
+      nowFn: () => now
+    });
+    await runner.init();
+    // Put top 10 pools into active cooldown on the arm
+    for (let i = 0; i < 10; i++) {
+      runner.arms[0].state.poolStopLossState[pools[i].pool] = {consecutiveLosses: 1, cooldownUntil: now + 3600_000};
+    }
+    await runner.tick();
+    const probed = probedBatches[0];
+    // Must probe the 4 fresh pools (#10..#13) AND keep observing cooled-down pools (#0..#9) for warmup!
+    for (let i = 10; i < 14; i++) {
+      assert.ok(probed.includes(pools[i].pool), `fresh pool #${i} must not be crowded out by top-10 cooled-down pools`);
+    }
+    assert.equal(observedCount.get(pools[0].pool), 1, 'cooled-down pool must still receive observeMarket warmup');
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('shadow-ab-report: utilizationPct and tripsPerDay in summarizeTrips and buildReport', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'shadow-exp-rep-'));
+  try {
+    const liveDir = join(dir, 'live');
+    const expDir = join(dir, 'exp');
+    const {mkdir, writeFile} = await import('node:fs/promises');
+    await mkdir(liveDir, {recursive: true});
+    await mkdir(join(expDir, 'HIGH_UTIL_POSITIVE_EV'), {recursive: true});
+    const startedAt = '2026-12-16T00:00:00Z';
+    const nowMs = Date.parse('2026-12-17T00:00:00Z'); // exactly 1.0 wall-clock day
+    await writeFile(join(expDir, 'meta.json'), JSON.stringify({
+      schemaVersion: 1,
+      startedAt,
+      arms: [{name: 'HIGH_UTIL_POSITIVE_EV', policyConfig: {}, risk: {capitalSol: 5}}]
+    }));
+    // Two trips: 2 SOL for 12h (1.0 capDay) + 2 SOL for 18h (1.5 capDay) => 2.5 capDays / (1 day * 5 SOL) = 50% util, 2 trips/day
+    const ledger = [
+      {ts: '2026-12-16T12:00:00Z', event: 'HARVEST_BOUNCE_PURE_SOL', trigger: 'BOUNCE_PURE_SOL_LOCK', pool: 'p1', pair: 'A/SOL', allocatedSol: 2, realizedPnlSol: 0.01, holdDurationMs: 12 * 3_600_000},
+      {ts: '2026-12-16T20:00:00Z', event: 'HARVEST_BOUNCE_PURE_SOL', trigger: 'BOUNCE_PURE_SOL_LOCK', pool: 'p2', pair: 'B/SOL', allocatedSol: 2, realizedPnlSol: 0.02, holdDurationMs: 18 * 3_600_000}
+    ];
+    await writeFile(join(expDir, 'HIGH_UTIL_POSITIVE_EV', 'ledger.jsonl'), ledger.map(r => JSON.stringify(r)).join('\n') + '\n');
+    await writeFile(join(liveDir, 'realized-ledger.jsonl'), '');
+
+    const sNoWall = summarizeTrips(ledger);
+    assert.equal(sNoWall.utilizationPct, null);
+    assert.equal(sNoWall.tripsPerDay, null);
+
+    const rep = await buildReport({dataDir: expDir, liveDataDir: liveDir, since: startedAt, nowMs});
+    const h = rep.arms.HIGH_UTIL_POSITIVE_EV;
+    assert.equal(h.n, 2);
+    assert.ok(Math.abs(h.capitalDays - 2.5) < 1e-9);
+    assert.ok(Math.abs(h.utilizationPct - 50.0) < 1e-9);
+    assert.ok(Math.abs(h.tripsPerDay - 2.0) < 1e-9);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('shadow-exp runner and systemd template are read-only and isolated from live state', async () => {
+  assert.equal(SHADOW_EXP_DEFAULTS.maxProbePools, 12);
+  assert.equal(SHADOW_EXP_DEFAULTS.fetchMaxCandidates, 24);
+  assert.equal(SHADOW_EXP_DEFAULTS.excludeCooldownBeforeSlice, true);
+  assert.ok(SHADOW_EXP_DEFAULTS.dataDir.endsWith(join('data', 'shadow-exp')));
+
+  const dir = await mkdtemp(join(tmpdir(), 'shadow-exp-init-'));
+  try {
+    const runner = createShadowExpRunner({dataDir: dir, rpcUrl: 'http://x'});
+    const arms = await runner.init();
+    assert.equal(arms.length, 5);
+    const meta = JSON.parse(await readFile(join(dir, 'meta.json'), 'utf8'));
+    assert.equal(meta.maxProbePools, 12);
+    assert.equal(meta.arms.find(a => a.name === 'HIGH_UTIL_POSITIVE_EV').risk.capitalSol, 5);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+
+  const svc = await readFile(join(process.cwd(), 'scripts', 'dlmm-shadow-exp.service'), 'utf8');
+  assert.match(svc, /shadow-exp\.mjs/);
+  assert.match(svc, /ReadWritePaths=\/opt\/autoresearch-dlmm\/data\/shadow-exp\s*$/m);
+  assert.doesNotMatch(svc, /ReadWritePaths=.*live-executor/);
 });
