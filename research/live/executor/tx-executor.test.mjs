@@ -950,3 +950,42 @@ test('urgent stop-loss priority fee boosts 2x with 100k floor / 1.5M cap and esc
   assert.equal(res.status, 'CONFIRMED');
   assert.deepEqual(seenPriorities, [400_000, 600_000]);
 });
+
+test('buildAtomicPureSolOpenTx caps active-bin slippage so the active bin can never drift into the bid range (prevents silent zero deposits)', () => {
+  const wallet = Keypair.generate().publicKey;
+  const pos = Keypair.generate().publicKey;
+  const market = makeMockMarket({token2022: false, activeId: 1000});
+  const readSlip = built => {
+    const msg = built.tx.message;
+    const addIx = msg.compiledInstructions.at(-1);
+    const data = Buffer.from(addIx.data);
+    // disc(8) + amount_x(8) + amount_y(8) + active_id(i32) + max_active_bin_slippage(i32)
+    return {activeId: data.readInt32LE(24), slippage: data.readInt32LE(28)};
+  };
+
+  // Upper bin = activeId-1 (gap 0): even a requested slippage of 1 MUST be clamped to 0.
+  const tight = buildAtomicPureSolOpenTx({
+    walletPubkey: wallet, positionPubkey: pos, market,
+    lowerBinId: 980, upperBinId: 999, amountYRaw: 1_000_000_000n,
+    recentBlockhash: BLOCKHASH_1, maxActiveBinSlippage: 1
+  });
+  assert.equal(tight.maxActiveBinSlippage, 0);
+  assert.deepEqual(readSlip(tight), {activeId: 1000, slippage: 0});
+
+  // Default (no explicit slippage) is 0.
+  const dflt = buildAtomicPureSolOpenTx({
+    walletPubkey: wallet, positionPubkey: pos, market,
+    lowerBinId: 980, upperBinId: 999, amountYRaw: 1_000_000_000n,
+    recentBlockhash: BLOCKHASH_1
+  });
+  assert.equal(dflt.maxActiveBinSlippage, 0);
+
+  // Upper bin = activeId-3 (gap 2 bins): requested 5 is capped at 2 so active can drop to 998 > 997 at most.
+  const gapped = buildAtomicPureSolOpenTx({
+    walletPubkey: wallet, positionPubkey: pos, market,
+    lowerBinId: 978, upperBinId: 997, amountYRaw: 1_000_000_000n,
+    recentBlockhash: BLOCKHASH_1, maxActiveBinSlippage: 5
+  });
+  assert.equal(gapped.maxActiveBinSlippage, 2);
+  assert.equal(readSlip(gapped).slippage, 2);
+});

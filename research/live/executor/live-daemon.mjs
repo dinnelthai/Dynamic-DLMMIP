@@ -497,6 +497,7 @@ export function createLiveDaemon({
   heartbeatMs = DEFAULT_HEARTBEAT_MS,
   drainTimeoutMs = 20_000,
   dryRunSimCooldownMs = DEFAULT_DRY_RUN_SIM_COOLDOWN_MS,
+  dryRunSimExitCooldownMs = DEFAULT_DRY_RUN_SIM_COOLDOWN_MS,
   enableDefaultCandidateScanner = false,
   maxCandidatesWhenIdle = 6,
   zanMonthlyCreditLimit = 50_000_000,
@@ -861,6 +862,19 @@ export function createLiveDaemon({
   const entryMetaByPosition = new Map(); // positionPubkey -> {pool, mintX, allocatedSol, modelExpectedDailyEvPct, modelWidthBins, touchedRange, openedAt}
   const knownPoolByMint = new Map(); // mintX -> pool
   const dryRunSimulatedOpens = new Map(); // pool -> lastSimAtMs
+  const dryRunSimulatedExits = new Map(); // positionAddress -> lastSimExitAtMs (real on-chain positions in non-armed mode)
+
+  function countTrackedPositions() {
+    return [...activePositionsByPool.values()].reduce((s, l) => s + (Array.isArray(l) ? l.length : 0), 0);
+  }
+
+  async function warnIfLivePositionsUnmanaged(trigger) {
+    const n = countTrackedPositions();
+    if (n === 0 || effectiveArmed) return;
+    const msg = `${trigger}: ${n} real on-chain position(s) are now in NON-ARMED mode — exits are SIMULATED only (no stop-loss broadcast). Use PAUSED from LIVE (keeps protective exits) or EMERGENCY_FLATTEN.`;
+    safeLog('WARN', msg);
+    try { await tg.send(`[WARN] ${msg}`); } catch {}
+  }
   const quarantinedResidualMints = new Map(); // mint -> retryAfterMs
   const poolStopLossState = new Map(); // pool -> {consecutiveLosses, cooldownUntil}
   const recentBreakdownByPool = new Map(); // pool -> lastLossStopMs
@@ -1343,6 +1357,16 @@ export function createLiveDaemon({
    */
   async function executePositionExit({position, market, decision, source = 'HEARTBEAT'}) {
     const exitStartMs = nowFn();
+    // P0 (mode safety): when NOT armed (DRY_RUN, or PAUSED from DRY_RUN), every tracked position is a REAL
+    // on-chain position reconciled from the wallet. A simulated close must never mutate local state
+    // (active map / entry-meta cost basis) and must not spam the ledger every heartbeat/WS tick.
+    if (!effectiveArmed) {
+      const lastSimExitAt = dryRunSimulatedExits.get(position.address) ?? 0;
+      if (lastSimExitAt > 0 && (exitStartMs - lastSimExitAt) < Math.max(0, Number(dryRunSimExitCooldownMs) || 0)) {
+        return {status: 'DRY_RUN_EXIT_THROTTLED', closeReceipt: null, liquidationReceipt: null};
+      }
+      dryRunSimulatedExits.set(position.address, exitStartMs);
+    }
     const isBreakdown = decision.signal === DECISION_SIGNALS.STOP_LOSS_BREAKDOWN;
     const isBounceHarvest = decision.signal === DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL;
     const closeMarket = {
@@ -1624,12 +1648,18 @@ export function createLiveDaemon({
       }
     }
 
-    // Remove closed position from local active map & persisted entry-meta.json
-    const remaining = (activePositionsByPool.get(position.pool) ?? []).filter(p => p.address !== position.address);
-    if (remaining.length > 0) activePositionsByPool.set(position.pool, remaining);
-    else activePositionsByPool.delete(position.pool);
-    entryMetaByPosition.delete(position.address);
-    await persistEntryMeta();
+    // Remove closed position from local active map & persisted entry-meta.json.
+    // P0 (mode safety): only a REAL broadcast close may drop the position & its cost basis. A DRY_RUN
+    // simulated close leaves the on-chain position intact, so keep it tracked with its allocatedSol.
+    const closeWasBroadcast = closeReceipt.status === 'CONFIRMED' || closeReceipt.status === 'CONFIRMED_IDEMPOTENT_EXISTS';
+    if (closeWasBroadcast) {
+      const remaining = (activePositionsByPool.get(position.pool) ?? []).filter(p => p.address !== position.address);
+      if (remaining.length > 0) activePositionsByPool.set(position.pool, remaining);
+      else activePositionsByPool.delete(position.pool);
+      entryMetaByPosition.delete(position.address);
+      dryRunSimulatedExits.delete(position.address);
+      await persistEntryMeta();
+    }
 
     // Compute accurate realized SOL PnL, slippage, gas, rent recovery
     let solFromClose = effectiveAmountYHuman + feeYHuman;
@@ -3280,12 +3310,16 @@ export function createLiveDaemon({
           dailyCreditBudget: cfg.zanDailyCreditBudget
         });
 
+        const wasArmedBeforeReload = effectiveArmed;
         if (cfg.dryRun !== false || !cfg.liveTradingArmed) {
           effectiveDryRun = true;
           effectiveArmed = false;
         }
         if (cfg.paused !== undefined) {
           isPaused = Boolean(cfg.paused);
+        }
+        if (wasArmedBeforeReload && !effectiveArmed) {
+          await warnIfLivePositionsUnmanaged('RELOAD_CONFIG disarmed LIVE');
         }
 
         if (!riskGuard) {
@@ -3318,15 +3352,21 @@ export function createLiveDaemon({
         }
 
         if (target === 'PAUSED') {
+          // P0 (mode safety): PAUSED halts NEW opens only. If we were LIVE-armed, keep the live executor so
+          // stop-loss / harvest exits on real on-chain positions stay protective (never silently simulated).
+          // The armed flags are persisted unchanged so a daemon restart resumes as PAUSED + protective exits.
           isPaused = true;
-          effectiveDryRun = true;
-          effectiveArmed = false;
           dryRunWsProbePools = [];
           await rebuildLiveClients();
           await syncWsSubscriptions().catch(() => {});
-          activeRuntimeConfig = await saveRuntimeConfig(resolvedDataDir, {paused: true, dryRun: true, liveTradingArmed: false}).catch(() => activeRuntimeConfig);
+          activeRuntimeConfig = await saveRuntimeConfig(resolvedDataDir, {paused: true, dryRun: effectiveDryRun, liveTradingArmed: effectiveArmed}).catch(() => activeRuntimeConfig);
+          if (effectiveArmed) {
+            const n = countTrackedPositions();
+            safeLog('INFO', `[LIVE] PAUSED: new opens halted; protective exits remain LIVE for ${n} position(s)`);
+            try { await tg.send(`[LIVE] Operator PAUSED new opens. Protective exits remain LIVE for ${n} position(s).`); } catch {}
+          }
           const status = await writeLiveStatus();
-          return {id, ok: true, cmd, mode: getMode(), status};
+          return {id, ok: true, cmd, mode: getMode(), status, exitsArmed: effectiveArmed};
         }
 
         if (target === 'DRY_RUN') {
@@ -3339,8 +3379,12 @@ export function createLiveDaemon({
             dryRunHealthState.wsVerifiedAtMs = null;
             dryRunHealthState.wsMessageCount = 0;
           }
+          const wasArmedBeforeDryRun = effectiveArmed;
+          effectiveDryRun = true;
+          effectiveArmed = false;
           await rebuildLiveClients();
           activeRuntimeConfig = await saveRuntimeConfig(resolvedDataDir, {paused: false, dryRun: true, liveTradingArmed: false}).catch(() => activeRuntimeConfig);
+          if (wasArmedBeforeDryRun) await warnIfLivePositionsUnmanaged('SET_MODE DRY_RUN');
           const status = await writeLiveStatus();
           return {id, ok: true, cmd, mode: getMode(), status};
         }

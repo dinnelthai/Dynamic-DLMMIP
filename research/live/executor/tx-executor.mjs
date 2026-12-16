@@ -55,7 +55,10 @@ export const DEFAULT_EXECUTOR_CONFIG = Object.freeze({
   liveTradingArmed: false,
   commitment: 'confirmed',
   maxSolPerPosition: 1.0,
-  maxActiveBinSlippage: 1,
+  // 0 by default: a pure-SOL bid ends at activeId-1, so ANY downward active drift lands the active bin inside
+  // the range, where Meteora add_liquidity_by_weight with amount_x=0 silently deposits NOTHING yet succeeds
+  // (observed on mainnet: confirmed opens with AddLiquidity amounts=[0,0], paying rent for an empty position).
+  maxActiveBinSlippage: 0,
   openComputeUnits: 380000,
   closeComputeUnits: 320000,
   defaultPriorityMicroLamports: 25000,
@@ -364,7 +367,7 @@ export function buildAtomicPureSolOpenTx({
   wrapLamports = 0n,
   createWsolAta = false,
   createTokenXAta = false,
-  maxActiveBinSlippage = 1,
+  maxActiveBinSlippage = 0,
   computeUnits = DEFAULT_EXECUTOR_CONFIG.openComputeUnits,
   priorityMicroLamports = DEFAULT_EXECUTOR_CONFIG.defaultPriorityMicroLamports
 }) {
@@ -386,7 +389,11 @@ export function buildAtomicPureSolOpenTx({
   if (amtY <= 0n) {
     throw new Error('INVALID_SOL_DEPOSIT_AMOUNT');
   }
-  const slippageBins = Math.max(0, Math.min(10, Math.trunc(Number(maxActiveBinSlippage))));
+  // Invariant: the active bin must never be allowed to drift INTO [lo..hi]. With amount_x=0, Meteora
+  // add_liquidity_by_weight degenerates to a zero deposit (still succeeds) once activeId <= hi, so cap the
+  // tolerated slippage at the gap between activeId and the upper bin (gap 0 when hi = activeId-1).
+  const requestedSlippageBins = Math.max(0, Math.min(10, Math.trunc(Number(maxActiveBinSlippage) || 0)));
+  const slippageBins = Math.min(requestedSlippageBins, Math.max(0, market.activeId - hi - 1));
   const poolKey = new PublicKey(market.pool);
   const mintX = new PublicKey(market.mintX);
   const mintY = new PublicKey(WSOL_MINT);

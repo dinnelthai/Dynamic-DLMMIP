@@ -1877,6 +1877,7 @@ test('P1-2, P1-3 & P2-1: killswitch persists skipped spam mints across restarts,
         walletPubkey: wallet,
         dataDir: dir2,
         dryRun: true,
+        dryRunSimExitCooldownMs: 0,
         wsSubscriber: createMockWsSubscriber(),
         reconciler: {
           reconcileWallet: async () => makeSnapshot({wallet, totalNavSol: 5.0, slot: 800_000_010, positions: [posC]})
@@ -2094,6 +2095,7 @@ test('Audit #34 fixes (P0-1, P1-2, P1-3, P2-1, P2-3): Step 6 live error break, s
       walletPubkey: liveWallet,
       dataDir: dir,
       dryRun: true,
+      dryRunSimExitCooldownMs: 0,
       nowFn: () => now,
       maxSnapshotAgeMs: 15_000,
       wsSubscriber: createMockWsSubscriber(),
@@ -3316,5 +3318,118 @@ test('WS bounce above upperBinId restores amountY (prevents false SOL_STOP_LOSS_
     await daemon.stop();
   } finally {
     await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('Mode safety: PAUSED from LIVE keeps protective LIVE exits; DRY_RUN simulated exits never drop real positions or cost basis', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dlmm-daemon-mode-safety-'));
+  const dirDry = await mkdtemp(join(tmpdir(), 'dlmm-daemon-mode-safety-dry-'));
+  const silentTg = {enabled: false, send: async () => ({sent: false}), getStats: () => ({enabled: false, sentCount: 0, errorCount: 0})};
+  const breakdownPolicy = {
+    evaluatePool: ({market}) => (market.activeId < 200
+      ? {signal: DECISION_SIGNALS.STOP_LOSS_BREAKDOWN, trigger: 'LOWER_BOUND_BREAKDOWN'}
+      : {signal: DECISION_SIGNALS.HOLD_IN_RANGE, trigger: null})
+  };
+  try {
+    // --- Part A: LIVE -> PAUSED must keep the armed executor for exits & persist armed flags ---
+    const kp = Keypair.generate();
+    const wallet = kp.publicKey.toBase58();
+    const poolA = makePubkey(0xb1).toBase58();
+    const mintA = makePubkey(0xb2).toBase58();
+    let liveCloseCalls = 0;
+    const daemon = createLiveDaemon({
+      walletKeypair: kp,
+      dataDir: dir,
+      dryRun: false,
+      liveTradingArmed: true,
+      sleep: async () => {},
+      txFetchRetryDelayMs: 1,
+      wsSubscriber: createMockWsSubscriber(),
+      rpcCall: async () => null,
+      reconciler: {
+        fetchWalletSpendableSol: async () => ({slot: 700000, nativeSolLamports: 4_000_000_000n, nativeSol: 4.0, wsolLamports: 0n, wsolSol: 0, spendableLiquidSol: 4.0}),
+        reconcileWallet: async () => ({...makeSnapshot({wallet, slot: 700001, totalNavSol: 5.0, nativeSol: 4.0, positions: []}), spendableLiquidSol: 4.0})
+      },
+      txExecutor: {
+        canBroadcast: true,
+        executeClosePosition: async () => {
+          liveCloseCalls++;
+          return {status: 'CONFIRMED', broadcasted: true, signature: 'sig-paused-protective', slot: 700001, priorityMicroLamports: 25000};
+        }
+      },
+      liquidator: {
+        getAtaBalanceRaw: async () => ({known: true, exists: false, amountRaw: 0n}),
+        liquidateTokenToSol: async () => ({status: 'NOOP', totalOutSol: 0, chunks: []}),
+        closeEmptyAtas: async () => ({status: 'NOOP', closedCount: 0, expectedRentRefundSol: 0})
+      },
+      policyEngine: breakdownPolicy,
+      telegram: silentTg
+    });
+
+    const posA = {...makeActivePosition({pool: poolA, mintX: mintA, lowerBinId: 200, upperBinId: 211, activeId: 205, amountX: 0, amountXRaw: '0', amountY: 1.0, amountYRaw: '1000000000'}), allocatedSol: 1.0};
+    daemon.activePositionsByPool.set(poolA, [posA]);
+
+    const pauseRes = await daemon.handleControlCommand({id: 'ms1', cmd: 'SET_MODE', payload: {mode: 'PAUSED'}});
+    assert.equal(pauseRes.ok, true);
+    assert.equal(pauseRes.mode, 'PAUSED');
+    assert.equal(pauseRes.exitsArmed, true, 'PAUSED from LIVE must keep protective exits armed');
+    assert.equal(daemon.liveTradingArmed, true);
+    assert.equal(daemon.dryRun, false);
+    const disk = JSON.parse(await readFile(join(dir, 'runtime-config.json'), 'utf8'));
+    assert.equal(disk.paused, true);
+    assert.equal(disk.dryRun, false, 'PAUSED must persist dryRun=false so restart resumes protective LIVE exits');
+    assert.equal(disk.liveTradingArmed, true);
+
+    const breakBytes = await encodeLbPairBytes({activeId: 195, binStep: 20, mintX: new PublicKey(mintA)});
+    const rBreak = await daemon.handleWsLbPairUpdate({pool: poolA, data: breakBytes, slot: 700002});
+    assert.equal(rBreak.actions.length, 1);
+    assert.equal(liveCloseCalls, 1, 'PAUSED must still BROADCAST the stop-loss close on a real position');
+    assert.equal(daemon.activePositionsByPool.has(poolA), false, 'confirmed close removes the position');
+    await daemon.stop();
+
+    // --- Part B: DRY_RUN simulated exit must keep the real position, its entry-meta, and be throttled ---
+    const poolB = makePubkey(0xb3).toBase58();
+    const mintB = makePubkey(0xb4).toBase58();
+    let simCloseCalls = 0;
+    let nowMs = 1_797_500_000_000;
+    const dDry = createLiveDaemon({
+      walletPubkey: wallet,
+      dataDir: dirDry,
+      dryRun: true,
+      nowFn: () => nowMs,
+      wsSubscriber: createMockWsSubscriber(),
+      reconciler: {reconcileWallet: async () => makeSnapshot({wallet, slot: 700010, totalNavSol: 5.0, positions: []})},
+      txExecutor: {
+        canBroadcast: false,
+        executeClosePosition: async () => {
+          simCloseCalls++;
+          return {status: 'DRY_RUN_SIMULATED', broadcasted: false, priorityMicroLamports: 10000, simulation: {ok: true, unitsConsumed: 120000}};
+        }
+      },
+      liquidator: {
+        liquidateTokenToSol: async () => ({status: 'DRY_RUN_SIMULATED', totalOutSol: 0.99, chunks: [{chunkIndex: 1}]}),
+        closeEmptyAtas: async () => ({status: 'NOOP', closedCount: 0, expectedRentRefundSol: 0})
+      },
+      policyEngine: breakdownPolicy,
+      telegram: silentTg
+    });
+    const posB = makeActivePosition({pool: poolB, mintX: mintB, lowerBinId: 200, upperBinId: 211, activeId: 205, amountX: 0, amountXRaw: '0', amountY: 1.0, amountYRaw: '1000000000'});
+    dDry.activePositionsByPool.set(poolB, [posB]);
+    dDry.entryMetaByPosition.set(posB.address, {pool: poolB, mintX: mintB, allocatedSol: 1.0, openedAt: nowMs - 60_000});
+
+    const breakBytesB = await encodeLbPairBytes({activeId: 195, binStep: 20, mintX: new PublicKey(mintB)});
+    await dDry.handleWsLbPairUpdate({pool: poolB, data: breakBytesB, slot: 700011});
+    assert.equal(simCloseCalls, 1);
+    assert.equal(dDry.activePositionsByPool.get(poolB)?.length, 1, 'simulated close must NOT drop the real on-chain position');
+    assert.equal(dDry.entryMetaByPosition.get(posB.address)?.allocatedSol, 1.0, 'simulated close must NOT delete cost basis (allocatedSol)');
+
+    nowMs += 10_000;
+    const rThrottled = await dDry.handleWsLbPairUpdate({pool: poolB, data: breakBytesB, slot: 700012});
+    assert.equal(simCloseCalls, 1, 'repeated simulated exits on the same real position must be throttled');
+    assert.equal(rThrottled.actions[0]?.status, 'DRY_RUN_EXIT_THROTTLED');
+    await dDry.stop();
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+    await rm(dirDry, {recursive: true, force: true});
   }
 });

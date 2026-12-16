@@ -1054,7 +1054,9 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idl
           if(targetMode==='LIVE'){
             sendJson(res,503,{ok:false,error:'DAEMON_OFFLINE_CANNOT_ARM_LIVE'});return;
           }
-          const saved=await saveRuntimeConfig(resolvedLiveDataDir,{paused:targetMode==='PAUSED',dryRun:true,liveTradingArmed:false});
+          // P0 (mode safety): offline PAUSED only halts opens and keeps the persisted armed flags, so a restarted
+          // daemon resumes PAUSED with LIVE protective exits instead of silently simulating stop-losses.
+          const saved=await saveRuntimeConfig(resolvedLiveDataDir,targetMode==='PAUSED'?{paused:true}:{paused:false,dryRun:true,liveTradingArmed:false});
           syncShadowArenaForLive(saved,targetMode);
           sendJson(res,200,{ok:true,mode:targetMode,result:{ok:true,mode:targetMode,daemonOnline:false},shadowArenaPaused});return;
         }
