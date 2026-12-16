@@ -40,6 +40,8 @@ const liveState = {
   statusResp: null,
   config: null,
   ledgerResp: null,
+  shadowExpResp: null,
+  shadowExpFilter: 'all',
   lastRpcTestOk: false,
   pollTimer: null,
   ledgerTimer: null,
@@ -815,6 +817,131 @@ async function fetchLedger() {
   } catch {}
 }
 
+const SHADOW_ARM_LABELS = {
+  CALIBRATED_GATE: { tag: 'EXP', desc: '校准入场门禁 (30s / κ≤1.35 / W≥3%)' },
+  ASYMMETRIC_EXIT: { tag: 'EXP', desc: '门禁 + 25bps滞回止盈 + 75%软早停' },
+  WATERFILL_SHAPE: { tag: 'EXP', desc: '非对称退出 + 底部22%降权逆深度注水' },
+  FAST_EXIT_2S_PROXY: { tag: 'EXP', desc: '非对称退出 + 2s低延迟代理 (5bps滑点)' },
+  HIGH_UTIL_POSITIVE_EV: { tag: '★EXP', desc: '正EV高利用率 (动态配仓0.5-2SOL + 4格贴价重挂)' },
+  TREATMENT_DD90EB3: { tag: 'BASE', desc: '原版 dd90eb3 基线对照' },
+  CONTROL_PRE_DD90EB3: { tag: 'BASE', desc: '旧版预 dd90eb3 对照 (含WBTC)' }
+};
+
+function renderShadowExperiments(resp) {
+  const tbody = $('shadowExpRows');
+  const metaEl = $('shadowExpMeta');
+  const sumBar = $('shadowExpSummaryBar');
+  if (!tbody) return;
+  const exp = resp?.suites?.shadowExp;
+  const ab = resp?.suites?.shadowAb;
+  const allArms = [
+    ...(exp?.available ? exp.arms : []),
+    ...(ab?.available ? ab.arms : [])
+  ];
+  const filter = liveState.shadowExpFilter || 'all';
+  const rows = filter === 'all' ? allArms : allArms.filter(a => a.suite === filter);
+
+  if (metaEl) {
+    const parts = [];
+    if (exp?.available) parts.push(`正EV 5臂: 已运行 ${Number(exp.elapsedHours || 0).toFixed(1)}h (tick #${exp.arms?.[0]?.tick ?? 0})`);
+    if (ab?.available) parts.push(`原版 A/B: 已运行 ${Number(ab.elapsedHours || 0).toFixed(1)}h (tick #${ab.arms?.[0]?.tick ?? 0})`);
+    metaEl.textContent = parts.length
+      ? `${parts.join(' · ')} · 纯现货只读零交易`
+      : '尚未检测到后台影子实验数据（data/shadow-exp 或 data/shadow-ab）';
+  }
+
+  if (sumBar) {
+    const pills = [];
+    if (exp?.available) {
+      const bestExp = [...exp.arms].sort((a, b) => (b.totalPnlSol ?? 0) - (a.totalPnlSol ?? 0))[0];
+      if (bestExp) {
+        const cls = bestExp.totalPnlSol >= 0 ? 'neon-cyan' : 'neon-coral';
+        pills.push(`<span>5臂领跑 <b class="${cls}">${esc(bestExp.name)}</b> (${bestExp.totalPnlSol >= 0 ? '+' : ''}${fmtSol(bestExp.totalPnlSol, 5)} SOL · 实时部署 ${fmtPct(bestExp.liveUtilPct, 1)})</span>`);
+      }
+    }
+    if (ab?.available && ab.pairedDailyDiff?.days > 0) {
+      const pd = ab.pairedDailyDiff;
+      const ci = pd.ci95DiffSol ? `[${pd.ci95DiffSol[0].toFixed(4)}, ${pd.ci95DiffSol[1].toFixed(4)}]` : '需≥2天';
+      pills.push(`<span>A/B 配对日差 (${pd.days}d): <b>${pd.meanDiffSol >= 0 ? '+' : ''}${fmtSol(pd.meanDiffSol, 5)} SOL/d</b> CI ${ci}</span>`);
+    }
+    sumBar.innerHTML = pills.join('');
+    sumBar.hidden = pills.length === 0;
+  }
+
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--text-dim);padding:20px">暂无匹配的影子实验臂数据</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = rows.map(arm => {
+    const info = SHADOW_ARM_LABELS[arm.name] || { tag: arm.suite === 'shadow-exp' ? 'EXP' : 'BASE', desc: arm.suite };
+    const r = arm.report || {};
+    const n = Number(r.n) || 0;
+    const navCls = arm.totalPnlSol > 1e-6 ? 'neon-cyan' : (arm.totalPnlSol < -1e-6 ? 'neon-coral' : '');
+    const realPnl = Number(r.pnlSol) || 0;
+    const realCls = n > 0 ? (realPnl > 0 ? 'neon-cyan' : (realPnl < 0 ? 'neon-coral' : '')) : '';
+    const openPairs = (arm.openPositions || []).map(p => esc(String(p.pair || '').replace('/SOL', ''))).filter(Boolean).join(', ');
+    const pauseBadge = arm.globalPauseRemainingMin > 0
+      ? ` <span class="se-chip warn">冷却 ${arm.globalPauseRemainingMin}m</span>`
+      : '';
+    const staleBadge = arm.staleSec != null && arm.staleSec > 120
+      ? ` <span class="se-chip warn">延迟 ${arm.staleSec}s</span>`
+      : '';
+    const tagCls = info.tag.includes('★') ? 'se-chip star' : (info.tag === 'EXP' ? 'se-chip exp' : 'se-chip base');
+    const tripsPerDayStr = r.tripsPerDay != null ? `${Number(r.tripsPerDay).toFixed(1)}/d` : '—';
+    const ratioStr = n > 0 ? `收${r.harvestCount ?? 0}/损${r.stopLossCount ?? 0}` : '预热中';
+    const pctDayStr = r.pctPerDay != null ? `${r.pctPerDay >= 0 ? '+' : ''}${Number(r.pctPerDay).toFixed(2)}%/d` : '—';
+    const meanStr = r.meanBps != null ? `${r.meanBps >= 0 ? '+' : ''}${Number(r.meanBps).toFixed(1)} bps` : '—';
+    const ciStr = Array.isArray(r.ci95Bps) ? `[${r.ci95Bps[0].toFixed(0)}, ${r.ci95Bps[1].toFixed(0)}]` : (n > 0 ? 'n=1' : '—');
+    const histUtil = r.utilizationPct != null ? `${Number(r.utilizationPct).toFixed(1)}%` : '—';
+    const inRangeStr = r.inRangeShare != null ? `${(Number(r.inRangeShare) * 100).toFixed(1)}%` : '—';
+    const feeStr = n > 0 ? `+${fmtSol(r.feeSol, 5)}` : '0.00000';
+    const swapStr = n > 0 ? fmtSol(r.swapCostSol, 5) : '0.00000';
+    return `<tr>
+      <td>
+        <div class="se-arm-head"><span class="${tagCls}">${esc(info.tag)}</span><strong>${esc(arm.name)}</strong>${staleBadge}</div>
+        <small class="se-arm-desc">${esc(info.desc)}</small>
+      </td>
+      <td>
+        <strong class="${navCls}">${fmtSol(arm.navSol, 4)} SOL</strong>
+        <div><small class="${navCls}">${arm.totalPnlSol >= 0 ? '+' : ''}${fmtSol(arm.totalPnlSol, 5)} (${arm.totalPnlPct >= 0 ? '+' : ''}${fmtPct(arm.totalPnlPct, 2)})</small></div>
+      </td>
+      <td>
+        <strong>${arm.openPositionsCount} 仓 · ${fmtSol(arm.deployedSol, 2)} SOL (${fmtPct(arm.liveUtilPct, 0)})</strong>${pauseBadge}
+        <div><small>${openPairs || '空仓观察中'}</small></div>
+      </td>
+      <td>
+        <strong>${n} 笔</strong> <small>(${tripsPerDayStr})</small>
+        <div><small>${ratioStr} · 开${arm.stats?.opens ?? 0}</small></div>
+      </td>
+      <td>
+        <strong class="${realCls}">${n > 0 ? `${realPnl >= 0 ? '+' : ''}${fmtSol(realPnl, 5)} SOL` : '—'}</strong>
+        <div><small class="${realCls}">${pctDayStr}</small></div>
+      </td>
+      <td>
+        <strong class="${realCls}">${meanStr}</strong>
+        <div><small>CI ${ciStr}</small></div>
+      </td>
+      <td>
+        <strong>${histUtil}</strong>
+        <div><small>在位 ${inRangeStr}</small></div>
+      </td>
+      <td>
+        <span class="neon-gold">${feeStr}</span>
+        <div><small>滑点 ${swapStr}</small></div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+async function fetchShadowExperiments() {
+  try {
+    const resp = await liveReq('./api/live/shadow-experiments', { method: 'GET' }, { silentAuth: true });
+    liveState.shadowExpResp = resp;
+    renderShadowExperiments(resp);
+  } catch {}
+}
+
 async function fetchConfig({ populateDrawer = false, silentAuth = false } = {}) {
   const resp = await liveReq('./api/live/config', { method: 'GET' }, { silentAuth });
   liveState.config = resp.config || resp;
@@ -1366,6 +1493,7 @@ function enterLiveView() {
   void fetchStatus({ silentAuth: false });
   void fetchConfig({ silentAuth: true }).catch(() => {});
   void fetchLedger();
+  void fetchShadowExperiments();
 }
 
 function bindEvents() {
@@ -1406,6 +1534,14 @@ function bindEvents() {
   $('btnOpenResetBreakers')?.addEventListener('click', openResetBreakersModal);
   $('btnCardResetBreakers')?.addEventListener('click', openResetBreakersModal);
   $('btnRefreshLedger')?.addEventListener('click', () => { void fetchLedger(); });
+  $('btnRefreshShadowExp')?.addEventListener('click', () => { void fetchShadowExperiments(); });
+  $('shadowExpFilterTabs')?.addEventListener('click', ev => {
+    const btn = ev.target?.closest?.('button[data-sefilter]');
+    if (!btn) return;
+    liveState.shadowExpFilter = btn.dataset.sefilter || 'all';
+    $('shadowExpFilterTabs').querySelectorAll('button').forEach(b => b.classList.toggle('active', b === btn));
+    if (liveState.shadowExpResp) renderShadowExperiments(liveState.shadowExpResp);
+  });
 
   // Config Drawer
   $('btnCloseConfigTop')?.addEventListener('click', closeConfigDrawer);
@@ -1475,7 +1611,7 @@ function bindEvents() {
       closeAuthModal();
       showToast(`${remember ? '控制台已解锁（本机已记住）' : '控制台已解锁（仅当前标签页）'}${ipMsg}`, 'success');
       window.dispatchEvent(new CustomEvent('cockpit:auth-updated'));
-      await Promise.all([fetchStatus({ silentAuth: true }), fetchConfig({ silentAuth: true }).catch(() => {}), fetchLedger()]);
+      await Promise.all([fetchStatus({ silentAuth: true }), fetchConfig({ silentAuth: true }).catch(() => {}), fetchLedger(), fetchShadowExperiments()]);
     } else {
       setToken(prevTok, { remember: prevRemember });
       if (wasAuthorized && prevTok) {
@@ -1535,7 +1671,8 @@ async function bootLiveConsole() {
     await Promise.all([
       fetchStatus({ silentAuth: true }),
       fetchConfig({ silentAuth: true }).catch(() => {}),
-      fetchLedger()
+      fetchLedger(),
+      fetchShadowExperiments()
     ]);
   }
   liveState.pollTimer = setInterval(() => {
@@ -1546,6 +1683,7 @@ async function bootLiveConsole() {
   liveState.ledgerTimer = setInterval(() => {
     if (liveState.isLiveView && liveState.authorized) {
       void fetchLedger();
+      void fetchShadowExperiments();
     }
   }, 12000);
 }

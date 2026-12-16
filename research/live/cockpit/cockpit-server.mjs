@@ -41,6 +41,7 @@ import {createRiskGuard,redactSecrets} from '../executor/risk-guard.mjs';
 import {runEmergencyFlatten} from '../executor/jupiter-liquidator.mjs';
 import {loadWalletKeypair} from '../executor/tx-executor.mjs';
 import {createChainReconciler} from '../executor/chain-reconciler.mjs';
+import {buildReport} from '../executor/shadow-ab-report.mjs';
 const DLMM_PROGRAM_ID='LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo';
 const COCKPIT_DIR=fileURLToPath(new URL('./',import.meta.url));
 const ROOT=fileURLToPath(new URL('../../../',import.meta.url)),DATA=join(ROOT,'data'),IDL_PATH=join(DATA,'raw','dlmm-idl.json');
@@ -100,8 +101,10 @@ export function applyCockpitServerLimits(server){
   server.maxConnections=64;
   return server;
 }
-export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idlPath=IDL_PATH,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',enableNetworkRpc=true,authToken=process.env.COCKPIT_AUTH_TOKEN||'',allowedHosts=process.env.COCKPIT_ALLOWED_HOSTS||'',fetcher:optionsFetcher=fetch,wsFactory=null}={}){
+export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,shadowAbDataDir=null,shadowExpDataDir=null,idlPath=IDL_PATH,rpcUrl=process.env.SOLANA_RPC_URL||'https://api.mainnet-beta.solana.com',enableNetworkRpc=true,authToken=process.env.COCKPIT_AUTH_TOKEN||'',allowedHosts=process.env.COCKPIT_ALLOWED_HOSTS||'',fetcher:optionsFetcher=fetch,wsFactory=null}={}){
   const resolvedLiveDataDir=resolve(liveDataDir||process.env.EXECUTOR_DATA_DIR||join(resolve(dataDir),'live-executor'));
+  const resolvedShadowAbDataDir=resolve(shadowAbDataDir||process.env.SHADOW_AB_DATA_DIR||join(resolve(dataDir),'shadow-ab'));
+  const resolvedShadowExpDataDir=resolve(shadowExpDataDir||process.env.SHADOW_EXP_DATA_DIR||join(resolve(dataDir),'shadow-exp'));
   const controlSocketPath=join(resolvedLiveDataDir,CONTROL_SOCKET_FILENAME);
   const liveStatusPath=join(resolvedLiveDataDir,LIVE_STATUS_FILENAME);
   const liveLedgerPath=join(resolvedLiveDataDir,'realized-ledger.jsonl');
@@ -589,6 +592,82 @@ export function createCockpitApp({rootDir=ROOT,dataDir=DATA,liveDataDir=null,idl
             lastError:fallback?.lastError?redactSecrets(fallback.lastError,extraSecrets):null
           };
           sendJson(res,200,{ok:true,daemonOnline:false,shadowArenaPaused,status});return;
+        }
+        if(req.method==='GET'&&path==='/api/live/shadow-experiments'){
+          const readSuite=async (id,label,suiteDir)=>{
+            let meta=null;
+            try{meta=JSON.parse(await readFile(join(suiteDir,'meta.json'),'utf8'));}catch{meta=null;}
+            if(!meta||!Array.isArray(meta.arms)||meta.arms.length===0){
+              return {id,label,available:false,startedAt:null,elapsedHours:0,heartbeatMs:null,maxProbePools:null,arms:[],pairedDailyDiff:null};
+            }
+            const sinceIso=meta.startedAt||new Date().toISOString();
+            const rep=await buildReport({dataDir:suiteDir,liveDataDir:resolvedLiveDataDir,since:sinceIso}).catch(()=>null);
+            const nowMs=Date.now();
+            const startedMs=Date.parse(sinceIso);
+            const elapsedHours=Number.isFinite(startedMs)?Math.max(0,(nowMs-startedMs)/3_600_000):0;
+            const arms=[];
+            for(const a of meta.arms){
+              const name=String(a?.name||'');
+              if(!name)continue;
+              let st=null;
+              try{st=JSON.parse(await readFile(join(suiteDir,name,'status.json'),'utf8'));}catch{st=null;}
+              const capitalSol=Number(a?.risk?.capitalSol)>0?Number(a.risk.capitalSol):5;
+              const navSol=Number.isFinite(Number(st?.navSol))?Number(st.navSol):capitalSol;
+              const cashSol=Number.isFinite(Number(st?.cashSol))?Number(st.cashSol):capitalSol;
+              const openPositions=Array.isArray(st?.openPositions)?st.openPositions:[];
+              const deployedSol=Math.max(0,navSol-cashSol);
+              const liveUtilPct=navSol>0?(deployedSol/navSol)*100:0;
+              const totalPnlSol=navSol-capitalSol;
+              const totalPnlPct=capitalSol>0?(totalPnlSol/capitalSol)*100:0;
+              const summary=rep?.arms?.[name]||null;
+              const updatedMs=st?.updatedAt?Date.parse(st.updatedAt):NaN;
+              const staleSec=Number.isFinite(updatedMs)?Math.max(0,Math.round((nowMs-updatedMs)/1000)):null;
+              const pauseUntil=Number(st?.globalBreakdownPauseUntil)||0;
+              arms.push({
+                suite:id,
+                name,
+                capitalSol,
+                updatedAt:st?.updatedAt||null,
+                staleSec,
+                tick:Number(st?.tick)||0,
+                navSol:Number(navSol.toFixed(6)),
+                cashSol:Number(cashSol.toFixed(6)),
+                deployedSol:Number(deployedSol.toFixed(6)),
+                liveUtilPct:Number(liveUtilPct.toFixed(1)),
+                totalPnlSol:Number(totalPnlSol.toFixed(6)),
+                totalPnlPct:Number(totalPnlPct.toFixed(3)),
+                openPositionsCount:openPositions.length,
+                openPositions:openPositions.map(p=>({
+                  pair:p.pair||'',
+                  lowerBinId:p.lowerBinId,
+                  upperBinId:p.upperBinId,
+                  amountX:p.amountX,
+                  amountY:p.amountY,
+                  feeSol:(Number(p.feeXSol)||0)+(Number(p.feeYSol)||0),
+                  openedAt:p.openedAt||null
+                })),
+                stats:st?.stats||{opens:0,exits:0,realizedPnlSol:0},
+                globalPauseRemainingMin:pauseUntil>nowMs?Math.ceil((pauseUntil-nowMs)/60000):0,
+                report:summary
+              });
+            }
+            return {
+              id,
+              label,
+              available:true,
+              startedAt:sinceIso,
+              elapsedHours:Number(elapsedHours.toFixed(2)),
+              heartbeatMs:meta.heartbeatMs??null,
+              maxProbePools:meta.maxProbePools??null,
+              arms,
+              pairedDailyDiff:rep?.pairedDailyDiff??null
+            };
+          };
+          const [shadowExp,shadowAb]=await Promise.all([
+            readSuite('shadow-exp','正 EV 高利用率 5 臂实验',resolvedShadowExpDataDir),
+            readSuite('shadow-ab','原版 A/B 基线对照',resolvedShadowAbDataDir)
+          ]);
+          sendJson(res,200,{ok:true,updatedAtMs:Date.now(),suites:{shadowExp,shadowAb}});return;
         }
         if(req.method==='GET'&&path==='/api/live/ledger'){
           const rawLimit=Number(url.searchParams.get('limit'));

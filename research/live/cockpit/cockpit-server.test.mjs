@@ -1551,3 +1551,83 @@ test('Same-IP Trust Auto-Login (CF-Connecting-IP & anti-spoof) + Mandatory Phant
   }
 });
 
+test('GET /api/live/shadow-experiments requires auth and serves both shadow-exp and shadow-ab arm telemetry', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'cockpit-shadow-exp-ui-'));
+  const liveDir = join(tmpDir, 'live-executor');
+  const expDir = join(tmpDir, 'shadow-exp');
+  const abDir = join(tmpDir, 'shadow-ab');
+  const tok = 'shadow-exp-ui-token-123456';
+  const app = createCockpitApp({
+    dataDir: tmpDir,
+    liveDataDir: liveDir,
+    shadowExpDataDir: expDir,
+    shadowAbDataDir: abDir,
+    enableNetworkRpc: false,
+    authToken: tok
+  });
+  try {
+    // Unauthenticated request rejected with 401
+    const rUnauth = makeMockReqRes('GET', '/api/live/shadow-experiments');
+    await app.handler(rUnauth.req, rUnauth.res);
+    assert.equal(rUnauth.result().statusCode, 401);
+
+    // Seed shadow-exp suite with 1 arm status + 1 closed trip
+    const startedAt = new Date(Date.now() - 6 * 3_600_000).toISOString();
+    await mkdir(join(expDir, 'HIGH_UTIL_POSITIVE_EV'), {recursive: true});
+    await writeFile(join(expDir, 'meta.json'), JSON.stringify({
+      schemaVersion: 1,
+      startedAt,
+      heartbeatMs: 15000,
+      maxProbePools: 12,
+      arms: [{name: 'HIGH_UTIL_POSITIVE_EV', risk: {capitalSol: 5}}]
+    }));
+    await writeFile(join(expDir, 'HIGH_UTIL_POSITIVE_EV', 'status.json'), JSON.stringify({
+      arm: 'HIGH_UTIL_POSITIVE_EV',
+      updatedAt: new Date().toISOString(),
+      tick: 42,
+      cashSol: 1.5,
+      navSol: 5.012,
+      openPositions: [{pair: 'ORE/SOL', lowerBinId: -2160, upperBinId: -2149, amountX: 0, amountY: 3.5, feeXSol: 0.005, feeYSol: 0.007}],
+      stats: {opens: 3, exits: 1, realizedPnlSol: 0.008},
+      globalBreakdownPauseUntil: null
+    }));
+    await writeFile(join(expDir, 'HIGH_UTIL_POSITIVE_EV', 'ledger.jsonl'), `${JSON.stringify({
+      ts: new Date(Date.now() - 3_600_000).toISOString(),
+      event: 'HARVEST_BOUNCE_PURE_SOL',
+      trigger: 'BOUNCE_PURE_SOL_LOCK',
+      pool: 'pool1',
+      pair: 'ORE/SOL',
+      allocatedSol: 1.5,
+      realizedPnlSol: 0.008,
+      feeXSol: 0.004,
+      feeYSol: 0.004,
+      swapCostSol: 0,
+      holdDurationMs: 3_600_000,
+      inRangeSec: 2700,
+      inRangeTrackedSec: 3600
+    })}\n`);
+
+    const rAuth = makeMockReqRes('GET', '/api/live/shadow-experiments', {
+      headers: {'x-cockpit-token': tok}
+    });
+    await app.handler(rAuth.req, rAuth.res);
+    assert.equal(rAuth.result().statusCode, 200);
+    const body = rAuth.result().json();
+    assert.equal(body.ok, true);
+    assert.equal(body.suites.shadowExp.available, true);
+    assert.equal(body.suites.shadowAb.available, false);
+    assert.equal(body.suites.shadowExp.arms.length, 1);
+    const arm = body.suites.shadowExp.arms[0];
+    assert.equal(arm.name, 'HIGH_UTIL_POSITIVE_EV');
+    assert.equal(arm.openPositionsCount, 1);
+    assert.ok(Math.abs(arm.deployedSol - 3.512) < 1e-5);
+    assert.ok(arm.liveUtilPct > 69 && arm.liveUtilPct < 71);
+    assert.equal(arm.report.n, 1);
+    assert.ok(arm.report.utilizationPct > 0);
+    assert.ok(arm.report.tripsPerDay > 0);
+  } finally {
+    await app.shutdown();
+    await rm(tmpDir, {recursive: true, force: true});
+  }
+});
+

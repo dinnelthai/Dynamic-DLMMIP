@@ -343,6 +343,16 @@ button, select, input { font: inherit; color: inherit; }
 .lf-stage.final { border-color: var(--cyan); color: var(--cyan); }
 .lf-arrow { color: var(--text-dim); }
 .tier-chip, .event-pill { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: rgba(168, 85, 247, 0.2); border: 1px solid rgba(168, 85, 247, 0.4); color: #e9d5ff; }
+.shadow-exp-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.shadow-exp-summary { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding: 8px 14px; font-size: 11.5px; color: var(--text-sec); border-bottom: 1px solid rgba(94, 162, 255, 0.14); background: rgba(5, 9, 19, 0.6); }
+.se-arm-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.se-arm-desc { display: block; color: var(--text-dim); font-size: 10px; margin-top: 2px; font-family: var(--font-sans, system-ui, sans-serif); }
+.se-chip { display: inline-block; font-size: 9.5px; font-weight: 750; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); }
+.se-chip.star { border-color: rgba(0, 255, 209, 0.6); background: rgba(0, 255, 209, 0.14); color: var(--cyan); }
+.se-chip.exp { border-color: rgba(168, 85, 247, 0.5); background: rgba(168, 85, 247, 0.18); color: #e9d5ff; }
+.se-chip.base { border-color: rgba(148, 163, 184, 0.45); background: rgba(148, 163, 184, 0.14); color: var(--text-sec); }
+.se-chip.warn { border-color: rgba(255, 200, 59, 0.6); background: rgba(255, 200, 59, 0.14); color: var(--gold); }
+.neon-coral { color: var(--coral); }
 .ledger-summary-pills { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-sec); }
 .live-drawer-backdrop { position: fixed; inset: 0; z-index: 120; background: rgba(2, 4, 10, 0.72); backdrop-filter: blur(6px); display: flex; justify-content: flex-end; }
 .live-drawer-panel { width: min(560px, 96vw); height: 100vh; background: #080d1a; border-left: 1px solid rgba(0, 255, 209, 0.35); box-shadow: -12px 0 40px rgba(0, 0, 0, 0.7); display: flex; flex-direction: column; }

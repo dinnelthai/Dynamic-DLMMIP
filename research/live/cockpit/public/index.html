@@ -470,6 +470,45 @@
       </div>
     </section>
 
+    <section class="live-shadow-exp-section" id="shadowExpSection">
+      <div class="holo-panel">
+        <div class="panel-header">
+          <div>
+            <h3>Zone E · 纯现货正 EV 影子实验赛马台 (Shadow Experiments · 0 交易只读)</h3>
+            <small id="shadowExpMeta" class="mono">读取主网只读多臂实验数据中（5 臂正 EV 实验 + 2 臂原版基线）…</small>
+          </div>
+          <div class="shadow-exp-controls">
+            <div class="filter-tabs" id="shadowExpFilterTabs">
+              <button type="button" class="active" data-sefilter="all">全部 7 臂</button>
+              <button type="button" data-sefilter="shadow-exp">★ 正 EV 5 臂</button>
+              <button type="button" data-sefilter="shadow-ab">原版 A/B 基线</button>
+            </div>
+            <button type="button" id="btnRefreshShadowExp" class="btn-xs">刷新</button>
+          </div>
+        </div>
+        <div id="shadowExpSummaryBar" class="shadow-exp-summary mono"></div>
+        <div class="radar-table-wrap">
+          <table class="radar-table mono">
+            <thead>
+              <tr>
+                <th>实验臂 / 定位</th>
+                <th>实时 NAV / 总盈亏</th>
+                <th>在持仓位 &amp; 实时部署</th>
+                <th>完结笔数 / 日频</th>
+                <th>已实现 PnL / 日化</th>
+                <th>单笔均值 &amp; 95% CI</th>
+                <th>利用率 / 在位率</th>
+                <th>手续费 / 滑点</th>
+              </tr>
+            </thead>
+            <tbody id="shadowExpRows">
+              <tr><td colspan="8" style="text-align:center;color:var(--text-dim);padding:20px">等待加载影子实验赛马数据…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <section class="live-funnel-section">
       <div class="holo-panel">
         <div class="panel-header">
