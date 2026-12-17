@@ -409,6 +409,9 @@ test('SHADOW_EXP_ARMS config, FAST_EXIT_2S_PROXY cost forwarding & WATERFILL_SHA
   assert.ok(Math.abs(posC.allocatedSol - 1.0) < 1e-4, `allocatedSol conserved (${posC.allocatedSol})`);
   const sortedBins = [...posC.bins].sort((a, b) => a.binId - b.binId);
   assert.ok(sortedBins.length < (posA.upperBinId - posA.lowerBinId + 1), 'waterfill zeroes bottom buffer bins');
+  assert.equal(posC.lowerBinId, posA.lowerBinId, 'WATERFILL_SHAPE must preserve planned protective lowerBinId (no upward stop-loss collapse)');
+  assert.equal(posC.upperBinId, posA.upperBinId, 'WATERFILL_SHAPE must preserve planned upperBinId');
+  assert.ok(sortedBins[0].binId > posC.lowerBinId, 'bottom buffer bins remain empty below first deposited bin');
   assert.ok(sortedBins[sortedBins.length - 1].currentY > sortedBins[0].currentY, 'waterfill tilts SOL toward thinner upper bins');
 });
 
@@ -427,11 +430,15 @@ test('ASYMMETRIC_EXIT minBounceBins=2 & soft bottom early-exit + HIGH_UTIL upwar
   assert.equal(d2.signal, DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
   assert.equal(d2.trigger, 'BOUNCE_PURE_SOL_LOCK');
 
-  // 2. Upward-drift recenter on HIGH_UTIL_POSITIVE_EV at +4 bins (0.8% >= 0.4% maxUpwardDriftPct) while pure SOL (0 fee, 0 swapCost)
+  // 2. Upward-drift recenter on HIGH_UTIL_POSITIVE_EV: holds at +4 bins (no 0.4% whipsaw), reclaims at +7 bins (1.4% >= 0.8%)
   const posNoFee = {lowerBinId: 985, upperBinId: 999, amountX: 0, amountY: 1, feeX: 0, feeY: 0, allocatedSol: 1, touchedRange: true};
   const dHoldB = policyB.evaluatePool({cand: null, market: mkMarket({pool: m.pool, activeId: 1003, slot: 12}), position: posNoFee});
   assert.equal(dHoldB.signal, DECISION_SIGNALS.HOLD_IN_RANGE, 'Arm B keeps holding at +4 bins');
-  const dDriftH = policyH.evaluatePool({cand: null, market: mkMarket({pool: m.pool, activeId: 1003, slot: 12}), position: posNoFee});
+  const dHoldH4 = policyH.evaluatePool({cand: null, market: mkMarket({pool: m.pool, activeId: 1003, slot: 12}), position: posNoFee});
+  assert.equal(dHoldH4.signal, DECISION_SIGNALS.HOLD_IN_RANGE, 'HIGH_UTIL holds at +4 bins to avoid zero-fee whipsaw');
+  const dHoldB7 = policyB.evaluatePool({cand: null, market: mkMarket({pool: m.pool, activeId: 1006, slot: 13}), position: posNoFee});
+  assert.equal(dHoldB7.signal, DECISION_SIGNALS.HOLD_IN_RANGE, 'Arm B still holds at +7 bins (< 10 bins default)');
+  const dDriftH = policyH.evaluatePool({cand: null, market: mkMarket({pool: m.pool, activeId: 1006, slot: 13}), position: posNoFee});
   assert.equal(dDriftH.signal, DECISION_SIGNALS.HARVEST_BOUNCE_PURE_SOL);
   assert.equal(dDriftH.trigger, 'UPWARD_DRIFT_PURE_SOL_RECLAIM');
 
@@ -515,7 +522,19 @@ test('HIGH_UTIL_POSITIVE_EV dynamic sizing (0.5..2.0 SOL, 4.5 SOL cap, crowding 
   assert.ok(Math.abs(r2.position.allocatedSol - 2.0) < 1e-4, `pool 2 sized to 2.0 SOL (got ${r2.position.allocatedSol})`);
   assert.ok(Math.abs(r3.position.allocatedSol - 0.5) < 1e-4, `pool 3 capped by 4.5 SOL cap to 0.5 SOL (got ${r3.position.allocatedSol})`);
 
-  // Crowding cap: shallow pool (0.4 SOL/bin * 12 = 4.8 SOL band -> 18% crowding cap = 4.8 * 0.18/0.82 = 1.0537 SOL < 2.0)
+  // Calibrated EV (~3.1%/d) sizes > 1.0 SOL under baseEv=1.5..maxEv=5.5 (instead of shrinking to 0.66 SOL)
+  const armMidEv = createShadowArm({
+    name: armHDef.name,
+    risk: armHDef.risk,
+    policyEngine: fixedEvPolicy(3.1, 12)
+  });
+  const mMid = mkMarket({pool: pk(0xa8), mintX: pk(0xaf), activeId: 1000, extYPerBin: 50});
+  const rMid = await armMidEv.onMarket(mMid, {pool: mMid.pool, symbolX: 'MID'}, now);
+  assert.equal(rMid.action, 'OPEN');
+  assert.ok(rMid.position.allocatedSol >= 1.05 && rMid.position.allocatedSol <= 1.2,
+    `3.1%/d calibrated EV should size ~1.10 SOL (got ${rMid.position.allocatedSol})`);
+
+  // Crowding cap: shallow pool (0.4 SOL/bin * 12 = 4.8 SOL band -> 22% crowding cap = 4.8 * 0.22/0.78 = 1.3538 SOL < 2.0)
   const armCrowd = createShadowArm({
     name: armHDef.name,
     risk: armHDef.risk,
@@ -524,7 +543,7 @@ test('HIGH_UTIL_POSITIVE_EV dynamic sizing (0.5..2.0 SOL, 4.5 SOL cap, crowding 
   const mShallow = mkMarket({pool: pk(0xa9), mintX: pk(0xaa), activeId: 1000, extYPerBin: 0.4});
   const rShallow = await armCrowd.onMarket(mShallow, {pool: mShallow.pool, symbolX: 'SH'}, now);
   assert.equal(rShallow.action, 'OPEN');
-  assert.ok(rShallow.position.allocatedSol >= 0.5 && rShallow.position.allocatedSol <= 1.1,
+  assert.ok(rShallow.position.allocatedSol >= 0.5 && rShallow.position.allocatedSol <= 1.4,
     `crowding cap constrains size (${rShallow.position.allocatedSol})`);
 
   // Pool cooldown threshold 0.003 SOL: small loss (> -0.003 SOL) does NOT trigger cooldown, large loss (<= -0.003 SOL) DOES

@@ -882,7 +882,64 @@ export function computeWaterfillWeights(market, lowerBinId, upperBinId, allocSol
     midRaw = extDepths.map(l => 1 / (l + 0.05));
     midSum = midRaw.reduce((s, w) => s + w, 0);
   }
-  const midNorm = midRaw.map(w => (midSum > 1e-12 ? w / midSum : 1 / Math.max(1, midIds.length)));
+  const midBaseNorm = midRaw.map(w => (midSum > 1e-12 ? w / midSum : 1 / Math.max(1, midIds.length)));
+
+  // Blend a minimum uniform floor across eligible mid bins so lumpy external depth
+  // never collapses 100% of capital into 2-3 ultra-shallow bins while preserving
+  // zero-weight bottom buffer bins and maxBinSharePct caps.
+  const minMidWeightFrac = opts.minMidWeightFrac != null && Number.isFinite(Number(opts.minMidWeightFrac))
+    ? Math.max(0, Math.min(1, Number(opts.minMidWeightFrac)))
+    : 0.25;
+  let midNorm = midBaseNorm;
+  if (midIds.length > 0 && minMidWeightFrac > 0) {
+    const eligible = [];
+    for (let j = 0; j < midIds.length; j++) {
+      if (caps[j] > 1e-12) eligible.push(j);
+    }
+    if (eligible.length > 0) {
+      const uniShare = 1 / eligible.length;
+      const blended = midIds.map((_, j) => (
+        caps[j] > 1e-12
+          ? (1 - minMidWeightFrac) * midBaseNorm[j] + minMidWeightFrac * uniShare
+          : 0
+      ));
+      const bSum = blended.reduce((s, v) => s + v, 0);
+      if (bSum > 1e-12) {
+        const alloc = blended.map(v => (v / bSum) * waterTarget);
+        if (capScale != null && waterTarget > 1e-12) {
+          let excess = 0;
+          for (let j = 0; j < midIds.length; j++) {
+            if (alloc[j] > caps[j]) {
+              excess += alloc[j] - caps[j];
+              alloc[j] = caps[j];
+            }
+          }
+          for (let pass = 0; pass < 4 && excess > 1e-12; pass++) {
+            let headSum = 0;
+            for (let j = 0; j < midIds.length; j++) {
+              headSum += Math.max(0, caps[j] - alloc[j]);
+            }
+            if (!(headSum > 1e-12)) break;
+            let used = 0;
+            for (let j = 0; j < midIds.length; j++) {
+              const head = Math.max(0, caps[j] - alloc[j]);
+              if (head > 1e-12) {
+                const add = Math.min(head, excess * (head / headSum));
+                alloc[j] += add;
+                used += add;
+              }
+            }
+            if (!(used > 1e-12)) break;
+            excess = Math.max(0, excess - used);
+          }
+        }
+        const aSum = alloc.reduce((s, v) => s + v, 0);
+        if (aSum > 1e-12) {
+          midNorm = alloc.map(v => v / aSum);
+        }
+      }
+    }
+  }
 
   const rawById = new Map();
   const bufVal = bottomWeight > 0 && midIds.length > 0 ? bottomWeight / midIds.length : 0;

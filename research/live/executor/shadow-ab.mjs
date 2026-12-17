@@ -70,9 +70,9 @@ export const SHADOW_EXP_ARMS = Object.freeze([
     name: 'HIGH_UTIL_POSITIVE_EV',
     policyConfig: Object.freeze({
       ...EXP_ARM_B_POLICY,
-      upwardDriftMinBinsRatio: 0,
-      maxUpwardDriftBins: 4,
-      maxUpwardDriftPct: 0.004
+      upwardDriftMinBinsRatio: 0.35,
+      maxUpwardDriftBins: 7,
+      maxUpwardDriftPct: 0.008
     }),
     risk: Object.freeze({
       capitalSol: 5,
@@ -80,7 +80,9 @@ export const SHADOW_EXP_ARMS = Object.freeze([
       minSolPerPosition: 0.5,
       maxSolPerPosition: 2.0,
       maxTotalDeploySol: 4.5,
-      maxBinCrowdingPct: 18,
+      maxBinCrowdingPct: 22,
+      baseEvDailyPct: 1.5,
+      maxEvDailyPct: 5.5,
       dynamicSizing: true,
       poolStopLossCooldownMinLossSol: 0.003,
       keepWarmDuringCooldown: true
@@ -323,8 +325,8 @@ export function createShadowArm({
       mintX: market.mintX,
       pair: `${cand?.symbolX || plan.symbolX || market.pool.slice(0, 6)}/SOL`,
       binStep: market.binStep,
-      lowerBinId: q.lowerBinId,
-      upperBinId: q.upperBinId,
+      lowerBinId: Number.isInteger(plan.lowerBinId) ? Math.min(plan.lowerBinId, q.lowerBinId) : q.lowerBinId,
+      upperBinId: Number.isInteger(plan.upperBinId) ? Math.max(plan.upperBinId, q.upperBinId) : q.upperBinId,
       activeIdAtOpen: market.activeId,
       allocatedSol: q.deployedY,
       modelExpectedDailyEvPct: decision.ev?.netEvDailyPct ?? null,

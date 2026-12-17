@@ -4017,3 +4017,79 @@ test('R1 Carbon fixes: excludeCooldownBeforeSlice + keepWarmDuringCooldown warms
     await rm(dir, {recursive: true, force: true});
   }
 });
+
+test('PAUSED idle RPC throttling skips redundant reconcileWallet when flat & disarmed, but resumes after interval, on mutation, or when positions exist', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dlmm-daemon-paused-throttle-'));
+  try {
+    const kp = Keypair.generate();
+    const wallet = kp.publicKey.toBase58();
+    const silentTg = {enabled: false, send: async () => ({sent: false}), getStats: () => ({enabled: false, sentCount: 0, errorCount: 0})};
+    let nowMs = 1_800_300_000_000;
+    let reconcileCalls = 0;
+    let mockPositions = [];
+
+    const daemon = createLiveDaemon({
+      walletKeypair: kp,
+      dataDir: dir,
+      dryRun: true,
+      liveTradingArmed: false,
+      paused: true,
+      pausedIdleReconcileIntervalMs: 60_000,
+      nowFn: () => nowMs,
+      sleep: async () => {},
+      reconciler: {
+        fetchWalletSpendableSol: async () => ({slot: 980000, nativeSolLamports: 4_960_000_000n, nativeSol: 4.96, wsolLamports: 0n, wsolSol: 0, spendableLiquidSol: 4.96}),
+        reconcileWallet: async () => {
+          reconcileCalls++;
+          return makeSnapshot({wallet, slot: 980000 + reconcileCalls, totalNavSol: 4.96, spendableLiquidSol: 4.96, positions: mockPositions});
+        }
+      },
+      wsSubscriber: createMockWsSubscriber(),
+      telegram: silentTg
+    });
+
+    // 1. Cycle 1 always reconciles
+    const hb1 = await daemon.runHeartbeatCycle();
+    assert.equal(hb1.ok, true);
+    assert.equal(hb1.mode, 'PAUSED');
+    assert.equal(reconcileCalls, 1);
+
+    // 2. 10s later, flat & disarmed PAUSED cycle is throttled (0 RPC calls)
+    nowMs += 10_000;
+    const hb2 = await daemon.runHeartbeatCycle();
+    assert.equal(hb2.ok, true);
+    assert.equal(hb2.pausedIdleThrottled, true);
+    assert.equal(reconcileCalls, 1, 'flat disarmed PAUSED heartbeat within 60s must skip reconcileWallet');
+
+    // 3. After 60s elapsed, reconciles again
+    nowMs += 55_000;
+    const hb3 = await daemon.runHeartbeatCycle();
+    assert.equal(hb3.ok, true);
+    assert.notEqual(hb3.pausedIdleThrottled, true);
+    assert.equal(reconcileCalls, 2, 'PAUSED heartbeat after 60s interval must reconcileWallet');
+
+    // 4. Control-plane mutation resets throttle immediately
+    nowMs += 5_000;
+    await daemon.handleControlCommand({id: 'm1', cmd: 'SET_MODE', payload: {mode: 'PAUSED'}});
+    const hb4 = await daemon.runHeartbeatCycle();
+    assert.equal(hb4.ok, true);
+    assert.notEqual(hb4.pausedIdleThrottled, true);
+    assert.equal(reconcileCalls, 3, 'control mutation must clear PAUSED idle throttle immediately');
+
+    // 5. If an open position appears, PAUSED must NEVER throttle protective reconciles
+    const pPool = makePubkey(0xe1).toBase58();
+    const pMint = makePubkey(0xe2).toBase58();
+    mockPositions = [makeActivePosition({pool: pPool, mintX: pMint, lowerBinId: 100, upperBinId: 111, activeId: 105, amountX: 0, amountXRaw: '0', amountY: 1, amountYRaw: '1000000000'})];
+    nowMs += 65_000;
+    await daemon.runHeartbeatCycle();
+    assert.equal(reconcileCalls, 4);
+    nowMs += 10_000;
+    const hbPos = await daemon.runHeartbeatCycle();
+    assert.notEqual(hbPos.pausedIdleThrottled, true);
+    assert.equal(reconcileCalls, 5, 'PAUSED with active position must keep 10s protective reconciliation');
+
+    await daemon.stop();
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});

@@ -1319,8 +1319,29 @@ test('computeWaterfillWeights, WATERFILL entry plan, quoteLpDeposit custom binWe
   assert.equal(wf.get(91), 0);
   // Shallower bin 95 receives strictly higher weight than deep bin 98
   assert.ok(wf.get(95) > wf.get(98));
+  // Lumpy external depth must NOT collapse mid bins to 0 weight (floor protects against 3-bin collapse)
+  for (let id = 92; id <= 99; id++) {
+    assert.ok(wf.get(id) > 0, `mid bin #${id} must keep positive floor weight (got ${wf.get(id)})`);
+  }
   const wSum = [...wf.values()].reduce((s, v) => s + v, 0);
   assert.ok(Math.abs(wSum - 1) < 1e-9);
+
+  // Extreme lumpy pool (3 ultra-thin 0.2 SOL bins + 5 deep 20 SOL bins): still spreads across all mid bins & obeys cap
+  const lumpyMkt = makeSyntheticMarket({poolSeed: 108, mintX: STONK_MINT, binStep: 20, baseFeeBps: 20, activeId: 100, bidDepthPerBinSol: 20, askDepthPerBinSol: 20});
+  for (const thinId of [97, 98, 99]) {
+    const b = lumpyMkt.binMap.get(thinId);
+    lumpyMkt.binMap.set(thinId, {...b, amountYRaw: '200000000', yHuman: 0.2, valueInQuote: 0.2, liquiditySupplyRaw: (200000000n * K.Q).toString()});
+  }
+  const wfLumpy = computeWaterfillWeights(lumpyMkt, 90, 99, 1.0, {bottomBufferFrac: 0.22, bottomWeight: 0, maxBinSharePct: 25});
+  assert.equal(wfLumpy.get(90), 0);
+  assert.equal(wfLumpy.get(91), 0);
+  for (let id = 92; id <= 99; id++) {
+    assert.ok(wfLumpy.get(id) > 0, `lumpy mid bin #${id} must remain active (got ${wfLumpy.get(id)})`);
+  }
+  const qLumpy = quoteLpDeposit(lumpyMkt, {lowerBinId: 90, upperBinId: 99, shape: 'waterfill', solAmount: 1.0, autoBalance: false, maxBinSharePct: 25, binWeights: wfLumpy});
+  assert.equal(qLumpy.feasible, true);
+  assert.equal(qLumpy.bins.length, 8, 'all 8 mid bins receive liquidity instead of collapsing to 3');
+  assert.ok(qLumpy.bins.every(b => b.poolSharePct <= 25));
 
   // evaluateEntryDecision with binWeightMode: 'WATERFILL'
   const cand = {

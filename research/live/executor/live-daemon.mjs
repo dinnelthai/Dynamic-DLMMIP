@@ -497,6 +497,7 @@ export function createLiveDaemon({
   liveTradingArmed = process.env.LIVE_TRADING_ARMED === 'true',
   paused: initialPaused = false,
   heartbeatMs = DEFAULT_HEARTBEAT_MS,
+  pausedIdleReconcileIntervalMs = 60_000,
   drainTimeoutMs = 20_000,
   dryRunSimCooldownMs = DEFAULT_DRY_RUN_SIM_COOLDOWN_MS,
   dryRunSimExitCooldownMs = DEFAULT_DRY_RUN_SIM_COOLDOWN_MS,
@@ -848,6 +849,7 @@ export function createLiveDaemon({
   let lastRestoredState = null;
   let lastCycleError = null;
   let cycleCount = 0;
+  let lastReconcileAtMs = 0;
   let cycleInFlight = null;
 
   const dryRunHealthState = {
@@ -2220,6 +2222,39 @@ export function createLiveDaemon({
       };
     }
 
+    // Throttle redundant 10s RPC wallet scans when PAUSED, disarmed, and completely flat
+    // (never throttles when LIVE-armed, kill-switch active, or any open position/residual asset exists).
+    const pausedIdleThrottleMs = Math.max(0, Number(pausedIdleReconcileIntervalMs) || 0);
+    const hasTrackedAssets = countTrackedPositions() > 0 ||
+      (lastSnapshot?.positions?.length ?? 0) > 0 ||
+      (lastRestoredState?.emptyPositionsToClose?.length ?? 0) > 0 ||
+      (lastRestoredState?.residualTokensToLiquidate?.length ?? 0) > 0 ||
+      (lastRestoredState?.closableEmptyAtas?.length ?? 0) > 0;
+    const canThrottlePausedIdle = isPaused &&
+      !effectiveArmed &&
+      !guard.isKillSwitchActive() &&
+      lastSnapshot !== null &&
+      !hasTrackedAssets &&
+      inFlightPools.size === 0 &&
+      inFlightMints.size === 0 &&
+      pausedIdleThrottleMs > 0 &&
+      lastReconcileAtMs > 0 &&
+      (cycleStartMs - lastReconcileAtMs) < pausedIdleThrottleMs;
+    if (canThrottlePausedIdle) {
+      await writeLiveStatus();
+      return {
+        cycle: cycleCount,
+        ok: true,
+        mode: getMode(),
+        pausedIdleThrottled: true,
+        wallet: activeWallet,
+        slot: lastSnapshot.slot,
+        totalNavSol: lastSnapshot.totalNavSol,
+        activePositionsCount: 0,
+        riskStatus: guard.getStatus()
+      };
+    }
+
     // 1. Truth-from-Chain reconciliation (throttle legacy Position V1 gPA to startup + every 6th cycle = 60s)
     const includeV1Positions = cycleCount === 1 || cycleCount % 6 === 0;
     let snapshot;
@@ -2228,6 +2263,7 @@ export function createLiveDaemon({
         knownPoolByMint: buildKnownPoolByMint(),
         includeV1Positions
       });
+      lastReconcileAtMs = nowFn();
       lastCycleError = null;
     } catch (err) {
       lastCycleError = sanitize(err?.message || String(err));
@@ -3444,7 +3480,10 @@ export function createLiveDaemon({
     if (cmd === 'PING' || cmd === 'GET_STATUS') {
       return executeControlCommand(req);
     }
-    return enqueueControlMutation(() => executeControlCommand(req));
+    return enqueueControlMutation(async () => {
+      lastReconcileAtMs = 0;
+      return executeControlCommand(req);
+    });
   }
 
   async function executeControlCommand(req) {
